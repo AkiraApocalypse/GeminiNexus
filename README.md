@@ -22,6 +22,7 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
   или данных мало, модель уточняет кнопками и ждёт ответа.
 - **Оркестратор.** Несколько моделей работают вместе: совет, конвейер или делегирование.
 - **Память.** История диалогов, скользящее окно, заметки ИИ, база знаний, темы.
+- **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md).
 
 ### Установка
 
@@ -124,8 +125,8 @@ Python-зависимости Heroku поставит сам при загруз
 - **Звёзды, подарки, TON** модели не тратят никогда, даже в YOLO: платные реакции в мосте выключены, апгрейд
   подарка - только бесплатный (если его уже оплатил отправитель), eval такие запросы не пропускает.
 - **Изоляция CLI.** Claude Code, Codex, OpenCode: ядро Linux (Landlock, нужно Linux 5.13+) не пускает их в папки
-  Heroku (сессия, ключи, база) и `~/.ssh`, даже в «Полном доступе». Остальной сервер им доступен как root - это
-  защита от случайностей и простых атак, а не песочница. **agy** (его собственная песочница несовместима с
+  Heroku (сессия, ключи, база), `~/.ssh` и ваши входы git и GitHub (`gh` открыт только Copilot), даже в «Полном
+  доступе». Остальной сервер им доступен как root - это защита от случайностей и простых атак, а не песочница. **agy** (его собственная песочница несовместима с
   Landlock) работает в полной песочнице на пространствах имён Linux (нужны root и `unshare`): не видит `/root`,
   кроме своих файлов, логины других CLI и системные секреты; система для него только для чтения; монтирования
   «заперты», изнутри их не снять. Подключения agy - только на порты 443/80/53 (и порт вашего прокси), но это
@@ -319,7 +320,8 @@ On a ~700 MB server prefer an API provider (key) over a CLI agent.
 - **Stars, gifts, TON** are never spent by a model, even with YOLO: paid reactions are off in the bridge, a gift
   upgrade is done only when it is free (already paid by the sender), and eval refuses such requests.
 - **CLI isolation.** Claude Code, Codex, OpenCode: the Linux kernel (Landlock, Linux 5.13+) keeps them out of the
-  Heroku folders (session, keys, database) and `~/.ssh`, even in full-access mode. The rest of the server is open to
+  Heroku folders (session, keys, database), `~/.ssh` and your git and GitHub logins (`gh` stays open to Copilot only),
+  even in full-access mode. The rest of the server is open to
   them as root - this guards against accidents and simple attacks, it is not a sandbox. **agy** (its own sandbox is
   incompatible with Landlock) runs in a full Linux-namespace sandbox (needs root and `unshare`): it can't see `/root`
   except its own files, other CLIs' logins or system secrets; the system is read-only for it; the mounts are locked
