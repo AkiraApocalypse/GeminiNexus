@@ -1,0 +1,528 @@
+"""Команды диалога: .g, .gask, .gproxy, .gsh, .gstat, .gkeys."""
+
+import re
+import time
+import asyncio
+import contextlib
+from heroku import loader, utils
+from herokutl.errors.rpcerrorlist import MessageTooLongError
+from herokutl.tl.types import Message
+from pathlib import Path
+from gnx import net_egress as gnx_net_egress, paths as gnx_paths
+from ..base import DB_SESSION_STATS_KEY, ProxyConnector
+
+
+class CommandsChatMixin:
+    @loader.command(
+        alias="г",
+        aliases=["г", "д"],
+    )
+    async def g(self, message: Message):
+        """[текст или reply] - спросить у модели (-m: вся память, -nm X-Y: срез пар). Все настройки в .gcfg."""
+        if not self._has_any_model_access():
+            text, btns = self._onboarding_view()
+            return await self._open_fast_panel(message, text, btns)
+        clean_args = utils.get_args_raw(message) or ""
+        if not clean_args and getattr(message, "text", None):
+            raw_text = message.text.strip()
+            m = re.match(r'^\.(?:g|г|gemini|д|гемини)\s*(.*)$', raw_text, re.IGNORECASE)
+            if m:
+                clean_args = m.group(1).strip()
+        force_full_memory = False
+        memory_slice = None
+        nm_pattern = r"(?:^|\s)(?:-(?:nm|нм)|--nm)\s*([0-9]+(?:\s*(?:-|:|\.\.)\s*[0-9]+)?)(?:\s|$)"
+        nm_match = re.search(nm_pattern, clean_args, re.IGNORECASE)
+        if nm_match:
+            raw_range = nm_match.group(1).strip()
+            clean_args = re.sub(nm_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
+            nums = [int(n) for n in re.findall(r"\d+", raw_range)]
+            if len(nums) == 1:
+                memory_slice = (1, nums[0])
+            elif len(nums) >= 2:
+                memory_slice = (nums[0], nums[1])
+        else:
+            m_pattern = r"(?:^|\s)(?:-(?:m|м|ь|full|память)|--memory)(?:\s|$)"
+            m_match = re.search(m_pattern, clean_args, re.IGNORECASE)
+            if m_match:
+                force_full_memory = True
+                clean_args = re.sub(m_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
+        reply = await message.get_reply_message()
+        use_url_context = False
+        text_to_check = clean_args
+        if reply and getattr(reply, "text", None):
+            text_to_check += " " + reply.text
+        if re.search(r"https?://\S+", text_to_check):
+            use_url_context = True
+
+        parts, warnings = await self._prepare_parts(message, custom_text=clean_args, reply_obj=reply)
+        if not parts:
+            err_msg = self.strings["no_prompt_or_media"]
+            await self._ui_answer(message, err_msg)
+            return
+
+        streaming_enabled = bool(self.config.get("streaming", True))
+        if streaming_enabled:
+            chat_id = utils.get_chat_id(message)
+            is_global = self.config["global_memory"]
+            history_key = "global_context" if is_global else str(chat_id)
+            hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
+            notes_cnt = len(self._get_ai_notes(history_key))
+            mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=notes_cnt)
+
+            provider = self._normalize_provider_name()
+            request_text_for_display = self._extract_request_text_for_display(parts, clean_args) or "[медиа-запрос]"
+            target_model = self._resolve_effective_model(provider, self.config.get("model_name"), parts, request_text_for_display)
+
+            initial_text = self._compose_response_html(
+                provider=provider,
+                model=target_model,
+                request_text=request_text_for_display,
+                result_text="<i>думаю...</i>",
+                mem_indicator=mem_indicator,
+                elapsed=0.0,
+                input_tokens=0,
+                output_tokens=0,
+                attempt=1,
+                search_icon=" ⌛",
+                tool_trace=[],
+            )
+        else:
+            initial_text = self._normalize_tg_emoji(self.strings["processing"])
+        reply_to_target = reply.id if reply else getattr(message, "reply_to_msg_id", None)
+        status_msg = None
+        status_task = None
+        if warnings:
+            status_msg = await self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)
+            if status_msg:
+                warning_text = "\n".join(warnings)
+                try:
+                    await status_msg.edit(self._normalize_tg_emoji(f"{initial_text}\n\n{warning_text}"))
+                except MessageTooLongError:
+                    await message.reply(warning_text)
+        else:
+            status_task = asyncio.create_task(
+                self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)
+            )
+
+        await self._send_to_gemini(
+            message=message,
+            parts=parts,
+            status_msg=status_msg,
+            status_task=status_task,
+            use_url_context=use_url_context,
+            display_prompt=clean_args or None,
+            force_full_memory=force_full_memory,
+            memory_slice=memory_slice,
+        )
+
+
+    async def _run_key_check_command(self, message: Message, raw_arg: str = ""):
+        arg = str(raw_arg or "").strip().lower()
+        supported = [
+            "google", "openrouter", "openai", "deepseek", "huggingface",
+            "anthropic", "qwen", "perplexity", "groq", "xai", "nvidia", "custom",
+        ]
+        if arg and arg != "all":
+            provider = self._normalize_provider_key_alias(arg) or self._normalize_provider_name(arg)
+            if provider not in supported:
+                return await self._ui_answer(
+                    message,
+                    "\u26a0\ufe0f Используйте <code>.gskey check all</code> или имя провайдера, например "
+                    "<code>google</code>, <code>openrouter</code>, <code>openai</code>.",
+                )
+            providers = [provider]
+        else:
+            providers = supported
+
+        providers = [p for p in providers if self._get_provider_keys(p)]
+        if not providers:
+            return await self._ui_answer(message, "\u26a0\ufe0f Нет настроенных ключей для проверки.")
+
+        status_msg = await self._ui_answer(message, "\U0001f553 <b>Проверяю ключи...</b>")
+        status_ref = {"entity": status_msg}
+        status_state = {
+            "done": False,
+            "current_provider": "",
+            "current_key": "",
+            "providers_order": providers,
+            "providers": {provider: {"done": 0, "total": len(self._get_provider_keys(provider)), "running": 0} for provider in providers},
+        }
+        status_task = asyncio.create_task(self._run_gcheck_status(status_ref, status_state))
+        lines = ["<b>Проверка ключей</b>"]
+        try:
+            for provider in providers:
+                keys = self._get_provider_keys(provider)
+                lines.append("")
+                lines.append(f"<b>{utils.escape_html(self._provider_label(provider))}</b>")
+                for key in keys:
+                    masked = self._mask_key(key)
+                    status_state["current_provider"] = provider
+                    status_state["current_key"] = masked
+                    status_state["providers"][provider]["running"] = 1
+                    try:
+                        if provider == "google":
+                            result = await self._check_google_key(key)
+                        elif provider == "openrouter":
+                            result = await self._check_openrouter_key(key)
+                        elif provider == "deepseek":
+                            result = await self._check_deepseek_key(key)
+                        elif provider == "openai":
+                            result = await self._check_openai_key(key)
+                        elif provider == "huggingface":
+                            result = await self._check_huggingface_key(key)
+                        elif provider == "anthropic":
+                            result = await self._check_anthropic_key(key)
+                        else:
+                            result = await self._check_openai_compatible_key(provider, key)
+                        status = "ok" if result.get("ok") else "fail"
+                        extra = result.get("extra")
+                        head = f"\u2022 <code>{utils.escape_html(masked)}</code> \xb7 <code>{status}</code>"
+                        if extra:
+                            head += f" \xb7 <code>{utils.escape_html(str(extra))}</code>"
+                        lines.append(head)
+                        for model_name, ok, detail in result.get("models") or []:
+                            line = f"  {utils.escape_html(str(model_name))}: <code>{'ok' if ok else 'fail'}</code>"
+                            if detail and not ok:
+                                line += f" \xb7 <code>{utils.escape_html(str(detail)[:160])}</code>"
+                            lines.append(line)
+                        if result.get("error") and not result.get("models"):
+                            lines.append(f"  error: <code>{utils.escape_html(str(result['error'])[:160])}</code>")
+                    except Exception as e:
+                        lines.append(f"\u2022 <code>{utils.escape_html(masked)}</code> \xb7 <code>{utils.escape_html(str(e)[:160])}</code>")
+                    finally:
+                        status_state["providers"][provider]["done"] += 1
+                        status_state["providers"][provider]["running"] = 0
+            status_state["done"] = True
+            status_task.cancel()
+            with contextlib.suppress(Exception):
+                await status_task
+            await self._ui_answer(status_ref["entity"], "\n".join(lines))
+        except Exception:
+            status_state["done"] = True
+            status_task.cancel()
+            with contextlib.suppress(Exception):
+                await status_task
+            raise
+
+    @loader.command()
+    async def gask(self, message: Message):
+        '''[текст или reply] - Быстрый вопрос БЕЗ сохранения в память.'''
+        clean_args = utils.get_args_raw(message)
+        if not clean_args and not await message.get_reply_message():
+            return await self._ui_answer(message, self.strings.get("gask_no_prompt", "⚠️ Введите вопрос."))
+
+        parts, warnings = await self._prepare_parts(message, custom_text=clean_args)
+        if not parts:
+            return await self._ui_answer(message, self.strings["no_prompt_or_media"])
+
+        streaming_enabled = bool(self.config.get("streaming", True))
+        if streaming_enabled:
+            chat_id = utils.get_chat_id(message)
+            is_global = self.config["global_memory"]
+            history_key = "global_context" if is_global else str(chat_id)
+            hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
+            mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global)
+
+            provider = self._normalize_provider_name()
+            request_text_for_display = self._extract_request_text_for_display(parts, clean_args) or "[медиа-запрос]"
+            target_model = self._resolve_effective_model(provider, self.config.get("model_name"), parts, request_text_for_display)
+
+            initial_text = self._compose_response_html(
+                provider=provider,
+                model=target_model,
+                request_text=request_text_for_display,
+                result_text="<i>думаю...</i>",
+                mem_indicator=mem_indicator,
+                elapsed=0.0,
+                input_tokens=0,
+                output_tokens=0,
+                attempt=1,
+                search_icon=" ⌛",
+                tool_trace=[],
+            )
+        else:
+            initial_text = self.strings["processing"]
+        status_msg = await self._open_inline_status_form(message, initial_text)
+
+        await self._send_to_gemini(
+            message=message, parts=parts, status_msg=status_msg,
+            display_prompt=clean_args or None, ephemeral=True
+        )
+
+    @loader.command()
+    async def gproxy(self, message: Message):
+        '''[proxy/off] - Прокси для .gskey проверок: http://, socks5:// или tg://socks?...'''
+        args = utils.get_args_raw(message).strip()
+        if not args:
+            reply = await message.get_reply_message()
+            if reply and getattr(reply, "raw_text", None):
+                args = reply.raw_text.strip()
+        if not args:
+            return await self._ui_answer(
+                message,
+                "🌐 <b>Gemini key-check proxy:</b> "
+                f"{self._masked_proxy_text()}\n"
+                "<code>.gproxy socks5://user:pass@host:port</code>\n"
+                "<code>.gproxy http://host:port</code>\n"
+                "<code>.gproxy off</code>\n\n"
+                "ℹ️ <code>tg://proxy</code> (MTProto) подходит для Telegram, но не для HTTP API ключей. "
+                "Если ссылка <code>tg://socks</code>, я сам превращу ее в <code>socks5://</code>."
+            )
+        proxy, warning = self._normalize_proxy_url(args)
+        if warning:
+            return await self._ui_answer(
+                message,
+                f"❗️ <b>Прокси не установлен:</b>\n{utils.escape_html(warning)}\n\n"
+                "Для <code>.gskey</code> нужен именно HTTP/SOCKS-прокси. "
+                "Обычный MTProto можешь включить в Telegram отдельно, но Gemini API через него не пойдет."
+            )
+        if not proxy:
+            self.config["keycheck_proxy"] = ""
+            return await self._ui_answer(message, "🌐 <b>Прокси для проверки ключей выключен.</b>")
+        self.config["keycheck_proxy"] = proxy
+        extra = ""
+        if ProxyConnector is None:
+            extra = "\n⚠️ <i>aiohttp-socks пока не загружен. После перезагрузки модуля зависимость должна подтянуться, иначе SOCKS не применится.</i>"
+        shown = gnx_net_egress.mask_proxy(proxy) if gnx_net_egress else "•••"
+        await self._ui_answer(message, f"🌐 <b>Прокси для проверки ключей установлен:</b> <code>{utils.escape_html(shown)}</code>{extra}")
+
+    @loader.command()
+    async def gsh(self, message: Message):
+        """- интерактивная карта и список всех команд GeminiNexus."""
+        head_icon = self._ui_icon("map", "🗺️")
+        spark_icon = self._ui_icon("spark", "✨")
+        brain_icon = self._ui_icon("brain", "🧠")
+        cfg_icon = self._ui_icon("gear", "⚙️")
+        mcp_icon = self._ui_icon("plug", "🔌")
+        stat_icon = self._ui_icon("stats", "📊")
+        ctrl_icon = self._ui_icon("shield", "🛡️")
+        if self._is_minimal_layout():
+            spark_icon, brain_icon, cfg_icon, mcp_icon, stat_icon, ctrl_icon = "1.", "2.", "3.", "4.", "5.", "6."
+
+        text = "\n\n".join(
+            [
+                f"<b>{head_icon} GeminiNexus Command Map</b>",
+                self._help_block(
+                    f"{spark_icon} 1. Общение и мультимодальная генерация",
+                    "• <code>.g</code> - основной запрос (<code>-m</code> фулл память, <code>-nm 10-40</code> срез пар, <code>-c</code> чистый).",
+                    "• <code>.gask</code> - быстрый вопрос без записи в память.",
+                    "• <code>.gimg</code> - генерация и редактирование изображений.",
+                    "• <code>.gcode</code> - ответ в виде файла кода.",
+                    "• <code>.gresearch</code> - глубокое исследование (Deep Research).",
+                    "• <code>.gmusic</code> - генерация музыки/аудио · <code>.g3d</code> - 3D (NVIDIA TRELLIS).",
+                ),
+                self._help_block(
+                    f"{brain_icon} 2. Память, контекст и знания",
+                    "• <code>.gmem</code> - менеджер памяти (<code>show</code>/<code>find</code>/<code>clear</code>/<code>reset</code>/<code>export</code>/<code>import</code>/<code>chats</code>).",
+                    "• <code>.gwindow</code> - скользящее окно (<code>on</code>/<code>off</code>/<code>N</code>/<code>auto</code>/<code>triggers</code>).",
+                    "• <code>.gcompact</code> - ручное сжатие рабочей сессии (при выкл. скользящем окне).",
+                    "• <code>.gnotes</code> - постоянные заметки ИИ вне окна · <code>.gthemes</code> - векторные главы памяти.",
+                    "• <code>.gprompt</code> / <code>.gpresets</code> - системный промпт и пресеты · <code>.gkb</code> - база знаний · <code>.gch</code> - анализ чата.",
+                ),
+                self._help_block(
+                    f"{cfg_icon} 3. Провайдеры, подписки и оркестратор",
+                    "• <code>.gcfg</code> - интерактивный конфигуратор провайдеров, CLI и глобальных настроек.",
+                    "• <code>.gauth</code> - быстрое переключение text/image провайдера.",
+                    "• <code>.gorch</code> - конструктор мультимодельного Оркестратора (Совет / Конвейер / Делегирование).",
+                    "• <code>.gsubs</code> - пул подписок и ключей (<code>agy</code> / <code>claude</code> / <code>codex</code>).",
+                    "• <code>.gskey</code> - скан/экспорт API-ключей · <code>.gproxy</code> - прокси проверок.",
+                ),
+                self._help_block(
+                    f"{mcp_icon} 4. MCP-мост и навыки агента",
+                    "• <code>.gmcp</code> - Telegram MCP Bridge и модульные тулы (<code>setup</code>/<code>add</code>/<code>edit</code>/<code>approve</code>/<code>export</code>/<code>import</code>).",
+                    "• <code>.gskills</code> - библиотека кастомных навыков ИИ (<code>add</code>/<code>edit</code>/<code>export</code>/<code>import</code>).",
+                ),
+                self._help_block(
+                    f"{stat_icon} 5. Оформление, статус и диагностика",
+                    "• <code>.gtheme</code> - стиль UI ThemeMod (<code>minimal</code> | <code>premium</code> | <code>emoji</code> | <code>ascii</code> | <code>hybrid</code>).",
+                    "• <code>.gstat</code> - статистика сессии (<code>keys</code>/<code>providers</code>/<code>runtime</code>/<code>cfgcheck</code>/<code>reset</code>).",
+                    "• <code>.ginfo</code> - архитектура и статус GeminiNexus · <code>.gdoctor</code> - полная диагностика.",
+                ),
+                self._help_block(
+                    f"{ctrl_icon} 6. Управление, авто-режим и TGP",
+                    "• <code>.gstop</code> - остановить генерацию в чате (или <code>.gstop all</code>).",
+                    "• <code>.gauto</code> - автоответчик и ИИ-модерация (<code>on</code>/<code>off</code>/<code>chats</code>/<code>chance</code>/<code>mod</code>).",
+                    "• <code>.tgp</code> / <code>.gtgp</code> - кастомные Premium эмодзи-паки для ИИ (<code>add</code>/<code>del</code>/<code>clear</code>).",
+                ),
+            ]
+        )
+        await utils.answer(message, self._apply_ui_theme_text(text))
+
+    @loader.command()
+    async def gstat(self, message: Message):
+        '''- Показать статистику сессии (запросы, токены, время).'''
+        args_raw = (utils.get_args_raw(message) or "").strip()
+        if args_raw.lower() in {"help", "--help", "-help"}:
+            return await self._ui_answer(message, self._gstat_help_text())
+        if args_raw:
+            parts = args_raw.split(maxsplit=1)
+            sub = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if sub in {"keys", "key"}:
+                return await self.gkeys(message, rest)
+            if sub in {"providers", "provider"}:
+                return await self.gproviders(message, rest)
+            if sub in {"runtime", "prod", "production"}:
+                return await self.gprod(message, rest)
+            if sub in {"config", "cfg", "cfgcheck"}:
+                return await self.gcfgcheck(message, rest)
+            if sub in {"build", "info", "version"}:
+                return await self.ginfo(message)
+            if sub in {"reset", "clear", "zero"}:
+                self.session_stats = {"requests": 0, "tokens_in": 0, "tokens_out": 0, "times": [], "start_time": time.time()}
+                self._save_session_stats(force=True)
+                return await self._ui_answer(message, "✅ <b>Статистика сессии сброшена.</b>")
+            if sub in {"session", "status"}:
+                args_raw = ""
+            else:
+                return await self._ui_answer(message, self._gstat_help_text())
+        stats = self.session_stats
+        requests = stats.get("requests", 0)
+        tok_in = stats.get("tokens_in", 0)
+        tok_out = stats.get("tokens_out", 0)
+        if requests == 0 and tok_in == 0 and tok_out == 0:
+            db_stats = self.db.get(self.strings["name"], DB_SESSION_STATS_KEY, {}) or {}
+            if isinstance(db_stats, dict) and db_stats.get("requests"):
+                requests = int(db_stats.get("requests", 0))
+                tok_in = int(db_stats.get("tokens_in", 0))
+                tok_out = int(db_stats.get("tokens_out", 0))
+                times = list(db_stats.get("times", []))
+                stats["requests"] = requests
+                stats["tokens_in"] = tok_in
+                stats["tokens_out"] = tok_out
+                stats["times"] = times
+        times = stats.get("times", [])
+        avg_time = round(sum(times) / len(times), 1) if times else 0
+        min_time = min(times) if times else 0
+        max_time = max(times) if times else 0
+        total_time = round(sum(times), 1) if times else 0
+        uptime_sec = int(time.time() - stats.get("start_time", time.time()))
+        h, rem = divmod(uptime_sec, 3600)
+        m_up, s_up = divmod(rem, 60)
+        uptime_str = f"{h}ч {m_up}м {s_up}с" if h else f"{m_up}м {s_up}с"
+        provider = self._provider_label()
+        provider_id = self._normalize_provider_name()
+        model = self._resolve_effective_model(provider_id, self.config.get("model_name"), [], "")
+        now = time.time()
+        google_total = len(self.api_keys)
+        google_cooldown = sum(1 for key in self.api_keys if self.key_cooldowns.get(key, 0) > now)
+        provider_counts = []
+        for p in list(self.CORE_PROVIDER_ORDER) + list(self.EXTRA_PROVIDER_ORDER):
+            if p == "google":
+                provider_counts.append(f"Gemini <code>{google_total - google_cooldown}/{google_total}</code>")
+                continue
+            keys = self._get_provider_keys(p)
+            if keys:
+                provider_counts.append(f"{self._provider_label(p)} <code>{len(keys)}</code>")
+        hist_key = "global_context" if self.config.get("global_memory") else str(utils.get_chat_id(message))
+        hist_len = len(self._get_structured_history(hist_key)) // 2
+        if hist_len == 0 and hist_key != "global_context":
+            g_len = len(self._get_structured_history("global_context")) // 2
+            if g_len > 0:
+                hist_len = g_len
+        if hist_len == 0 and provider_id in ("agy", "antigravity"):
+            active_cid = getattr(self, "_agy_conversations", {}).get(hist_key) or getattr(self, "_agy_conversations", {}).get("global_context")
+            if active_cid:
+                t_cand = gnx_paths.antigravity_transcript_file(active_cid) if gnx_paths else (Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(active_cid) / ".system_generated" / "logs" / "transcript.jsonl")
+                if t_cand.is_file():
+                    with contextlib.suppress(Exception):
+                        def _count_user_inputs(cand_path):
+                            with open(cand_path, "r", encoding="utf-8", errors="replace") as f:
+                                return sum(1 for line in f if '"type":"USER_INPUT"' in line or '"type": "USER_INPUT"' in line)
+                        hist_len = await asyncio.to_thread(_count_user_inputs, t_cand)
+        max_hist = self.config.get("max_history_length", 0)
+        max_str = f"max <code>{max_hist}</code>" if max_hist > 0 else "max <code>∞</code>"
+        win_info = f" (окно <code>{self.config.get('sliding_window_size', 5)}</code>)" if self.config.get("sliding_window") else ""
+        profile = str(self.config.get("model_profile") or "manual")
+        auto_state = "on" if self.config.get("auto_model", False) else "off"
+        search_state = "on" if self.config.get("google_search", False) else "off"
+        url_state = "on" if self.config.get("google_url_context", True) else "off"
+        code_state = "on" if self.config.get("google_code_execution", False) else "off"
+        thinking_state = str(self.config.get("thinking_effort") or "default")
+        tools_row = (
+            f"{self._ui_icon('tools', '🧩')} <b>Tools:</b> search <code>{search_state}</code> · url <code>{url_state}</code> · code <code>{code_state}</code>"
+        )
+        stat_prov = self._normalize_provider_name()
+        if stat_prov in self.CLI_PROVIDERS:
+            thinking_state = (
+                str(self.config.get(f"{stat_prov}_reasoning_effort") or "default")
+                if stat_prov in self.CLI_EFFORT_CHOICES else "-"
+            )
+            full_access = bool(self.config.get(f"{stat_prov}_yolo", stat_prov == "agy"))
+            tools_row = (
+                f"{self._ui_icon('tools', '🧩')} <b>Агент:</b> доступ <code>{'полный' if full_access else 'ограничен'}</code>"
+                f" · workdir <code>{utils.escape_html(self._resolve_cli_workdir(stat_prov))}</code>"
+            )
+        elif stat_prov != "google":
+            thinking_state = "-"
+            tools_row = f"{self._ui_icon('tools', '🧩')} <b>Tools:</b> <code>Google-инструменты только для Gemini</code>"
+        core_rows = [
+            f"<tg-emoji emoji-id=5253590213917158323>💬</tg-emoji> <b>Запросов:</b> <code>{requests}</code>",
+            f"<tg-emoji emoji-id=5253549669425882943>🔋</tg-emoji> <b>Токены:</b> in <code>{tok_in:,}</code> · out <code>{tok_out:,}</code>",
+            f"<tg-emoji emoji-id=5255971360965930740>🕔</tg-emoji> <b>Время:</b> avg <code>{avg_time}с</code> · min <code>{min_time}с</code> · max <code>{max_time}с</code> · total <code>{total_time}с</code>",
+            f"<tg-emoji emoji-id=5253884483601442590>🔔</tg-emoji> <b>Аптайм:</b> <code>{uptime_str}</code>",
+            f"<tg-emoji emoji-id=5256054975389247793>📛</tg-emoji> <b>Провайдер:</b> <code>{provider}</code>",
+            f"<tg-emoji emoji-id=5256230583717079814>📝</tg-emoji> <b>Модель:</b> <code>{utils.escape_html(model)}</code>",
+            f"<tg-emoji emoji-id=5253952855185829086>⚙️</tg-emoji> <b>Профиль:</b> <code>{utils.escape_html(profile)}</code> · auto <code>{auto_state}</code> · thinking <code>{utils.escape_html(thinking_state)}</code>",
+        ]
+        sys_rows = [
+            tools_row,
+            f"{self._ui_icon('brain', '🧠')} <b>Память:</b> <code>{hist_len}</code> пар{win_info} · {max_str}",
+            f"{self._ui_icon('keys', '🔑')} <b>Ключи:</b> {', '.join(provider_counts) if provider_counts else '<code>нет</code>'}",
+        ]
+        if self._is_minimal_layout():
+            text = "\n".join([
+                f"{self._ui_icon('stats', '≡')} <b>Gemini Status</b> · <code>{provider}</code> / <code>{utils.escape_html(model)}</code>",
+                f"· <b>Запросов:</b> <code>{requests}</code> · <b>Токены:</b> in <code>{tok_in:,}</code> / out <code>{tok_out:,}</code>",
+                f"· <b>Время:</b> avg <code>{avg_time}с</code> (min <code>{min_time}с</code> · max <code>{max_time}с</code>) · <b>Аптайм:</b> <code>{uptime_str}</code>",
+                f"· <b>Профиль:</b> <code>{utils.escape_html(profile)}</code> · auto <code>{auto_state}</code> · thinking <code>{utils.escape_html(thinking_state)}</code>",
+                tools_row,
+                f"· <b>Память:</b> <code>{hist_len}</code> пар{win_info} · {max_str}",
+                f"· <b>Ключи:</b> {', '.join(provider_counts) if provider_counts else '<code>нет</code>'}",
+            ])
+        elif self._is_ascii_layout():
+            text = self._ui_ascii_panel("G E M I N I  •  S T A T U S", [core_rows, sys_rows])
+        else:
+            text = (
+                "<tg-emoji emoji-id=5253713110111365241>📍</tg-emoji> <b>Gemini status</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                + "\n".join(core_rows + sys_rows)
+            )
+        await utils.answer(message, self._apply_ui_theme_text(text))
+
+    async def gkeys(self, message: Message, raw_args: str = ""):
+        now = time.time()
+        lines = []
+        total_g = len(self.api_keys)
+        active_g = sum(1 for k in self.api_keys if self.key_cooldowns.get(k, 0) <= now)
+        lines.append(f"{self._ui_icon('blue_dot', '🔵')} <b>Google Gemini:</b> {active_g}/{total_g} активных")
+        provider_configs = [
+            ("OpenRouter", "openrouter"),
+            ("OpenAI", "openai"),
+            ("Anthropic", "anthropic"),
+            ("DeepSeek", "deepseek"),
+            ("HuggingFace", "huggingface"),
+            ("Qwen", "qwen"),
+            ("Perplexity", "perplexity"),
+            ("Groq", "groq"),
+            ("xAI / Grok", "xai"),
+        ]
+        for label, p_name in provider_configs:
+            keys = self._get_provider_keys(p_name)
+            if not keys:
+                continue
+            active = sum(1 for k in keys if self.key_cooldowns.get(f"{p_name}:{k}", 0) <= now)
+            dot = self._ui_icon("green_dot", "🟢") if active else self._ui_icon("red_dot", "🔴")
+            lines.append(f"{dot} <b>{label}:</b> {active}/{len(keys)} активных")
+        if not lines:
+            lines.append(f"{self._ui_icon('info', 'ℹ️')} Нет настроенных ключей.")
+        entries = "\n".join(lines)
+        if self._is_ascii_layout():
+            text = self._ui_ascii_panel("K E Y S  •  S T A T U S", [lines])
+        else:
+            head_icon = self._ui_icon("keys", "🔑")
+            raw_tpl = self.strings.get("gkeys_status", f"{head_icon} <b>Ключи:</b>\n{{entries}}")
+            if raw_tpl.startswith("🔑 "):
+                raw_tpl = f"{head_icon} " + raw_tpl[len("🔑 "):]
+            text = raw_tpl.format(entries=entries)
+        await utils.answer(message, self._apply_ui_theme_text(text))

@@ -1,5 +1,7 @@
 # CLI-агенты и подписки
 
+Пути вида `gnx/...` и `nexus_...py` - внутри папки `src/`.
+
 CLI-агент - отдельная программа, которую модуль запускает на сервере: Antigravity (`agy`), Claude Code, Codex,
 OpenCode, GitHub Copilot CLI, Qwen CLI. Она работает по вашей подписке или ключу.
 

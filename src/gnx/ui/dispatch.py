@@ -1,0 +1,380 @@
+"""Показ готового ответа."""
+
+import re
+import asyncio
+import uuid
+import contextlib
+from gnx.providers import routing as gnx_provider_routing
+from ..base import logger
+
+
+class UiDispatchMixin:
+    async def _dispatch_final_response(
+        self,
+        *,
+        chat_id: int,
+        base_message_id: int,
+        status_msg,
+        call,
+        provider: str,
+        target_model: str,
+        request_text_for_display: str,
+        result_text: str,
+        mem_indicator: str,
+        _elapsed: float,
+        _tokens_in: int,
+        _tokens_out: int,
+        attempt: int,
+        tool_trace: list,
+        search_icon: str = "",
+        orch_trace_uid: str = None,
+        orch_contrib_count: int = 0,
+        pin_tool_log: bool = False,
+    ):
+        await self._refresh_dynamic_placeholders()
+        text_to_send = self._compose_response_html(
+            provider=provider,
+            model=target_model,
+            request_text=request_text_for_display,
+            result_text=result_text,
+            mem_indicator=mem_indicator,
+            elapsed=_elapsed,
+            input_tokens=_tokens_in,
+            output_tokens=_tokens_out,
+            attempt=attempt,
+            search_icon=search_icon,
+            tool_trace=tool_trace,
+        )
+        buttons = (
+            self._get_inline_buttons(
+                chat_id,
+                base_message_id,
+                orch_trace_uid=orch_trace_uid,
+                orch_contrib_count=orch_contrib_count,
+            )
+            if self.config.get("interactive_buttons", True)
+            else None
+        )
+        low_line, low_rows = self._low_quota_notice(self._normalize_provider_name(provider))
+        if low_line:
+            text_to_send += f"\n\n{low_line}"
+            if buttons is not None and low_rows:
+                buttons = low_rows + buttons
+        if orch_trace_uid and hasattr(self, "_orch_trace_cache") and orch_trace_uid in self._orch_trace_cache:
+            self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
+            self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
+        target = status_msg or call
+        if self.config.get("rich_messages"):
+            rich_md = self._compose_rich_markdown(
+                provider=provider,
+                model=target_model,
+                request_text=request_text_for_display,
+                result_text=result_text,
+                mem_indicator=mem_indicator,
+                elapsed=_elapsed,
+                input_tokens=_tokens_in,
+                output_tokens=_tokens_out,
+                attempt=attempt,
+                search_icon=search_icon,
+                tool_trace=tool_trace,
+                extra_html=low_line,
+                buttons=buttons,
+            )
+            if rich_md and await self._send_rich_final(target, rich_md):
+                self._rich_register_unit_buttons(target, buttons)
+                if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
+                    self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
+                return
+        is_premium = self._user_is_premium()
+        tool_html = self._format_tool_trace_html(tool_trace, live=False, provider=provider)
+        rendered_total = self._rendered_len(text_to_send)
+
+        async def _safe_send_with_fallbacks(txt, markup=None):
+            real_chat = chat_id
+            real_msg_id = None
+            if status_msg and hasattr(status_msg, "unit_id") and hasattr(self, "inline") and hasattr(self.inline, "_units"):
+                unit = self.inline._units.get(status_msg.unit_id) or {}
+                real_chat = unit.get("chat") or real_chat
+                real_msg_id = unit.get("message_id")
+
+            is_inline_target = bool(
+                (call and not status_msg)
+                or (target and hasattr(target, "inline_message_id"))
+            )
+            markups_to_try = [markup, None] if (markup is not None and is_inline_target) else [None]
+            for m in markups_to_try:
+                try:
+                    if call and not status_msg:
+                        res = await call.edit(txt, reply_markup=m) if m is not None else await call.edit(txt)
+                    elif target and hasattr(target, "edit"):
+                        res = await target.edit(txt, reply_markup=m) if m is not None else await target.edit(txt)
+                    elif target:
+                        res = await self._ui_answer(target, txt, reply_markup=m) if m is not None else await self._ui_answer(target, txt)
+                    else:
+                        res = False
+                    if res is not False and res is not None:
+                        return True
+                except Exception as e:
+                    fw_sec = getattr(e, "seconds", None)
+                    if fw_sec or "FloodWait" in type(e).__name__:
+                        wait_time = min(float(fw_sec or 3), 15.0) + 0.5
+                        logger.warning("FloodWait in final dispatch: sleeping %ss...", wait_time)
+                        await asyncio.sleep(wait_time)
+                        try:
+                            if target and hasattr(target, "edit"):
+                                res = await target.edit(txt, reply_markup=m) if m is not None else await target.edit(txt)
+                                if res is not False and res is not None:
+                                    return True
+                        except Exception:
+                            pass
+                    elif "MessageNotModified" in type(e).__name__:
+                        return True
+                    logger.debug("Dispatch edit attempt error: %s", e)
+
+            if real_chat and real_msg_id:
+                try:
+                    await self.client.edit_message(real_chat, real_msg_id, txt, parse_mode="html")
+                    return True
+                except Exception as e:
+                    if "MessageNotModified" in type(e).__name__:
+                        return True
+                    logger.debug("Direct client.edit_message failed: %s", e)
+
+            fb_quote = txt.replace('<blockquote expandable="true">', '<blockquote>').replace("<blockquote expandable='true'>", '<blockquote>')
+            fb_no_emoji = re.sub(r'<(?:tg-)?emoji[^>]*>(.*?)</(?:tg-)?emoji>', r'\1', fb_quote)
+            fb_no_emoji = re.sub(r'</?(?:tg-)?emoji[^>]*>', '', fb_no_emoji)
+            plain_text = re.sub(r'<[^>]+>', '', txt)[:4000]
+
+            for candidate, mode in [(fb_quote, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
+                try:
+                    if target and hasattr(target, "edit"):
+                        res = await target.edit(candidate)
+                        if res is not False and res is not None:
+                            return True
+                    if real_chat and real_msg_id:
+                        await self.client.edit_message(real_chat, real_msg_id, candidate, parse_mode=mode)
+                        return True
+                except Exception as e:
+                    if "MessageNotModified" in type(e).__name__:
+                        return True
+                    logger.debug("Fallback candidate failed: %s", e)
+
+            target_peer = chat_id or (getattr(target, "chat_id", None) if target else None)
+            if target_peer:
+                logger.warning("All edit attempts failed in dispatch, sending fresh message to chat...")
+                sent = False
+                for candidate, mode in [(txt, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
+                    try:
+                        await self.client.send_message(target_peer, candidate, reply_to=base_message_id, parse_mode=mode)
+                        sent = True
+                        break
+                    except Exception as send_err:
+                        logger.debug("Terminal send candidate failed: %s", send_err)
+                if sent:
+                    if target and hasattr(target, "delete"):
+                        with contextlib.suppress(Exception):
+                            await target.delete()
+                    elif real_chat and real_msg_id:
+                        with contextlib.suppress(Exception):
+                            await self.client.delete_messages(real_chat, real_msg_id)
+                    return True
+            return False
+
+        if rendered_total <= 4000:
+            ok = await _safe_send_with_fallbacks(text_to_send, markup=buttons)
+            if ok:
+                return
+
+        is_min = self._is_minimal_layout()
+        mem_clean_hint = re.sub(r'<[^>]+>', '', str(mem_indicator or '')).strip()
+        prompt_text = str(request_text_for_display or "")
+        max_prompt_len = 600 if len(prompt_text) > 600 else len(prompt_text)
+        prompt_disp = (prompt_text[:max_prompt_len] + "...") if len(prompt_text) > max_prompt_len else prompt_text
+        question_html = f"<blockquote expandable='true'>{self._prompt_quote_html(prompt_disp)}</blockquote>"
+
+        if is_min and not str(self.config.get("response_header_template") or "").strip():
+            min_title = self._response_title_html(
+                provider, target_model, _elapsed,
+                input_tokens=_tokens_in, output_tokens=_tokens_out,
+                attempt=attempt, tool_count=self._tool_trace_count(tool_trace), memory_hint=mem_clean_hint,
+            )
+            header_p0 = self._normalize_tg_emoji(
+                f"{min_title}\n\n"
+                f"{self._request_label_html(provider)}\n"
+                f"{question_html}\n\n"
+                f"{self._response_label_html(provider, search_icon=search_icon)}"
+            )
+            compact_title = self._response_title_html(provider, target_model, _elapsed, tool_count=0, memory_hint=mem_clean_hint)
+            compact_header = self._normalize_tg_emoji(
+                f"{compact_title}\n\n"
+                f"{self._response_label_html(provider, search_icon=search_icon)}"
+            )
+        else:
+            header_p0 = self._normalize_tg_emoji(
+                f"{self._response_title_html(provider, target_model, _elapsed, input_tokens=_tokens_in, output_tokens=_tokens_out, attempt=attempt, tool_count=self._tool_trace_count(tool_trace), memory_hint=mem_clean_hint)}\n"
+                f"{mem_indicator}\n\n"
+                f"{self._request_label_html(provider)}\n"
+                f"{question_html}\n\n"
+                f"{self._response_label_html(provider, search_icon=search_icon)}"
+            )
+            compact_title = self._response_title_html(provider, target_model, _elapsed, tool_count=0, memory_hint=mem_clean_hint)
+            compact_header = self._normalize_tg_emoji(
+                f"{mem_indicator}\n"
+                f"{compact_title}\n\n"
+                f"{self._response_label_html(provider, search_icon=search_icon)}"
+            )
+
+        header_p0_len = self._rendered_len(header_p0)
+        first_page_limit = max(800, min(3000, 3900 - header_p0_len))
+        subsequent_page_limit = 3300
+        if pin_tool_log and tool_html:
+            reserve = self._rendered_len(tool_html) + 4
+            first_page_limit = max(600, first_page_limit - reserve)
+            subsequent_page_limit = max(1200, subsequent_page_limit - reserve)
+
+        edit_only = bool(call) and not (getattr(call, "chat_id", None) and getattr(call, "message_id", None))
+        use_pagination = edit_only or bool(self.config.get("inline_pagination", True))
+        chunks = self._paginate_text(result_text, limit=subsequent_page_limit, first_limit=first_page_limit)
+
+        if use_pagination and len(chunks) > 1:
+            uid = uuid.uuid4().hex[:6]
+            self._save_pager_entry(
+                uid,
+                {
+                    "chunks": chunks,
+                    "total": len(chunks),
+                    "header": header_p0,
+                    "compact_header": compact_header,
+                    "chat_id": chat_id,
+                    "msg_id": base_message_id,
+                    "tool_html": tool_html,
+                    "pin_tool": bool(pin_tool_log),
+                    "orch_uid": orch_trace_uid or "",
+                    "orch_count": int(orch_contrib_count or 0),
+                },
+            )
+            if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
+                self._orch_trace_cache[orch_trace_uid]["pager_uid"] = uid
+            await self._render_page(uid, 0, target)
+            return
+
+        if len(result_text) <= 15000:
+            part0_body = self._format_response_with_smart_separation(self._markdown_to_html(chunks[0]), use_quotes=True)
+            part0_text = self._normalize_tg_emoji(f"{header_p0}\n{part0_body}")
+            if len(chunks) == 1 and tool_html and self._rendered_len(part0_text) + self._rendered_len(tool_html) + 2 <= 4000:
+                part0_text += f"\n\n{tool_html}"
+            part0_text = self._clamp_rendered_html(part0_text, 4000)
+
+            await _safe_send_with_fallbacks(part0_text, markup=buttons if len(chunks) == 1 else None)
+
+            for idx, chunk in enumerate(chunks[1:], start=1):
+                chunk_body = self._format_response_with_smart_separation(self._markdown_to_html(chunk), use_quotes=True)
+                chunk_header = f"{compact_header} <i>(лист {idx + 1}/{len(chunks)})</i>"
+                chunk_text = self._normalize_tg_emoji(f"{chunk_header}\n{chunk_body}")
+                is_last = (idx == len(chunks) - 1)
+                if is_last and tool_html and self._rendered_len(chunk_text) + self._rendered_len(tool_html) + 2 <= 4000:
+                    chunk_text += f"\n\n{tool_html}"
+                chunk_text = self._clamp_rendered_html(chunk_text, 4000)
+                btn = buttons if is_last else None
+                try:
+                    target_peer = chat_id or (getattr(status_msg, "chat_id", None) if status_msg else None)
+                    if target_peer:
+                        await self.client.send_message(target_peer, chunk_text, reply_to=base_message_id, reply_markup=btn, parse_mode="html")
+                except Exception as send_err:
+                    logger.warning("Failed to send chunk %d: %s", idx, send_err)
+            return
+
+        fallback_name = f"{self._provider_response_style(provider)['file']}_response.txt"
+        title_html = self._response_title_html(provider, target_model, _elapsed, input_tokens=_tokens_in, output_tokens=_tokens_out, attempt=attempt, tool_count=self._tool_trace_count(tool_trace))
+        if call:
+            await self._send_answer_file(
+                call.chat_id,
+                provider,
+                target_model,
+                request_text_for_display,
+                result_text,
+                reply_to=call.message_id,
+                title_html=title_html,
+                tool_trace=tool_trace,
+                fallback_name=fallback_name,
+            )
+        elif status_msg:
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+            await self._send_answer_file(
+                chat_id,
+                provider,
+                target_model,
+                request_text_for_display,
+                result_text,
+                reply_to=base_message_id,
+                title_html=title_html,
+                tool_trace=tool_trace,
+                fallback_name=fallback_name,
+            )
+
+    @staticmethod
+    async def _stop_live_callbacks(live_trace_cb, stream_cb=None) -> None:
+        if live_trace_cb:
+            if hasattr(live_trace_cb, "stop"):
+                with contextlib.suppress(Exception):
+                    await live_trace_cb.stop()
+            elif hasattr(live_trace_cb, "state"):
+                task = live_trace_cb.state.get("task")
+                if task and not task.done():
+                    task.cancel()
+        if stream_cb:
+            if hasattr(stream_cb, "stop"):
+                with contextlib.suppress(Exception):
+                    await stream_cb.stop()
+            elif hasattr(stream_cb, "flush"):
+                with contextlib.suppress(Exception):
+                    await stream_cb.flush()
+            elif hasattr(stream_cb, "state"):
+                task = stream_cb.state.get("task")
+                if task and not task.done():
+                    task.cancel()
+
+    def _record_session_stats_turn(self, elapsed: float, tokens_in: int, tokens_out: int) -> None:
+        self.session_stats["requests"] += 1
+        self.session_stats["tokens_in"] += tokens_in
+        self.session_stats["tokens_out"] += tokens_out
+        self.session_stats["times"].append(elapsed)
+        if len(self.session_stats["times"]) > 200:
+            self.session_stats["times"] = self.session_stats["times"][-200:]
+        self._save_session_stats()
+
+    async def _reply_with_generation_error(
+        self,
+        error: Exception,
+        *,
+        chat_id,
+        base_message_id,
+        attempt: int,
+        regeneration: bool,
+        impersonation_mode: bool,
+        call,
+        status_msg,
+        log_prefix: str = "Gemini error",
+    ) -> None:
+        error_text = self._handle_error(error)
+        error_buttons = gnx_provider_routing.build_retry_error_markup(
+            chat_id,
+            base_message_id,
+            attempt,
+            regeneration=regeneration,
+            impersonation_mode=impersonation_mode,
+        )
+        if error_buttons and not impersonation_mode:
+            switch_rows = []
+            with contextlib.suppress(Exception):
+                switch_rows = self._sub_switch_rows(str(error), chat_id, base_message_id, attempt, regeneration)
+            if switch_rows:
+                error_text += "\n\n<b>Лимит подписки.</b> Выберите другую - запрос повторится на ней:"
+                error_buttons = switch_rows + error_buttons
+        if impersonation_mode:
+            logger.error(f"{log_prefix}: {error_text}")
+        elif call:
+            await call.edit(error_text, reply_markup=error_buttons)
+        elif status_msg:
+            await self._ui_answer(status_msg, error_text, reply_markup=error_buttons)

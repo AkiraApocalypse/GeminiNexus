@@ -22,7 +22,8 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
   или данных мало, модель уточняет кнопками и ждёт ответа.
 - **Оркестратор.** Несколько моделей работают вместе: совет, конвейер или делегирование.
 - **Память.** История диалогов, скользящее окно, заметки ИИ, база знаний, темы.
-- **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md).
+- **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md). Изменения по версиям:
+  [CHANGELOG.md](CHANGELOG.md).
 
 ### Установка
 
@@ -182,6 +183,21 @@ Telegram. Статичный IP и защита страны снижают ри
 - ставьте Heroku в домашнюю папку Linux (`~`), **не** в `/mnt/c/…` - там медленно и не работают права на файлы с ключами;
 - если закрыть окно терминала, WSL может выключиться вместе с ботом (`vmIdleTimeout=-1` в `.wslconfig` или systemd);
 - подписки CLI (agy, Claude Code, Codex) нужно войти **внутри WSL** - вход в Windows-версии модуль не видит.
+
+### Исходники и сборка
+
+Код лежит в `src/`: основной файл `src/GeminiNexus.py` и части в `src/gnx/` по областям
+([что где](docs/README.md)). Файл для установки собирается из них одной командой:
+
+```
+python3 build_single.py
+```
+
+Получается `dist/GeminiNexus.py` - тот самый файл, что лежит в репозитории, так что можно проверить: в нём то же,
+что и в исходниках. Через `.dlm` и `.lm` ставьте только его: файлы из `src/` по отдельности не запускаются.
+Рабочие комментарии разработки в публичные исходники не входят.
+
+Правки присылайте в `src/` (Issues или Pull Request); `dist/` пересобирается из них.
 
 ### Авторы
 
@@ -378,6 +394,19 @@ Nothing in the code blocks it, but:
   files don't work;
 - closing the terminal may shut WSL down together with the bot (`vmIdleTimeout=-1` in `.wslconfig`, or systemd);
 - log in to CLI subscriptions (agy, Claude Code, Codex) **inside WSL** - the module can't see Windows-side logins.
+
+### Sources and build
+
+The code is in `src/`: the main file `src/GeminiNexus.py` and the parts in `src/gnx/`, grouped by area. The file you
+install is built from them with one command:
+
+```
+python3 build_single.py
+```
+
+The result is `dist/GeminiNexus.py`, the same file that is in this repository, so you can check that it holds what the
+sources hold. Install only that file with `.dlm` / `.lm`: files from `src/` don't run on their own. Development
+comments are not part of the public sources. Send changes against `src/`; `dist/` is rebuilt from it.
 
 ### Authors
 

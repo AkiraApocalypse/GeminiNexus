@@ -1,0 +1,335 @@
+"""Ответ по мере генерации."""
+
+import re
+import time
+import asyncio
+import contextlib
+
+
+class UiStreamingMixin:
+    def _clean_stream_chunk(self, text: str) -> str:
+        raw = str(text or "")
+        if not raw:
+            return ""
+        cleaned = self._strip_bridge_json_from_text(raw)
+        if "```json" in cleaned:
+            cleaned = cleaned.split("```json")[0]
+        elif "```" in cleaned and cleaned.count("```") % 2 == 1:
+            idx = cleaned.rfind("```")
+            rest = cleaned[idx+3:].strip()
+            if rest.startswith("{") or "action" in rest or rest.lower().startswith("json"):
+                cleaned = cleaned[:idx]
+        match = re.search(r'\{\s*"(?:action|telegram_action)"[^\}]*$', cleaned)
+        if match:
+            cleaned = cleaned[:match.start()]
+        cleaned = cleaned.strip()
+        if not cleaned and "action" in raw:
+            cleaned = self._sanitize_raw_action_leak(raw).strip()
+        return cleaned
+
+    async def _resolve_status_msg(self, status_msg=None, status_task=None, chat_id=None):
+        if status_msg is not None:
+            return status_msg
+        if status_task is None:
+            return None
+        try:
+            resolved = await status_task
+        except asyncio.CancelledError:
+            return None
+        except Exception:
+            return None
+        if chat_id and chat_id in getattr(self, "_request_sessions", {}):
+            self._request_sessions[chat_id]["status_msg"] = resolved
+        return resolved
+
+    def _get_or_create_live_runner(
+        self,
+        target,
+        status_msg,
+        call,
+        state: dict,
+        *,
+        provider: str = "google",
+        model: str = "model",
+        request_text: str = "",
+        mem_indicator: str = "",
+        attempt: int = 1,
+        search_icon: str = "",
+        interval: float = 1.2,
+    ):
+        if "_runner" in state:
+            return state["_runner"]
+        if status_msg is not None and state.get("status_msg") is None:
+            state["status_msg"] = status_msg
+        if call is not None and state.get("_call") is None:
+            state["_call"] = call
+
+        async def _do_render(force: bool = False):
+            nonlocal status_msg, target
+            if state.get("stopped"):
+                return
+            if status_msg is None and state.get("status_msg") is not None:
+                status_msg = state["status_msg"]
+                target = status_msg or call
+            if status_msg is None and state.get("status_task") is not None:
+                st_task = state["status_task"]
+                if not st_task.done():
+                    state["pending"] = True
+                    if not state.get("_wait_task") or state["_wait_task"].done():
+                        async def _render_when_ready():
+                            resolved = await self._resolve_status_msg(
+                                status_task=st_task, chat_id=state.get("chat_id")
+                            )
+                            state["status_msg"] = resolved
+                            if not state.get("stopped") and state.get("pending") and (resolved or call):
+                                await _do_render(force=True)
+                        state["_wait_task"] = asyncio.create_task(_render_when_ready())
+                    return
+                status_msg = await self._resolve_status_msg(
+                    status_task=st_task, chat_id=state.get("chat_id")
+                )
+                state["status_msg"] = status_msg
+                target = status_msg or call
+            if not target:
+                return
+            now = time.time()
+            diff = now - state.get("ts", 0.0)
+
+            if not force and state.get("ts", 0.0) > 0.0 and diff < interval:
+                state["pending"] = True
+                if not state.get("task") or state["task"].done():
+                    async def _delayed_render():
+                        await asyncio.sleep(max(0.1, interval - (time.time() - state.get("ts", 0.0))))
+                        if not state.get("stopped") and state.get("pending"):
+                            await _do_render(force=True)
+                    state["task"] = asyncio.create_task(_delayed_render())
+                return
+
+            if state.get("busy"):
+                state["pending"] = True
+                return
+
+            state["busy"] = True
+            state["pending"] = False
+            try:
+                state["ts"] = time.time()
+                cur_text = str(state.get("text") or "").strip()
+                cur_trace = state.get("trace") or []
+                res_text = cur_text if cur_text else ("<i>агент выполняет действия...</i>" if cur_trace else "<i>думаю...</i>")
+                calc_elapsed = round(state.get("last_elapsed") or (state["ts"] - (state.get("t_start") or state["ts"])), 1)
+                cur_mem = state.get("mem_indicator", mem_indicator)
+                if self._rich_enabled() and not state.get("rich_failed"):
+                    rich_live = self._compose_rich_markdown(
+                        provider=provider, model=model, request_text=request_text, result_text=cur_text,
+                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=0, output_tokens=0,
+                        attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
+                        ask=state.get("ask"),
+                    )
+                    if rich_live:
+                        if state.get("stopped") or rich_live == state.get("last_body"):
+                            return
+                        if await self._send_rich_final(target, rich_live):
+                            state["last_body"] = rich_live
+                            return
+                        state["rich_failed"] = True
+                live_body = self._compose_response_html(
+                    provider=provider,
+                    model=model,
+                    request_text=request_text,
+                    result_text=res_text,
+                    mem_indicator=cur_mem,
+                    elapsed=calc_elapsed,
+                    input_tokens=0,
+                    output_tokens=0,
+                    attempt=attempt,
+                    search_icon=(search_icon or "") + " ⌛",
+                    tool_trace=cur_trace,
+                    live=bool(cur_trace),
+                    streaming=True,
+                )
+                if self._rendered_len(live_body) > 3900:
+                    overflow = self._rendered_len(live_body) - 3750
+                    safe_len = max(200, len(res_text) - overflow)
+                    capped_text = res_text[:safe_len].rstrip() + "\n\n<i>⏳ [генерация продолжается... ответ будет разбит на листы]</i>"
+                    live_body = self._compose_response_html(
+                        provider=provider,
+                        model=model,
+                        request_text=request_text,
+                        result_text=capped_text,
+                        mem_indicator=cur_mem,
+                        elapsed=calc_elapsed,
+                        input_tokens=0,
+                        output_tokens=0,
+                        attempt=attempt,
+                        search_icon=(search_icon or "") + " ⌛",
+                        tool_trace=cur_trace,
+                        live=bool(cur_trace),
+                        streaming=True,
+                    )
+                if state.get("stopped") or live_body == state.get("last_body"):
+                    return
+                state["last_body"] = live_body
+                try:
+                    body_to_send = live_body
+                    res = None
+                    if call and not status_msg:
+                        res = await call.edit(body_to_send)
+                    elif hasattr(status_msg, "edit"):
+                        res = await status_msg.edit(body_to_send)
+                    else:
+                        res = await self._ui_answer(status_msg, body_to_send)
+                    if res is False:
+                        real_chat = None
+                        real_msg_id = None
+                        if status_msg and hasattr(status_msg, "unit_id") and hasattr(self, "inline") and hasattr(self.inline, "_units"):
+                            unit = self.inline._units.get(status_msg.unit_id) or {}
+                            real_chat = unit.get("chat")
+                            real_msg_id = unit.get("message_id")
+                        elif status_msg and hasattr(status_msg, "chat_id") and hasattr(status_msg, "id"):
+                            real_chat = status_msg.chat_id
+                            real_msg_id = status_msg.id
+                        if real_chat and real_msg_id:
+                            with contextlib.suppress(Exception):
+                                await self.client.edit_message(real_chat, real_msg_id, body_to_send, parse_mode="html")
+                                res = True
+                except Exception as edit_err:
+                    fw_sec = getattr(edit_err, "seconds", None)
+                    if fw_sec or "FloodWait" in type(edit_err).__name__:
+                        state["ts"] = time.time() + float(fw_sec or 3.0)
+            finally:
+                state["busy"] = False
+                if not state.get("stopped") and state.get("pending"):
+                    if not state.get("task") or state["task"].done():
+                        async def _catchup():
+                            await asyncio.sleep(max(0.1, interval - (time.time() - state.get("ts", 0.0))))
+                            if not state.get("stopped") and state.get("pending"):
+                                await _do_render(force=True)
+                        state["task"] = asyncio.create_task(_catchup())
+
+        state["_runner"] = _do_render
+        return _do_render
+
+    def _make_stream_debouncer(
+        self,
+        status_msg,
+        call=None,
+        *,
+        interval: float = 0.6,
+        provider: str = "google",
+        model: str = "model",
+        request_text: str = "",
+        mem_indicator: str = "",
+        attempt: int = 1,
+        search_icon: str = "",
+        tool_trace = None,
+        shared_state: dict = None,
+    ):
+        target = status_msg or call
+        state = shared_state if shared_state is not None else {"ts": 0.0, "text": "", "task": None, "trace": list(tool_trace or []), "busy": False, "pending": False, "last_body": "", "stopped": False}
+        runner = self._get_or_create_live_runner(
+            target, status_msg, call, state,
+            provider=provider, model=model, request_text=request_text,
+            mem_indicator=mem_indicator, attempt=attempt, search_icon=search_icon, interval=interval,
+        )
+
+        async def on_chunk(partial_text: str, elapsed: float):
+            nonlocal state
+            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+                return
+            if not state.get("t_start"):
+                state["t_start"] = time.time() - max(0.0, elapsed)
+            clean = self._clean_stream_chunk(partial_text)
+            if not clean and not state.get("text"):
+                return
+            if clean:
+                state["text"] = clean
+            state["last_elapsed"] = elapsed
+            force_first = False
+            if clean and not state.get("had_text") and len(clean) >= 8:
+                state["had_text"] = True
+                force_first = True
+            await runner(force=force_first)
+
+        async def stop():
+            if state.get("stopped"):
+                return
+            state["stopped"] = True
+            for tkey in ("task", "_wait_task"):
+                t_obj = state.get(tkey)
+                if t_obj and not t_obj.done():
+                    t_obj.cancel()
+            for _ in range(20):
+                if not state.get("busy"):
+                    break
+                await asyncio.sleep(0.05)
+            last_ts = state.get("ts", 0.0)
+            if last_ts > 0.0:
+                elapsed_since_last_edit = time.time() - last_ts
+                if elapsed_since_last_edit < 0.35:
+                    await asyncio.sleep(0.35 - elapsed_since_last_edit)
+
+        async def flush():
+            await stop()
+
+        on_chunk.state = state
+        on_chunk.flush = flush
+        on_chunk.stop = stop
+        return on_chunk
+
+    def _make_live_trace_debouncer(
+        self,
+        status_msg,
+        call=None,
+        *,
+        provider: str = "google",
+        model: str = "model",
+        request_text: str = "",
+        mem_indicator: str = "",
+        attempt: int = 1,
+        t_start: float = 0.0,
+        interval: float = 1.2,
+        shared_state: dict = None,
+    ):
+        target = status_msg or call
+        has_target = bool(target or (isinstance(shared_state, dict) and (shared_state.get("status_msg") or shared_state.get("status_task"))))
+        if not has_target or not self.config.get("show_agent_log", True):
+            return None
+        state = shared_state if shared_state is not None else {"ts": 0.0, "task": None, "trace": [], "busy": False, "pending": False, "text": "", "last_body": "", "stopped": False}
+        if t_start and not state.get("t_start"):
+            state["t_start"] = t_start
+        runner = self._get_or_create_live_runner(
+            target, status_msg, call, state,
+            provider=provider, model=model, request_text=request_text,
+            mem_indicator=mem_indicator, attempt=attempt, search_icon="", interval=interval,
+        )
+
+        async def on_step(current_trace):
+            nonlocal state
+            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+                return
+            state["trace"] = list(current_trace) if current_trace else []
+            is_active = any(
+                isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
+                for x in state["trace"][-2:]
+            )
+            await runner(force=is_active)
+
+        async def stop():
+            if state.get("stopped"):
+                return
+            state["stopped"] = True
+            if state.get("task") and not state["task"].done():
+                state["task"].cancel()
+            for _ in range(20):
+                if not state.get("busy"):
+                    break
+                await asyncio.sleep(0.05)
+            last_ts = state.get("ts", 0.0)
+            if last_ts > 0.0:
+                elapsed_since_last_edit = time.time() - last_ts
+                if elapsed_since_last_edit < 1.0:
+                    await asyncio.sleep(1.0 - elapsed_since_last_edit)
+
+        on_step.state = state
+        on_step.stop = stop
+        return on_step

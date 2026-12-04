@@ -1,0 +1,540 @@
+"""Запуск Antigravity (agy) и его сессии."""
+
+import re
+import os
+import time
+import asyncio
+import uuid
+import json
+import contextlib
+import html
+import signal
+from datetime import datetime
+from gnx import paths as gnx_paths, safe_fs as gnx_safe_fs
+from ..base import CLI_LINE_LIMIT, _scrub_secrets, logger
+
+
+class CliAgyMixin:
+    def _get_agy_session_id(self, chat_key: str, force_new: bool = False) -> str:
+        if not hasattr(self, "_agy_conversations") or not isinstance(self._agy_conversations, dict):
+            self._agy_conversations = {}
+        chat_key = str(chat_key or "default")
+        if force_new or chat_key not in self._agy_conversations or not self._agy_conversations[chat_key]:
+            new_id = str(uuid.uuid4())
+            self._agy_conversations[chat_key] = new_id
+            self.db.set(self.strings["name"], "agy_conversations", self._agy_conversations)
+        return self._agy_conversations[chat_key]
+
+    def _reset_agy_session(self, chat_key: str) -> str:
+        new_id = self._get_agy_session_id(chat_key, force_new=True)
+        self._write_agy_history_file(new_id, [])
+        return new_id
+
+    def _write_agy_history_file(self, session_id: str, history: list) -> str:
+        brain_dir = str(gnx_paths.antigravity_session_dir(session_id)) if gnx_paths else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain", str(session_id))
+        hist_path = os.path.join(brain_dir, "chat_history.txt")
+        recent_history = history[-30:] if len(history) > 30 else history
+        lines = [
+            f"# История диалога сессии Antigravity: {session_id}",
+            f"# Сообщений в файле: {len(recent_history)} (всего в памяти: {len(history)})",
+            "",
+        ]
+        user_tz = self._get_user_tz()
+        for idx, item in enumerate(recent_history, 1):
+            role = "Пользователь" if item.get("role") == "user" else "Ассистент"
+            content = str(item.get("content") or "").strip()
+            content = re.sub(r"^\[\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}\]\s*", "", content)
+            if len(content) > 1500:
+                content = content[:1500] + "... [сокращено]"
+            date_str = ""
+            if "date" in item and item["date"] and user_tz:
+                try:
+                    dt = datetime.fromtimestamp(item["date"], user_tz)
+                    date_str = f" [{dt.strftime('%d.%m.%Y %H:%M')}]"
+                except Exception:
+                    pass
+            lines.append(f"[{idx}] {role}{date_str}:\n{content}\n")
+
+        try:
+            root = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
+            if gnx_safe_fs:
+                gnx_safe_fs.write_text(hist_path, "\n".join(lines), root)
+            else:
+                os.makedirs(brain_dir, exist_ok=True)
+                with open(hist_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines))
+        except Exception as e:
+            logger.warning(f"Не удалось записать chat_history.txt: {e}")
+        return hist_path
+
+    @staticmethod
+    def _agy_api_key_error_kind(text: str) -> str:
+        low = str(text or "").lower()
+        if any(m in low for m in ("api key not valid", "api_key_invalid", "api key expired", "permission_denied", "error 401", "error 403")):
+            return "invalid"
+        if any(m in low for m in ("exceeded your current quota", "resource_exhausted", "error 429", "quota")):
+            return "quota"
+        if any(m in low for m in ("error 503", "status 503", "high demand")):
+            return "overloaded"
+        return ""
+
+    def _agy_api_key_command(self, cmd: list, target_model: str, cli_timeout: int) -> list:
+        low_model = str(target_model or "").lower()
+        drop_model = bool(low_model) and (not low_model.startswith("gemini-") or "orchestrator" in low_model)
+        out = [cmd[0], "--settings", self._AGY_API_KEY_SETTINGS]
+        rest = list(cmd[1:])
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            paired = i + 1 < len(rest)
+            if paired and (tok in {"--settings", "--print-timeout"} or (drop_model and tok in {"--model", "--effort"})):
+                i += 2
+                continue
+            out.append(tok)
+            i += 1
+        out.extend(["--print-timeout", f"{max(30, int(cli_timeout) - 5)}s"])
+        return out
+
+    async def _run_agy_on_api_keys(
+        self,
+        *,
+        cmd: list,
+        actual_prompt: str,
+        env: dict,
+        workdir: str,
+        chat_id,
+        chat_key: str,
+        is_sliding: bool,
+        force_conv,
+        cli_timeout: int,
+        on_chunk,
+        on_step,
+        trace_sink,
+        provider: str,
+        model_name: str,
+        target_model: str,
+        keep_conversation: bool = True,
+    ) -> str:
+        pool = getattr(self, "agy_pool", None)
+        if pool is None:
+            raise RuntimeError("agy по API-ключу недоступен: не загружен nexus_agy_pool.")
+        keys = self._get_sorted_keys()[: self._AGY_API_KEY_MAX_KEYS]
+        if not keys:
+            raise RuntimeError(
+                "agy работает по API-ключу (.gcfg → CLI → Antigravity → 🔑 Вход), но в api_key нет "
+                "доступных Google-ключей: добавьте ключ или верните вход «subscription»."
+            )
+        run_cmd = self._agy_api_key_command(cmd, target_model, cli_timeout)
+        initial_sink_len = len(trace_sink) if trace_sink is not None else 0
+        t_start = time.time()
+        problems = []
+        for idx, api_key in enumerate(keys, 1):
+            if trace_sink is not None:
+                del trace_sink[initial_sink_len:]
+            result_text, stdout_lines, stderr_lines, agy_error_text, rc = await self._run_agy_attempt(
+                cmd=run_cmd,
+                actual_prompt=actual_prompt,
+                attempt_env=pool.api_key_subprocess_env(api_key, env),
+                workdir=workdir,
+                chat_id=chat_id,
+                chat_key=chat_key,
+                is_sliding=is_sliding,
+                force_conv=force_conv,
+                cli_timeout=cli_timeout,
+                on_chunk=on_chunk,
+                on_step=on_step,
+                trace_sink=trace_sink,
+                initial_sink_len=initial_sink_len,
+                provider=provider,
+                model_name=model_name,
+                target_model=target_model,
+                t_start=t_start,
+                keep_conversation=keep_conversation,
+            )
+            if result_text:
+                return _scrub_secrets(result_text.strip())
+            err_report = "\n".join(stderr_lines).strip() or agy_error_text or "\n".join(stdout_lines).strip()
+            kind = self._agy_api_key_error_kind(err_report)
+            tools_ran = bool(trace_sink is not None and self._has_executed_tools(trace_sink[initial_sink_len:]))
+            if kind in {"invalid", "quota"} and not tools_ran:
+                self._set_key_cooldown(
+                    api_key,
+                    86400 * 365 if kind == "invalid" else self._extract_retry_delay_seconds(err_report, 3600),
+                )
+                problems.append(f"ключ #{idx}: {'недействителен' if kind == 'invalid' else 'исчерпана квота'}")
+                if idx < len(keys):
+                    logger.warning(
+                        "agy (API key): key #%d %s, trying the next key",
+                        idx,
+                        "is invalid" if kind == "invalid" else "is out of quota",
+                    )
+                    continue
+                raise RuntimeError("agy по API-ключу: нет рабочего ключа - " + "; ".join(problems) + ".")
+            if kind == "overloaded":
+                raise RuntimeError(
+                    "Gemini API перегружен (503 «high demand»): повторите позже или выберите другую модель."
+                )
+            if rc != 0:
+                if "conversation" in err_report.lower() and chat_key and keep_conversation:
+                    self._reset_agy_session(chat_key)
+                raise RuntimeError(f"agy (API key) exit {rc}: {_scrub_secrets(err_report)[:500]}")
+            if agy_error_text:
+                raise RuntimeError(f"agy (API key) error: {_scrub_secrets(agy_error_text)[:500]}")
+            return _scrub_secrets("\n".join(stdout_lines).strip())
+        raise RuntimeError("agy по API-ключу: нет рабочего ключа.")
+
+    async def _run_agy_attempt(
+        self,
+        cmd: list,
+        actual_prompt: str,
+        attempt_env: dict,
+        workdir: str,
+        chat_id,
+        chat_key: str,
+        is_sliding: bool,
+        force_conv,
+        cli_timeout: int,
+        on_chunk,
+        on_step,
+        trace_sink,
+        initial_sink_len: int,
+        provider: str,
+        model_name: str,
+        target_model: str,
+        t_start: float,
+        file_paths=None,
+        keep_conversation: bool = True,
+    ) -> tuple:
+        run_cmd, run_env, workdir = await self._agy_sandbox_wrap(cmd, attempt_env, workdir, chat_id, file_paths)
+        proc = await asyncio.create_subprocess_exec(
+            *run_cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=run_env,
+            cwd=workdir,
+            start_new_session=True,
+            limit=CLI_LINE_LIMIT,
+        )
+        matched_k = self._match_session_key(chat_id)
+        if matched_k and matched_k in self._request_sessions:
+            self._request_sessions[matched_k]["proc"] = proc
+        stdout_lines = []
+        stderr_lines = []
+        result_text = ""
+        agy_error_text = ""
+        last_usage = None
+        agy_conv_id = force_conv or None
+        agy_tool_trace = []
+        tool_steps_map = {}
+        result_seen = killed_after_result = False
+
+        async def _write_stdin():
+            try:
+                proc.stdin.write(actual_prompt.encode("utf-8"))
+                await proc.stdin.drain()
+            except Exception as exc:
+                logger.debug("agy stdin write error: %s", exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+                    await proc.stdin.wait_closed()
+
+        async def _sync_trace():
+            if trace_sink is not None:
+                del trace_sink[initial_sink_len:]
+                trace_sink.extend(agy_tool_trace)
+            if on_step and self.config.get("show_agent_log", True):
+                pub = list(trace_sink) if trace_sink is not None else list(agy_tool_trace)
+                with contextlib.suppress(Exception):
+                    await on_step(pub)
+
+        done_event = asyncio.Event()
+
+        async def _read_stdout():
+            nonlocal result_text, last_usage, agy_conv_id, agy_error_text, result_seen
+            while not done_event.is_set():
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                raw_line = line.decode("utf-8", errors="replace")
+                text = raw_line.strip()
+                if not text:
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                    cid = ev.get("conversation_id") or ev.get("result", {}).get("conversation_id") or ev.get("init", {}).get("conversation_id")
+                    if cid:
+                        agy_conv_id = cid
+                        if chat_key and keep_conversation and not is_sliding:
+                            if not hasattr(self, "_agy_conversations"):
+                                self._agy_conversations = {}
+                            if self._agy_conversations.get(chat_key) != cid:
+                                self._agy_conversations[chat_key] = cid
+                                self.db.set(self.strings["name"], "agy_conversations", self._agy_conversations)
+                    usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
+                    if usage:
+                        u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
+                        u_out = int(usage.get("output_tokens") or 0)
+                        last_usage = {
+                            "input_tokens": u_in,
+                            "output_tokens": u_out,
+                            "total_tokens": int(usage.get("total_tokens") or (u_in + u_out)),
+                        }
+
+                    st = ev.get("step_update") or {}
+                    if isinstance(st, dict) and st.get("step_type") == "tool":
+                        s_idx = st.get("step_index", len(agy_tool_trace) + 1)
+                        s_name = st.get("tool_name") or st.get("tool_info", {}).get("name") or "tool"
+                        s_state = str(st.get("state") or "").upper()
+                        t_info = st.get("tool_info") or {}
+                        t_params = t_info.get("parameters") or {}
+
+                        raw_args = t_params.get("Arguments") or t_params.get("arguments") or t_params.get("args") or {}
+                        if isinstance(raw_args, str):
+                            with contextlib.suppress(Exception):
+                                raw_args = json.loads(raw_args, strict=False)
+                        if not isinstance(raw_args, dict):
+                            raw_args = {}
+
+                        if s_name in ("call_mcp_tool", "mcp_tool", "call_tool"):
+                            real_name = t_params.get("ToolName") or t_params.get("name") or t_params.get("tool")
+                            if real_name:
+                                s_name = str(real_name).strip()
+
+                        preview = ""
+                        if s_name.startswith("telegram_") or t_params.get("ServerName") == "telegram-bridge" or raw_args:
+                            mcp_args = raw_args if raw_args else t_params
+                            if "summary" in mcp_args and mcp_args["summary"]:
+                                preview = str(mcp_args["summary"])
+                            elif "text" in mcp_args and mcp_args["text"]:
+                                tgt = f"[{mcp_args['target']}] " if mcp_args.get("target") else ""
+                                preview = f"{tgt}{mcp_args['text']}"
+                            elif "caption" in mcp_args and mcp_args["caption"]:
+                                tgt = f"[{mcp_args['target']}] " if mcp_args.get("target") else ""
+                                preview = f"{tgt}{mcp_args['caption']}"
+                            elif "code" in mcp_args and mcp_args["code"]:
+                                code_lines = [cl.strip() for cl in str(mcp_args["code"]).splitlines() if cl.strip()]
+                                preview = code_lines[0] if code_lines else "eval"
+                            elif "query" in mcp_args and mcp_args["query"]:
+                                preview = f"query: {mcp_args['query']}"
+                            elif "url" in mcp_args and mcp_args["url"]:
+                                preview = f"url: {mcp_args['url']}"
+                            elif "path" in mcp_args and mcp_args["path"]:
+                                preview = f"file: {os.path.basename(str(mcp_args['path']))}"
+                            elif "target" in mcp_args and mcp_args["target"]:
+                                preview = f"target: {mcp_args['target']}"
+                            elif "name" in mcp_args and mcp_args["name"]:
+                                preview = f"name: {mcp_args['name']}"
+                            else:
+                                for v in mcp_args.values():
+                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
+                                        preview = str(v)
+                                        break
+
+                        if not preview:
+                            if "CommandLine" in t_params:
+                                preview = str(t_params["CommandLine"])
+                            elif "command" in t_params:
+                                preview = str(t_params["command"])
+                            elif "Path" in t_params:
+                                preview = os.path.basename(str(t_params["Path"]))
+                            elif "AbsolutePath" in t_params:
+                                preview = os.path.basename(str(t_params["AbsolutePath"]))
+                            elif "TargetFile" in t_params:
+                                preview = os.path.basename(str(t_params["TargetFile"]))
+                            elif "query" in t_params:
+                                preview = str(t_params["query"])
+                            elif "Url" in t_params:
+                                preview = str(t_params["Url"])
+                            elif t_params:
+                                for v in t_params.values():
+                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
+                                        preview = str(v)
+                                        break
+
+                        if preview:
+                            preview = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(str(preview))).strip()[:120]
+
+                        if s_state == "ACTIVE":
+                            item = {
+                                "cycle": f"tool #{s_idx}",
+                                "action": s_name,
+                                "status": "running",
+                                "preview": preview or "выполняется...",
+                            }
+                            if s_idx in tool_steps_map:
+                                agy_tool_trace[tool_steps_map[s_idx]] = item
+                            else:
+                                tool_steps_map[s_idx] = len(agy_tool_trace)
+                                agy_tool_trace.append(item)
+                            await _sync_trace()
+                        elif s_state == "DONE":
+                            dur = st.get("duration_seconds")
+                            dur_str = f" ({round(dur, 2)}s)" if dur is not None else ""
+                            out = t_info.get("output")
+                            out_str = ""
+                            if isinstance(out, str) and out.strip():
+                                clean_out = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(out.strip())).strip()
+                                first_l = clean_out.split("\n")[0][:80].strip()
+                                if first_l:
+                                    out_str = f" - {first_l}"
+                            item = {
+                                "cycle": f"tool #{s_idx}",
+                                "action": s_name,
+                                "status": "success",
+                                "preview": (preview or "готово") + dur_str + out_str,
+                            }
+                            if s_idx in tool_steps_map:
+                                agy_tool_trace[tool_steps_map[s_idx]] = item
+                            else:
+                                tool_steps_map[s_idx] = len(agy_tool_trace)
+                                agy_tool_trace.append(item)
+                            await _sync_trace()
+                        elif s_state in {"ERROR", "FAILED"}:
+                            err_msg = str(st.get("error") or "error")
+                            clean_err = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(err_msg)).strip()[:120]
+                            item = {
+                                "cycle": f"tool #{s_idx}",
+                                "action": s_name,
+                                "status": "error",
+                                "preview": (preview or "") + f" [ошибка: {clean_err}]",
+                            }
+                            if s_idx in tool_steps_map:
+                                agy_tool_trace[tool_steps_map[s_idx]] = item
+                            else:
+                                tool_steps_map[s_idx] = len(agy_tool_trace)
+                                agy_tool_trace.append(item)
+                            await _sync_trace()
+
+                    delta = ""
+                    if ev.get("event") == "step_update":
+                        delta = ev.get("step_update", {}).get("text_delta") or ""
+                    elif ev.get("event") == "result" or ev.get("type") == "result":
+                        result_seen = True
+                        resp = ev.get("result", {}).get("response") or ev.get("response")
+                        if resp:
+                            result_text = resp
+                        elif ev.get("result", {}).get("status") == "ERROR":
+                            res_err = str(ev.get("result", {}).get("error") or "")
+                            agy_error_text = res_err or agy_error_text
+                            if any(w in res_err.lower() for w in ("safety", "blocked", "filter", "prohibited")):
+                                result_text = "⚠️ В тексте обнаружено стоп-слово или сработал фильтр безопасности."
+                        done_event.set()
+                        break
+                    elif ev.get("type") == "message" and ev.get("role") == "assistant":
+                        delta = ev.get("content", "")
+                    elif ev.get("type") == "text":
+                        delta = ev.get("text", "")
+                    elif ev.get("type") == "ERROR_MESSAGE":
+                        err_msg = str(ev.get("content") or "")
+                        agy_error_text = err_msg or agy_error_text
+                        result_text = ""
+                    if delta:
+                        result_text += delta
+                        if on_chunk:
+                            with contextlib.suppress(Exception):
+                                await on_chunk(result_text, time.time() - t_start)
+                except Exception:
+                    stdout_lines.append(text)
+            done_event.set()
+
+        async def _read_stderr():
+            while not done_event.is_set():
+                try:
+                    line = await asyncio.wait_for(proc.stderr.readline(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if done_event.is_set():
+                        break
+                    continue
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    stderr_lines.append(text)
+
+        cancel_task = None
+        sess_obj = self._request_sessions.get(matched_k) if matched_k else None
+        if sess_obj and sess_obj.get("cancel_event"):
+            async def _watch_cancel():
+                ev = sess_obj.get("cancel_event")
+                if ev:
+                    await ev.wait()
+                    with contextlib.suppress(Exception):
+                        if hasattr(proc, "pid") and proc.pid:
+                            try:
+                                pgid = os.getpgid(proc.pid)
+                                os.killpg(pgid, signal.SIGKILL)
+                            except Exception:
+                                proc.kill()
+                        else:
+                            proc.kill()
+            cancel_task = asyncio.create_task(_watch_cancel())
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr()),
+                timeout=cli_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise asyncio.TimeoutError(f"agy timeout ({cli_timeout}s)")
+        finally:
+            done_event.set()
+            if cancel_task and not cancel_task.done():
+                cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cancel_task
+            if proc and proc.returncode is None:
+                if result_text or result_seen:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                if proc.returncode is None:
+                    killed_after_result = result_seen
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGKILL)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+
+        is_canc = False
+        if sess_obj and sess_obj.get("cancel_event"):
+            is_canc = sess_obj["cancel_event"].is_set()
+        elif matched_k and self._request_sessions.get(matched_k, {}).get("cancel_event"):
+            is_canc = self._request_sessions[matched_k]["cancel_event"].is_set()
+        if is_canc:
+            raise asyncio.CancelledError("Request cancelled by user (.gstop)")
+
+        if trace_sink is not None:
+            del trace_sink[initial_sink_len:]
+            trace_sink.extend(agy_tool_trace)
+
+        target_cid = agy_conv_id or (self._agy_conversations.get(chat_key) if hasattr(self, "_agy_conversations") and chat_key else None)
+        agy_usage = self._extract_agy_tokens(target_cid)
+        if agy_usage and (agy_usage.get("input_tokens") or agy_usage.get("output_tokens")):
+            last_usage = agy_usage
+        elif not last_usage:
+            in_est = max(1, len(actual_prompt) // 4)
+            out_est = max(1, len(result_text) // 4) if result_text else 0
+            last_usage = {
+                "input_tokens": in_est,
+                "output_tokens": out_est,
+                "total_tokens": in_est + out_est,
+            }
+
+        if result_text:
+            self._remember_provider_usage(provider, model_name or target_model, {
+                "input_tokens": last_usage.get("input_tokens", 0),
+                "output_tokens": last_usage.get("output_tokens", 0),
+                "total_tokens": last_usage.get("total_tokens", 0) or (last_usage.get("input_tokens", 0) + last_usage.get("output_tokens", 0)),
+            })
+
+        returncode = proc.returncode
+        if result_seen and not agy_error_text:
+            if not result_text:
+                stdout_lines = []
+            if killed_after_result:
+                returncode = 0
+        return result_text, stdout_lines, stderr_lines, agy_error_text, returncode

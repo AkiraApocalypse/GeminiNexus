@@ -1,0 +1,252 @@
+"""Пути модуля без жёстко заданных каталогов."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import List
+
+
+def heroku_root() -> Path:
+    for env_key in ("GEMINI_NEXUS_ROOT", "HEROKU_ROOT"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            return Path(val).expanduser().resolve()
+    file_path = Path(__file__)
+    if file_path.is_file():
+        pkg_parent = file_path.resolve().parent.parent
+        if pkg_parent.is_dir():
+            return pkg_parent
+    heroku_mod = sys.modules.get("heroku") or sys.modules.get("hikka")
+    heroku_file = getattr(heroku_mod, "__file__", None) if heroku_mod else None
+    if heroku_file and Path(heroku_file).is_file():
+        heroku_parent = Path(heroku_file).resolve().parent.parent
+        if heroku_parent.is_dir():
+            return heroku_parent
+    return Path.cwd().resolve()
+
+
+def home_dir() -> Path:
+    return Path.home().resolve()
+
+
+def python_bin() -> str:
+    return sys.executable or shutil.which("python3") or "python3"
+
+
+def venv_bin_dir() -> Path:
+    if sys.executable:
+        return Path(sys.executable).resolve().parent
+    return heroku_root() / "venv" / "bin"
+
+
+def local_bin_dir() -> Path:
+    return home_dir() / ".local" / "bin"
+
+
+def agy_bin_path() -> str:
+    env_bin = str(os.environ.get("AGY_PATH") or "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidate = local_bin_dir() / "agy"
+    return str(candidate)
+
+
+def claude_bin_path() -> str:
+    env_bin = str(os.environ.get("CLAUDE_PATH") or "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("claude")
+    if found:
+        return found
+    candidate = local_bin_dir() / "claude"
+    if candidate.is_file():
+        return str(candidate)
+    return "claude"
+
+
+def codex_bin_path() -> str:
+    env_bin = str(os.environ.get("CODEX_PATH") or "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("codex")
+    if found:
+        return found
+    codex_dir_bin = home_dir() / ".local" / "share" / "codexcli" / "codex" / "bin" / "codex"
+    if codex_dir_bin.is_file():
+        return str(codex_dir_bin)
+    candidate = local_bin_dir() / "codex"
+    if candidate.is_file():
+        return str(candidate)
+    return "codex"
+
+
+def ai_skills_file() -> Path:
+    return heroku_root() / "AI_SKILLS.md"
+
+
+def mcp_server_file() -> Path:
+    return heroku_root() / "tg_mcp_server.py"
+
+
+def mcp_tools_json_file() -> Path:
+    return heroku_root() / "telegram_mcp_tools.json"
+
+
+def mcp_tools_json_candidates(module_file: str | None = None) -> List[Path]:
+    candidates: List[Path] = []
+    if module_file:
+        try:
+            mp = Path(module_file).resolve()
+            candidates.append(mp.parent / "telegram_mcp_tools.json")
+            candidates.append(mp.parent.parent / "telegram_mcp_tools.json")
+        except Exception:
+            pass
+    root = heroku_root()
+    candidates.extend([
+        root / "telegram_mcp_tools.json",
+        root / "loaded_modules" / "telegram_mcp_tools.json",
+        home_dir() / "telegram_mcp_tools.json",
+    ])
+    unique: List[Path] = []
+    seen = set()
+    for p in candidates:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
+def mcp_config_file() -> Path:
+    return home_dir() / ".gemini" / "config" / "mcp_config.json"
+
+
+def antigravity_cli_dir() -> Path:
+    return home_dir() / ".gemini" / "antigravity-cli"
+
+
+def antigravity_token_file() -> Path:
+    return antigravity_cli_dir() / "antigravity-oauth-token"
+
+
+def antigravity_pool_dir() -> Path:
+    return home_dir() / ".gemini" / "antigravity-pool"
+
+
+def cli_subs_pool_dir() -> Path:
+    return home_dir() / ".gemini" / "cli-subs-pool"
+
+
+def antigravity_brain_dir() -> Path:
+    return antigravity_cli_dir() / "brain"
+
+
+def antigravity_session_dir(session_id: str) -> Path:
+    safe_id = os.path.basename(str(session_id or "").strip()) or "default"
+    return antigravity_brain_dir() / safe_id
+
+
+def antigravity_transcript_file(conv_id: str) -> Path:
+    return antigravity_session_dir(conv_id) / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def media_output_dir() -> Path:
+    return home_dir() / "gemini_media"
+
+
+def themes_db_file() -> Path:
+    return heroku_root() / "gemini_themes.db"
+
+
+def history_db_file() -> Path:
+    return heroku_root() / "gemini_history.db"
+
+
+def _has_embedding_model(directory: Path) -> bool:
+    model = directory / "model.onnx"
+    try:
+        return model.is_file() and model.stat().st_size > 10 * 1024 * 1024
+    except OSError:
+        return False
+
+
+def embedding_models_dir() -> Path:
+    shared = home_dir() / ".cache" / "gemininexus" / "embedding_onnx"
+    legacy = heroku_root() / "skills_data" / "models" / "embedding_onnx"
+    if _has_embedding_model(shared):
+        return shared
+    if _has_embedding_model(legacy):
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            for name in ("tokenizer.json", "model.onnx"):
+                src = legacy / name
+                if src.is_file():
+                    tmp = shared / f".{name}.{os.getpid()}.tmp"
+                    shutil.copyfile(src, tmp)
+                    os.replace(tmp, shared / name)
+            return shared
+        except OSError:
+            return legacy
+    return shared
+
+
+def custom_mcp_tools_dir() -> Path:
+    return heroku_root() / "custom_mcp_tools"
+
+
+def build_cli_path_env(existing_path: str | None = None) -> str:
+    codex_bin_dir = home_dir() / ".local" / "share" / "codexcli" / "codex" / "bin"
+    parts = [
+        str(local_bin_dir()),
+        str(venv_bin_dir()),
+    ]
+    if codex_bin_dir.is_dir():
+        parts.append(str(codex_bin_dir))
+    parts.append(existing_path or os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+    out: List[str] = []
+    seen = set()
+    for chunk in ":".join(parts).split(":"):
+        c = chunk.strip()
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return ":".join(out)
+
+
+_WHISPER_MODELS = ("ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin")
+
+
+def whisper_cpp() -> tuple:
+    dirs = [os.environ.get("WHISPER_CPP_DIR") or ""]
+    home = Path.home()
+    dirs += [str(home / "whisper.cpp"), str(home / "whisper"), "/opt/whisper.cpp", "/opt/whisper"]
+    dirs = [d for d in dirs if d and os.path.isdir(d)]
+    binary = ""
+    for d in dirs:
+        for rel in ("build/bin/whisper-cli", "bin/whisper-cli", "whisper-cli"):
+            cand = os.path.join(d, rel)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                binary = cand
+                break
+        if binary:
+            break
+    binary = binary or shutil.which("whisper-cli") or ""
+    if not binary:
+        return "", ""
+    env_model = os.environ.get("WHISPER_MODEL") or ""
+    if env_model and os.path.isfile(env_model):
+        return binary, env_model
+    model_dirs = [os.path.join(d, "models") for d in dirs]
+    model_dirs.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(binary))), "models"))
+    for name in _WHISPER_MODELS:
+        for md in model_dirs:
+            cand = os.path.join(md, name)
+            if os.path.isfile(cand) and os.path.getsize(cand) > 10 * 2**20:
+                return binary, cand
+    return "", ""

@@ -1,0 +1,4007 @@
+{
+ "parameter_schemas": {
+  "target": {
+   "type": [
+    "string",
+    "integer"
+   ],
+   "description": "Target chat/recipient: chat title, @username, or chat ID. In Saved Messages or MCP, specify the actual chat title or ID (use telegram_dialogs_list). Pass 'me' only when explicitly asked for Saved Messages / Избранное / себе."
+  },
+  "user": {
+   "type": [
+    "string",
+    "integer"
+   ],
+   "description": "Member affected inside target chat; reply_user selects the replied author."
+  },
+  "source_target": {
+   "type": [
+    "string",
+    "integer"
+   ],
+   "description": "Chat from which messages are read/copied/forwarded."
+  },
+  "deliver_target": {
+   "type": [
+    "string",
+    "integer"
+   ],
+   "description": "Destination for sending retrieved media/results; providing it can cause a write."
+  },
+  "summary": {
+   "type": "string",
+   "description": "Short intended action, not evidence that it succeeded."
+  },
+  "query": {
+   "type": "string",
+   "description": "Search text; an empty query selects recent messages for message search."
+  },
+  "text": {
+   "type": "string",
+   "description": "Message content. Follow this action's formatting rules."
+  },
+  "texts": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "Several separate message texts."
+  },
+  "message_ids": {
+   "type": "array",
+   "items": {
+    "type": "integer"
+   },
+   "description": "Observed message IDs belonging to target; IDs are local to a chat."
+  },
+  "reply_to_source": {
+   "type": "boolean",
+   "description": "Use the source/replied message supplied by the runtime context."
+  },
+  "reply_text": {
+   "type": "string",
+   "description": "Send this reply to search matches; this makes the search a write action."
+  },
+  "path": {
+   "type": "string",
+   "description": "Existing file path prepared in the agent workspace."
+  },
+  "paths": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "Existing prepared file paths."
+  },
+  "caption": {
+   "type": "string",
+   "description": "Caption attached to media."
+  },
+  "code": {
+   "type": "string",
+   "maxLength": 12000,
+   "description": "Python for the live heroku runtime; await, print and a final expression are supported."
+  },
+  "timeout": {
+   "type": "integer",
+   "minimum": 1,
+   "maximum": 300,
+   "description": "Eval timeout in seconds, default 30; synchronous blocking code cannot be interrupted."
+  },
+  "skip_output": {
+   "type": "boolean",
+   "description": "Suppress normal result display."
+  },
+  "silent": {
+   "type": "boolean",
+   "description": "Send without notification sound."
+  },
+  "tool": {
+   "type": "string",
+   "description": "Exact tool name returned by utility.list_tools."
+  },
+  "wait_seconds": {
+   "type": "integer",
+   "minimum": 0,
+   "maximum": 60,
+   "description": "Seconds to wait for incoming replies in chat (0-30)."
+  },
+  "limit": {
+   "type": "integer",
+   "minimum": 1,
+   "maximum": 50,
+   "description": "Number of messages to retrieve from chat (1-50)."
+  },
+  "reply_to": {
+   "type": [
+    "string",
+    "integer",
+    "boolean"
+   ],
+   "description": "Message ID to reply to, or \"reply\" / \"current\"."
+  },
+  "offset": {
+   "type": "integer",
+   "minimum": 0,
+   "description": "Catalog offset; use next_offset from the previous page."
+  }
+ },
+ "action_schemas": {
+  "telegram_chat_interact": {
+   "description": "Interact and chat in Telegram: send a message or reply, optionally wait for responses, and read recent incoming messages to maintain a conversation.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Target chat: current_chat, chat title, username or ID."
+    },
+    "text": {
+     "type": "string",
+     "description": "Message text to send to chat."
+    },
+    "reply_to": {
+     "type": [
+      "string",
+      "integer",
+      "boolean"
+     ],
+     "description": "Message ID to reply to, or \"reply\" / \"current\"."
+    },
+    "limit": {
+     "type": "integer",
+     "description": "Number of recent messages to return (default 10)."
+    },
+    "wait_seconds": {
+     "type": "integer",
+     "description": "Seconds to wait for incoming replies (0-30)."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.chat.interact",
+     "target": "current_chat",
+     "text": "Привет!",
+     "wait_seconds": 5
+    }
+   ]
+  },
+  "telegram_agent_tools_list": {
+   "description": "Find available tools by English name/keywords; paginate using next_offset.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Search text; an empty query selects recent messages for message search."
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Catalog offset; use next_offset from the previous page."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 50
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "utility.list_tools",
+     "query": "message",
+     "limit": 20
+    }
+   ],
+   "result": "data.tools, data.total, data.next_offset; one canonical name per action."
+  },
+  "telegram_agent_tool_help": {
+   "description": "Get an action's parameters, examples, effect and confirmation policy.",
+   "properties": {
+    "tool": {
+     "type": "string",
+     "description": "Exact tool name returned by utility.list_tools."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "utility.tool_help",
+     "tool": "session.message.search"
+    }
+   ],
+   "result": "data contains name, action, input_schema, examples, effect, confirmation_required and result semantics."
+  },
+  "telegram_web_search": {
+   "description": "Search the web using search engines. Returns title, snippet, and URL for found pages.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Search query text."
+    },
+    "limit": {
+     "type": "integer",
+     "description": "Max results (1..20, default 5).",
+     "minimum": 1,
+     "maximum": 20
+    }
+   },
+   "required": [
+    "query"
+   ],
+   "examples": [
+    {
+     "action": "web.search",
+     "query": "манул животное википедия",
+     "limit": 5
+    }
+   ],
+   "result": "data.results has title, url, snippet."
+  },
+  "telegram_web_fetch": {
+   "description": "Fetch web page text, HTML, or download images/media from HTTP/HTTPS URL with browser headers and SSL handling.",
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "Full HTTP/HTTPS URL."
+    },
+    "download": {
+     "type": "boolean",
+     "description": "Download media file to disk (default false)."
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "examples": [
+    {
+     "action": "web.fetch",
+     "url": "https://ru.wikipedia.org/wiki/Манул"
+    }
+   ],
+   "result": "data contains title, text, images, saved_path."
+  },
+  "telegram_message_search": {
+   "description": "Search Telegram messages, or read recent messages with an empty query. reply_text additionally sends replies.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat/recipient: current_chat, me, reply_user, @username or observed peer ID."
+    },
+    "query": {
+     "type": "string",
+     "description": "Search text; an empty query selects recent messages for message search."
+    },
+    "limit": {},
+    "batch_count": {},
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "Observed message IDs belonging to target; IDs are local to a chat."
+    },
+    "reply_to_source": {
+     "type": "boolean",
+     "description": "Use the source/replied message supplied by the runtime context."
+    },
+    "reply_text": {
+     "type": "string",
+     "description": "Send this reply to search matches; this makes the search a write action."
+    },
+    "summary": {
+     "type": "string",
+     "description": "Short intended action, not evidence that it succeeded."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.message.search",
+     "target": "current_chat",
+     "query": "",
+     "batch_count": 3
+    }
+   ],
+   "result": "data.messages: records with chat_id, message_id, sender_id, date, text. data.returned_count is returned matches, not a global count."
+  },
+  "telegram_message_get": {
+   "description": "Read exact messages or recent messages in a chat.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat/recipient: current_chat, me, reply_user, @username or observed peer ID."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "Observed message IDs belonging to target; IDs are local to a chat."
+    },
+    "query": {
+     "type": "string",
+     "description": "Search text; an empty query selects recent messages for message search."
+    },
+    "limit": {},
+    "batch_count": {},
+    "reply_to_source": {
+     "type": "boolean",
+     "description": "Use the source/replied message supplied by the runtime context."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.message.get",
+     "target": "current_chat",
+     "message_ids": [
+      123
+     ]
+    }
+   ],
+   "result": "data.messages: records with chat_id, message_id, sender_id, date, text. An empty list means no matches."
+  },
+  "telegram_send": {
+   "description": "Send prepared text or a prepared file to a Telegram recipient. Provide text/texts or path, not a promise to generate it.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat/recipient: current_chat, me, reply_user, @username or observed peer ID."
+    },
+    "text": {
+     "type": "string",
+     "description": "Message content. Follow this action's formatting rules."
+    },
+    "texts": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Several separate message texts."
+    },
+    "path": {
+     "type": "string",
+     "description": "Existing file path prepared in the agent workspace."
+    },
+    "caption": {
+     "type": "string",
+     "description": "Caption attached to media."
+    },
+    "reply_to": {
+     "type": [
+      "integer",
+      "string"
+     ],
+     "description": "Specific message ID to reply to."
+    },
+    "reply_to_source": {
+     "type": "boolean",
+     "description": "Use the source/replied message supplied by the runtime context."
+    },
+    "summary": {
+     "type": "string",
+     "description": "Short intended action, not evidence that it succeeded."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.message.send",
+     "target": "me",
+     "text": "Заметка"
+    }
+   ],
+   "result": "data.sent_batches, data.recipients and data.errors. Counts are completed batches, not message IDs; partial status means some sends failed."
+  },
+  "telegram_eval": {
+   "description": "tg_eval: execute async Python for the Telegram task explicitly requested by the user, or an explicit heroku runtime task. You may write the code yourself; the user need not request Python. Use it for profile photos by index/range, custom searches and other client workflows beyond dedicated actions. Available: client (a proxy of the userbot's Telegram client), herokutl (also as telethon), functions/tl_functions, types/tg_types, message (command or fallback), reply/reply_message (or None), reply_user_id (or None), chat_id (marked Telegram ID), target, async resolve_peer(ref), workspace (local directory), BytesIO, asyncio, inspect, json, utils (run_sync, escape_html), await fetch_url(url), await search_web(query), answer(text|file=…), print. Use await resolve_peer(\"reply_user\") for the replied author, \"current_chat\", \"me\", username or observed ID. Inspect public method signatures/docstrings before unfamiliar calls. Only perform reads/writes needed for the user request. Use await for I/O; blocking filesystem work goes through utils.run_sync. Save files under workspace or download small photos into bytes/BytesIO. No variables survive between calls: print IDs, receipts and paths for the next call. Use parse_mode=\"HTML\" and escape user text. Never rerun completed sends after an error; inspect state first. Library restrictions still apply. Runs in a separate sandboxed process: no access to the userbot's own objects (self, db, modules), the server's secret files, the network or a shell; Telegram requests go through the userbot (login, account security, mini-app logins, bot tokens, anything that spends Telegram Stars or TON, the 777000 chat, critical account actions — admin rights, usernames, deleting or leaving chats: use their bridge actions, they ask the owner — and talking to the userbot's own inline bot, @BotFather or wallet bots are refused).",
+   "properties": {
+    "code": {
+     "type": "string",
+     "maxLength": 12000,
+     "description": "Python for the live heroku runtime; await, print and a final expression are supported."
+    },
+    "timeout": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 300,
+     "description": "Eval timeout in seconds, default 60; synchronous blocking code cannot be interrupted."
+    },
+    "skip_output": {
+     "type": "boolean",
+     "description": "Suppress normal result display."
+    },
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat/recipient: current_chat, me, reply_user, @username or observed peer ID."
+    },
+    "summary": {
+     "type": "string",
+     "description": "Short intended action, not evidence that it succeeded."
+    }
+   },
+   "required": [
+    "code"
+   ],
+   "examples": [
+    {
+     "action": "session.command.eval",
+     "code": "print(chat_id)\n2 + 2",
+     "timeout": 30
+    },
+    {
+     "action": "tg_eval",
+     "code": "peer = await resolve_peer(\"reply_user\")\nphotos = await client.get_profile_photos(peer, offset=44, limit=1)\nif not photos:\n    raise ValueError(\"45th visible profile photo not found\")\ndata = await client.download_media(photos[0], file=bytes)\nif not data:\n    raise ValueError(\"Photo download returned no data\")\nphoto = BytesIO(data)\nphoto.name = \"profile_45.jpg\"\nsent = await client.send_file(chat_id, photo, parse_mode=\"HTML\")\nprint(json.dumps({\"chat_id\": chat_id, \"message_id\": sent.id, \"photo_id\": photos[0].id, \"index\": 45}))",
+     "timeout": 120
+    },
+    {
+     "action": "tg_eval",
+     "code": "print(inspect.signature(client.get_profile_photos))\nprint(inspect.getdoc(client.iter_profile_photos))"
+    }
+   ],
+   "result": "data.stdout and data.result (up to 8000 characters each), stdout_truncated and result_truncated. EVAL_ERROR/EVAL_TIMEOUT preserve partial stdout; outcome_unknown means writes may already have completed, never retry the whole script blindly. Synchronous blocking code can block the bot despite timeout."
+  },
+  "telegram_sticker_packs_list": {
+   "description": "List installed sticker packs, custom emoji packs or masks; not recently used sticker IDs.",
+   "properties": {
+    "kind": {
+     "type": "string",
+     "enum": [
+      "stickers",
+      "emoji",
+      "emojis",
+      "masks",
+      "mask"
+     ]
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.stickers.my_packs",
+     "kind": "stickers"
+    }
+   ]
+  },
+  "telegram_emoji_packs_list": {
+   "description": "List user curated Telegram Premium emoji packs.",
+   "properties": {
+    "query": {
+     "type": "string"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.emoji.packs.list"
+    }
+   ]
+  },
+  "telegram_emoji_packs_send": {
+   "description": "Send user curated Telegram Premium emoji packs list to chat.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ]
+    },
+    "query": {
+     "type": "string"
+    },
+    "include_titles": {
+     "type": "boolean"
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.emoji.packs.send",
+     "target": "current_chat"
+    }
+   ]
+  },
+  "telegram_emoji_packs_add": {
+   "description": "Add Telegram Premium emoji pack to curated list by link or short name.",
+   "properties": {
+    "pack": {
+     "type": "string",
+     "description": "Emoji pack URL or short name"
+    }
+   },
+   "required": [
+    "pack"
+   ],
+   "examples": [
+    {
+     "action": "session.emoji.packs.add",
+     "pack": "https://t.me/addemoji/FugueBloodyLotus_by_fStikBot"
+    }
+   ]
+  },
+  "telegram_emoji_packs_remove": {
+   "description": "Remove Telegram Premium emoji pack from curated list.",
+   "properties": {
+    "pack": {
+     "type": "string",
+     "description": "Emoji pack short name or title"
+    }
+   },
+   "required": [
+    "pack"
+   ],
+   "examples": [
+    {
+     "action": "session.emoji.packs.remove",
+     "pack": "FugueBloodyLotus_by_fStikBot"
+    }
+   ]
+  },
+  "telegram_emoji_packs_clear": {
+   "description": "Clear all curated Telegram Premium emoji packs from list.",
+   "properties": {},
+   "required": [],
+   "examples": [
+    {
+     "action": "session.emoji.packs.clear"
+    }
+   ]
+  },
+  "telegram_dialogs_list": {
+   "description": "List your own dialogs, including private groups and channels. Continue with next_offset; pages are bounded scans.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "scan_limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 5000
+    },
+    "archived": {
+     "type": "boolean"
+    }
+   },
+   "examples": [
+    {
+     "action": "session.dialogs.list",
+     "limit": 30
+    }
+   ],
+   "result": "data.dialogs has signed chat_id, title, username, kind, unread_count. next_offset continues scanning; errors indicate incomplete data."
+  },
+  "telegram_dialogs_search": {
+   "description": "Search existing personal dialogs by name, username or ID. Includes private chats. Public discovery is session.public.search.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "scan_limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 5000
+    },
+    "archived": {
+     "type": "boolean"
+    },
+    "scope": {
+     "type": "string",
+     "enum": [
+      "dialogs",
+      "public"
+     ]
+    }
+   },
+   "required": [
+    "query"
+   ],
+   "examples": [
+    {
+     "action": "session.dialogs.search",
+     "query": "Работа",
+     "limit": 20
+    }
+   ],
+   "result": "data.dialogs and next_offset. No matches in one page does not mean no matching chat exists."
+  },
+  "telegram_public_search": {
+   "description": "Search public Telegram users and channels using contacts.Search. Does not search your private dialog titles.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    }
+   },
+   "required": [
+    "query"
+   ],
+   "examples": [
+    {
+     "action": "session.public.search",
+     "query": "python"
+    }
+   ],
+   "result": "data.peers has signed chat_id, title, username; scope=public."
+  },
+  "telegram_message_history_get": {
+   "description": "Read or search one chat with media/author filters and pagination. Returns exact IDs, attachment metadata and next_offset_id.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "offset_id": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "min_id": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_id": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "offset_date": {
+     "type": "string"
+    },
+    "from_user": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "reply_to": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "reverse": {
+     "type": "boolean"
+    },
+    "filter": {
+     "type": "string",
+     "enum": [
+      "all",
+      "photo",
+      "video",
+      "file",
+      "document",
+      "music",
+      "voice",
+      "gif",
+      "round_video",
+      "url",
+      "pinned"
+     ]
+    }
+   },
+   "examples": [
+    {
+     "action": "session.message.history",
+     "target": "current_chat",
+     "filter": "file",
+     "limit": 20
+    },
+    {
+     "action": "session.message.history",
+     "target": "current_chat",
+     "offset_id": 123,
+     "limit": 20
+    }
+   ],
+   "result": "data.messages includes signed chat_id/message_id, text, file{name,size,mime_type,extension}, downloadable, link, grouped_id. Pass next_offset_id back as offset_id with the same filters."
+  },
+  "telegram_global_search": {
+   "description": "Server-side account-wide message search, including files/music/media. Continue with returned next_cursor. Provide query or filter; min_date/max_date restrict dates.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "filter": {
+     "type": "string",
+     "enum": [
+      "music",
+      "audio",
+      "song",
+      "voice",
+      "video",
+      "photo",
+      "gif",
+      "doc",
+      "file",
+      "url",
+      "link"
+     ]
+    },
+    "offset_id": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "offset_rate": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "offset_peer": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "min_date": {
+     "type": "string",
+     "description": "ISO date/datetime lower bound."
+    },
+    "max_date": {
+     "type": "string",
+     "description": "ISO date/datetime upper bound."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.global.search",
+     "query": "report",
+     "filter": "file",
+     "limit": 25
+    },
+    {
+     "action": "session.global.search",
+     "filter": "file",
+     "limit": 25
+    }
+   ],
+   "result": "data.messages contains signed chat_id/message_id and attachment metadata. Merge next_cursor fields into the next call; Telegram controls search coverage."
+  },
+  "telegram_media_download": {
+   "description": "Download exact message attachments into the current chat workspace. Returns usable local paths. Does not send or forward files.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "minItems": 1,
+     "maxItems": 20
+    },
+    "filename": {
+     "type": "string",
+     "maxLength": 160
+    },
+    "timeout": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 600
+    }
+   },
+   "required": [
+    "message_ids"
+   ],
+   "examples": [
+    {
+     "action": "session.media.download",
+     "target": "current_chat",
+     "message_ids": [
+      123
+     ]
+    }
+   ],
+   "result": "data.files: chat_id,message_id,path,absolute_path,filename,size,mime_type; errors list failed IDs. Partial downloads are removed. Limit: codex_tg_max_file_mb per file, 20 files per call."
+  },
+  "telegram_message_forward": {
+   "description": "Forward messages server-side from source_target to target. Use observed IDs, or legacy query/batch selection. Returns actual destination message receipts.",
+   "properties": {
+    "source_target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Observed chat/user ID or current_chat, me, reply_user, @username."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "minItems": 1,
+     "maxItems": 100
+    },
+    "query": {
+     "type": "string",
+     "maxLength": 1000
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    },
+    "batch_count": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "batch_all": {
+     "type": "boolean"
+    },
+    "reply_to_source": {
+     "type": "boolean"
+    },
+    "silent": {
+     "type": "boolean"
+    },
+    "drop_author": {
+     "type": "boolean"
+    },
+    "drop_media_captions": {
+     "type": "boolean"
+    }
+   },
+   "examples": [
+    {
+     "action": "session.message.forward",
+     "source_target": "current_chat",
+     "target": "me",
+     "message_ids": [
+      123
+     ]
+    }
+   ],
+   "result": "data.forwarded gives source_chat_id/source_message_id and destination chat_id/message_id. forwarded_count counts receipts, not requests. errors and partial/unknown status must be inspected before retrying."
+  },
+  "telegram_skill_list": {
+   "description": "List all saved AI custom skills and procedures from AI_SKILLS.md.",
+   "properties": {},
+   "required": [],
+   "examples": [
+    {
+     "action": "session.skill.list"
+    }
+   ],
+   "result": "data.skills: list of skill objects."
+  },
+  "telegram_skill_create": {
+   "description": "Create or update a reusable AI custom skill in AI_SKILLS.md.",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Short unique identifier for the skill."
+    },
+    "description": {
+     "type": "string",
+     "description": "Brief summary of what this skill does."
+    },
+    "content": {
+     "type": "string",
+     "description": "Full step-by-step instructions or recipe."
+    }
+   },
+   "required": [
+    "name",
+    "content"
+   ],
+   "examples": [
+    {
+     "action": "session.skill.create",
+     "name": "weather_report",
+     "description": "Format weather",
+     "content": "1. Search web\n2. Format with emoji"
+    }
+   ],
+   "result": "Saved skill object."
+  },
+  "telegram_skill_get": {
+   "description": "Retrieve instructions of a saved skill by number (1..N), ID, or name.",
+   "properties": {
+    "name": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Skill number (1..N), ID, or name."
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "examples": [
+    {
+     "action": "session.skill.get",
+     "name": 1
+    }
+   ],
+   "result": "Skill details and full instructions."
+  },
+  "telegram_skill_delete": {
+   "description": "Delete a skill by number (1..N), ID, or name.",
+   "properties": {
+    "name": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Skill number (1..N), ID, or name."
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "examples": [
+    {
+     "action": "session.skill.delete",
+     "name": 1
+    }
+   ],
+   "result": "Deleted skill details."
+  },
+  "telegram_skill_clear": {
+   "description": "Delete all custom skills from AI_SKILLS.md.",
+   "properties": {},
+   "required": [],
+   "examples": [
+    {
+     "action": "session.skill.clear"
+    }
+   ],
+   "result": "Count of cleared skills."
+  },
+  "telegram_profile_music_send": {
+   "description": "Send the audio displayed on a user's Telegram profile. target is the profile owner: use me for my profile (including 'у меня/у мя в профиле'), reply_user for the replied author, or an observed user. deliver_target is the recipient, default current_chat. Do not use a group/channel as the profile owner. Default limit=1 sends the displayed saved_music track; limit=0 sends all available profile tracks. Reads errors are distinct from an empty profile; sent contains real delivery receipts.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Profile owner: me, reply_user, username or observed user ID."
+    },
+    "deliver_target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Recipient, default current_chat."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100,
+     "description": "Default 1: displayed track. 0: all tracks; positive: up to this many."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.profile.music.send",
+     "target": "me",
+     "deliver_target": "current_chat",
+     "limit": 1
+    }
+   ],
+   "result": "data.source_user_id, sent (document_id, chat_id, message_id), sent_count, errors. PROFILE_MUSIC_EMPTY means Telegram returned no visible tracks. Partial/unknown outcomes must not be retried wholesale."
+  },
+  "telegram_memory_search": {
+   "description": "Search archival vector memory chapters (.gthemes) via embeddings/FTS5 or inspect conversation pairs of a specific theme/range.",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Semantic search query for archival memory."
+    },
+    "theme_id": {
+     "type": [
+      "integer",
+      "string"
+     ],
+     "description": "Theme ID to read exact conversation pairs."
+    },
+    "start_pair": {
+     "type": "integer",
+     "description": "Optional start pair number."
+    },
+    "end_pair": {
+     "type": "integer",
+     "description": "Optional end pair number."
+    },
+    "limit": {
+     "type": "integer",
+     "description": "Max results (default 5)."
+    }
+   },
+   "required": []
+  },
+  "telegram_ask_user": {
+   "description": "Ask the owner a clarifying question (use it when too little was given to do the task well) and wait for the answer. Prefer 2-6 short options; set allow_text for a free-form answer. Returns data.answer, or data.status=timeout/skipped.",
+   "properties": {
+    "question": {
+     "type": "string",
+     "description": "The question, short and concrete."
+    },
+    "options": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Up to 8 answer options (button labels, <=60 chars)."
+    },
+    "allow_text": {
+     "type": "boolean",
+     "description": "Also allow a free-text answer (default: true when no options)."
+    }
+   },
+   "required": [
+    "question"
+   ]
+  }
+ },
+ "action_metadata": {
+  "telegram_chat_interact": {
+   "name": "session.chat.interact",
+   "description": "Chat and converse in a Telegram chat: send a message or reply, optionally wait for responses, and read recent incoming messages to continue conversation.",
+   "parameters": [
+    "target",
+    "text",
+    "reply_to",
+    "limit",
+    "wait_seconds"
+   ],
+   "effect": "write",
+   "confirmation": ""
+  },
+  "telegram_account_birthday_clear": {
+   "name": "session.account.birthday.clear",
+   "description": "Account birthday clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_birthday_set": {
+   "name": "session.account.birthday.set",
+   "description": "Set Telegram birthday. Params: ``day`` (1..31), ``month`` (1..12), optional ``year``.",
+   "parameters": [
+    "summary",
+    "year"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_color_set": {
+   "name": "session.account.color.set",
+   "description": "Change profile name color (and optional background custom emoji).",
+   "parameters": [
+    "background_emoji_id",
+    "color",
+    "for_profile",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_connected_bots_list": {
+   "name": "session.account.connected_bots.list",
+   "description": "Account connected bots list.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_contact_signup_get": {
+   "name": "session.account.contact_signup.get",
+   "description": "Account contact signup get.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_contact_signup_set": {
+   "name": "session.account.contact_signup.set",
+   "description": "Account contact signup set.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_content_settings_get": {
+   "name": "session.account.content.get",
+   "description": "Account content settings get.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_content_settings_set": {
+   "name": "session.account.content.set",
+   "description": "Account content settings set.",
+   "parameters": [
+    "mode",
+    "operation",
+    "sensitive_enabled",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_default_emoji_statuses_get": {
+   "name": "session.account.default_emoji_statuses.get",
+   "description": "Account default emoji statuses get.",
+   "parameters": [
+    "hash",
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_emoji_status_clear": {
+   "name": "session.account.emoji_status.clear",
+   "description": "Account emoji status clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_emoji_status_set": {
+   "name": "session.account.emoji_status.set",
+   "description": "Set a custom Telegram emoji status (Premium only).",
+   "parameters": [
+    "custom_emoji_id",
+    "emoji_id",
+    "summary",
+    "until"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_general_settings_set": {
+   "name": "session.account.settings.set",
+   "description": "Account general settings set.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_global_privacy_get": {
+   "name": "session.account.global_privacy.get",
+   "description": "Account global privacy get.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_global_privacy_set": {
+   "name": "session.account.global_privacy.set",
+   "description": "Account global privacy set.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_notify_settings_get": {
+   "name": "session.account.notify.get",
+   "description": "Account notify settings get.",
+   "parameters": [
+    "scope",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_notify_settings_reset": {
+   "name": "session.account.notify.reset",
+   "description": "Account notify settings reset.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_notify_settings_set": {
+   "name": "session.account.notify.set",
+   "description": "Account notify settings set.",
+   "parameters": [
+    "mode",
+    "notify",
+    "notify_explicit",
+    "operation",
+    "scope",
+    "summary",
+    "until_date"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_personal_channel_set": {
+   "name": "session.account.personal_channel.set",
+   "description": "Pin a personal channel to the profile. ``channel`` accepts @username, numeric id, ``reply_user``, t.me/ link, fuzzy title, etc.",
+   "parameters": [
+    "channel",
+    "peer",
+    "summary",
+    "target"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_privacy_get": {
+   "name": "session.account.privacy.get",
+   "description": "Account privacy get.",
+   "parameters": [
+    "key",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_privacy_set": {
+   "name": "session.account.privacy.set",
+   "description": "Account privacy set.",
+   "parameters": [
+    "key",
+    "mode",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_reactions_notify_get": {
+   "name": "session.account.reactions_notify.get",
+   "description": "Account reactions notify get.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_recent_emoji_statuses_clear": {
+   "name": "session.account.recent_emoji_statuses.clear",
+   "description": "Account recent emoji statuses clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_recent_emoji_statuses_get": {
+   "name": "session.account.recent_emoji_statuses.get",
+   "description": "Account recent emoji statuses get.",
+   "parameters": [
+    "hash",
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_status_set": {
+   "name": "session.account.status.set",
+   "description": "Account status set.",
+   "parameters": [
+    "mode",
+    "operation",
+    "status",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_ttl_get": {
+   "name": "session.account.ttl.get",
+   "description": "Account ttl get.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_ttl_set": {
+   "name": "session.account.ttl.set",
+   "description": "Account ttl set.",
+   "parameters": [
+    "days",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_account_web_authorization_revoke": {
+   "name": "session.account.web_authorization.revoke",
+   "description": "Account web authorization revoke.",
+   "parameters": [
+    "hash",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_web_authorizations_list": {
+   "name": "session.account.web_authorizations.list",
+   "description": "Account web authorizations list.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_web_authorizations_reset": {
+   "name": "session.account.web_authorizations.reset",
+   "description": "Account web authorizations reset.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_account_web_browser_settings_get": {
+   "name": "session.account.web_browser.get",
+   "description": "Account web browser settings get.",
+   "parameters": [
+    "hash",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_account_web_browser_settings_set": {
+   "name": "session.account.web_browser.set",
+   "description": "Account web browser settings set.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_admin_remove": {
+   "name": "session.admin.remove",
+   "description": "Admin remove.",
+   "parameters": [
+    "summary",
+    "user"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_admin_set": {
+   "name": "session.admin.add",
+   "description": "Admin set.",
+   "parameters": [
+    "rank",
+    "rights",
+    "summary",
+    "user"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_agent_context_clear": {
+   "name": "context.clear",
+   "description": "Agent context clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_agent_context_prune": {
+   "name": "context.prune",
+   "description": "Agent context prune.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_agent_session_list": {
+   "name": "session.list",
+   "description": "Agent session list.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_agent_session_new": {
+   "name": "session.new",
+   "description": "Agent session new.",
+   "parameters": [
+    "name",
+    "summary",
+    "title"
+   ],
+   "effect": "write",
+   "confirmation": ""
+  },
+  "telegram_agent_session_use": {
+   "name": "session.use",
+   "description": "Agent session use.",
+   "parameters": [
+    "body",
+    "id",
+    "query",
+    "session_id",
+    "summary",
+    "text"
+   ],
+   "effect": "write",
+   "confirmation": ""
+  },
+  "telegram_agent_thinking_note": {
+   "name": "thinking.note",
+   "description": "Agent thinking note.",
+   "parameters": [
+    "body",
+    "note",
+    "summary",
+    "text"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_agent_tool_help": {
+   "name": "utility.tool_help",
+   "description": "Agent tool help.",
+   "parameters": [
+    "body",
+    "name",
+    "query",
+    "summary",
+    "text",
+    "tool"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_web_search": {
+   "name": "web.search",
+   "description": "Search the web using search engines. Returns title, snippet, URL.",
+   "parameters": [
+    "limit",
+    "q",
+    "query"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_web_fetch": {
+   "name": "web.fetch",
+   "description": "Fetch web page text or media from HTTP/HTTPS URL.",
+   "parameters": [
+    "download",
+    "url"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_agent_tools_list": {
+   "name": "utility.list_tools",
+   "description": "Agent tools list.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_blocked_list": {
+   "name": "session.blocked.list",
+   "description": "List blocked users. Params: ``limit`` (1..200).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_bot_start": {
+   "name": "session.bot.start",
+   "description": "Bot start.",
+   "parameters": [
+    "param",
+    "start_param",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_bridge_actions_list": {
+   "name": "session.bridge.actions",
+   "description": "Bridge actions list.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_business_away_message_clear": {
+   "name": "session.business.away_message.clear",
+   "description": "Business away message clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_business_away_message_set": {
+   "name": "session.business.away_message.set",
+   "description": "Set Telegram Business away message via quick-reply shortcut.",
+   "parameters": [
+    "end_date",
+    "from",
+    "mode",
+    "recipients",
+    "schedule",
+    "shortcut",
+    "shortcut_id",
+    "start_date",
+    "summary",
+    "until",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_business_greeting_message_clear": {
+   "name": "session.business.greeting_message.clear",
+   "description": "Business greeting message clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_business_greeting_message_set": {
+   "name": "session.business.greeting_message.set",
+   "description": "Set Telegram Business greeting message via quick-reply shortcut.",
+   "parameters": [
+    "no_activity_days",
+    "recipients",
+    "shortcut",
+    "shortcut_id",
+    "summary",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_business_intro_set": {
+   "name": "session.business.intro.set",
+   "description": "Set or clear your Telegram Business intro. Params: ``title``, ``description``. Pass both empty to clear the intro.",
+   "parameters": [
+    "description",
+    "summary",
+    "text",
+    "title"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_business_location_set": {
+   "name": "session.business.location.set",
+   "description": "Set or clear your Telegram Business location. Params: ``address``, optional ``lat``/``long``. Pass empty address to clear.",
+   "parameters": [
+    "address",
+    "lat",
+    "lon",
+    "long",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_business_work_hours_clear": {
+   "name": "session.business.work_hours.clear",
+   "description": "Business work hours clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_business_work_hours_set": {
+   "name": "session.business.work_hours.set",
+   "description": "Set Telegram Business work hours.",
+   "parameters": [
+    "hours",
+    "summary",
+    "timezone",
+    "timezone_id",
+    "weekly_open"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_channel_create": {
+   "name": "session.channel.create",
+   "description": "Channel create.",
+   "parameters": [
+    "about",
+    "summary",
+    "title",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_analysis": {
+   "name": "session.chat.analyze",
+   "description": "Chat analysis.",
+   "parameters": [
+    "chat",
+    "limit",
+    "message_scan_limit",
+    "reveal_sensitive",
+    "source_target",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_chat_avatar_set": {
+   "name": "session.chat.avatar.set",
+   "description": "Chat avatar set.",
+   "parameters": [
+    "avatar_url",
+    "filename",
+    "name",
+    "path",
+    "summary",
+    "use_reply_media"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_boost_apply": {
+   "name": "session.chat.boost.apply",
+   "description": "Chat boost apply.",
+   "parameters": [
+    "slot_ids",
+    "slots",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_create": {
+   "name": "session.chat.create",
+   "description": "Chat create.",
+   "parameters": [
+    "about",
+    "summary",
+    "title",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_edit": {
+   "name": "session.chat.edit",
+   "description": "Chat edit.",
+   "parameters": [
+    "about",
+    "summary",
+    "title"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_forum_toggle": {
+   "name": "session.chat.forum.set",
+   "description": "Chat forum toggle.",
+   "parameters": [
+    "forum_enabled",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_join": {
+   "name": "session.chat.join",
+   "description": "Chat join.",
+   "parameters": [
+    "link",
+    "summary",
+    "target"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_leave": {
+   "name": "session.chat.leave",
+   "description": "Chat leave.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_chat_owner": {
+   "name": "session.chat.owner",
+   "description": "Resolve the chat creator (owner) + list admins with their ranks. For supergroups/channels uses iter_participants(filter=ChannelParticipantsAdmins). For legacy chats walks full participant list looking for creator.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_chat_photo_remove": {
+   "name": "session.chat.avatar.remove",
+   "description": "Chat photo remove.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_chat_reactions_set": {
+   "name": "session.chat.reactions.set",
+   "description": "Chat reactions set.",
+   "parameters": [
+    "reactions",
+    "reactions_enabled",
+    "reactions_mode",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_slowmode_set": {
+   "name": "session.chat.slowmode.set",
+   "description": "Chat slowmode set.",
+   "parameters": [
+    "seconds",
+    "slowmode_seconds",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_chat_username_clear": {
+   "name": "session.chat.username.clear",
+   "description": "Chat username clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_chat_username_set": {
+   "name": "session.chat.username.set",
+   "description": "Chat username set.",
+   "parameters": [
+    "summary",
+    "username"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_contact_add": {
+   "name": "session.contact.add",
+   "description": "Contact add.",
+   "parameters": [
+    "first_name",
+    "last_name",
+    "phone",
+    "share_phone",
+    "summary",
+    "target",
+    "user"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_contact_delete": {
+   "name": "session.contact.delete",
+   "description": "Contact delete.",
+   "parameters": [
+    "summary",
+    "target",
+    "user"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_contact_send": {
+   "name": "session.contact.send",
+   "description": "Contact send.",
+   "parameters": [
+    "first_name",
+    "last_name",
+    "name",
+    "phone",
+    "summary",
+    "vcard"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_default_permissions": {
+   "name": "session.permissions.default",
+   "description": "Default permissions.",
+   "parameters": [
+    "permissions",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_default_reaction_set": {
+   "name": "session.default_reaction.set",
+   "description": "Set default reaction. Params: ``emoji`` (unicode) OR ``emoji_id`` (custom).",
+   "parameters": [
+    "custom_emoji_id",
+    "emoji",
+    "emoji_id",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_archive": {
+   "name": "session.dialog.archive",
+   "description": "Dialog archive.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_delete": {
+   "name": "session.dialog.delete",
+   "description": "Dialog delete.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_dialog_folder_list": {
+   "name": "session.dialog.folder.list",
+   "description": "Dialog folder list.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_dialog_folder_set": {
+   "name": "session.dialog.folder.set",
+   "description": "Dialog folder set.",
+   "parameters": [
+    "folder_id",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_mark_unread": {
+   "name": "session.dialog.mark_unread",
+   "description": "Dialog mark unread.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_mute": {
+   "name": "session.dialog.mute",
+   "description": "Dialog mute.",
+   "parameters": [
+    "summary",
+    "until_date"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_pin": {
+   "name": "session.dialog.pin",
+   "description": "Dialog pin.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_read": {
+   "name": "session.dialog.read",
+   "description": "Dialog read.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_unarchive": {
+   "name": "session.dialog.unarchive",
+   "description": "Dialog unarchive.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_unmute": {
+   "name": "session.dialog.unmute",
+   "description": "Dialog unmute.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialog_unpin": {
+   "name": "session.dialog.unpin",
+   "description": "Dialog unpin.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_dialogs_list": {
+   "name": "session.dialogs.list",
+   "description": "Dialogs list.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_dialogs_search": {
+   "name": "session.dialogs.search",
+   "description": "Fuzzy search dialogs by name. Params: ``query`` (str), ``limit``.",
+   "parameters": [
+    "limit",
+    "q",
+    "query",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_dice_send": {
+   "name": "session.dice.send",
+   "description": "Dice send.",
+   "parameters": [
+    "dice",
+    "emoji",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_draft_clear": {
+   "name": "session.draft.clear",
+   "description": "Draft clear.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_draft_set": {
+   "name": "session.draft.set",
+   "description": "Draft set.",
+   "parameters": [
+    "link_preview",
+    "reply_to_message_id",
+    "summary",
+    "text"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_drafts_list": {
+   "name": "session.drafts.list",
+   "description": "List saved message drafts across all dialogs. Params: ``limit`` (1..100, default 30).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_folder_create": {
+   "name": "session.folder.create",
+   "description": "Create a chat folder (dialog filter). Params: ``title`` (str), ``include_peers`` (list of peer refs).",
+   "parameters": [
+    "include_peers",
+    "peers",
+    "summary",
+    "title"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_folder_delete": {
+   "name": "session.folder.delete",
+   "description": "Delete a chat folder by id or by title. Params: ``folder_id:int`` or ``title:str``.",
+   "parameters": [
+    "folder_id",
+    "summary",
+    "title"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_found_module_send": {
+   "name": "session.module.send",
+   "description": "Found module send.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_gif_list": {
+   "name": "session.gif.list",
+   "description": "List saved (favourite) GIFs. Params: ``limit`` (1..200).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_gif_save": {
+   "name": "session.gif.save",
+   "description": "Save a GIF to favourites from a message. Params: ``target``, ``message_id``. The referenced message must contain a GIF (video/mp4 with animated flag).",
+   "parameters": [
+    "id",
+    "message_id",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_gif_unsave": {
+   "name": "session.gif.unsave",
+   "description": "Remove a GIF from favourites. Params: same as gif_save.",
+   "parameters": [
+    "id",
+    "message_id",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_gift_upgrade": {
+   "name": "session.gift.upgrade",
+   "description": "Upgrade an owned star gift to a unique (collectible) gift — only free upgrades that are already paid for (e.g. prepaid by the sender). An upgrade that costs Telegram Stars is refused: the bridge never spends Stars. Params: - ``gift_id`` / ``owned_gift_id`` (str, required) - ``keep_details`` (bool): keep the original sender/details visible",
+   "parameters": [
+    "gift_id",
+    "keep_details",
+    "keep_original_details",
+    "owned_gift_id",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_gifts_available": {
+   "name": "session.gifts.available",
+   "description": "List the catalog of available star gifts. Params: ``limit`` (1..100).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_global_search": {
+   "name": "session.global.search",
+   "description": "Global search.",
+   "parameters": [
+    "filter",
+    "limit",
+    "media",
+    "query",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_group_create": {
+   "name": "session.group.create",
+   "description": "Group create.",
+   "parameters": [
+    "about",
+    "summary",
+    "title",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_eval": {
+   "name": "session.command.eval",
+   "description": "heroku eval.",
+   "parameters": [
+    "code",
+    "skip_output",
+    "summary",
+    "timeout"
+   ],
+   "effect": "execute",
+   "confirmation": "high"
+  },
+  "telegram_history_delete": {
+   "name": "session.chat.history.delete",
+   "description": "History delete.",
+   "parameters": [
+    "just_clear",
+    "revoked",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_inline_query": {
+   "name": "session.inline.query",
+   "description": "Query an inline bot (e.g. @gif, @pic, @vid or any inline bot) and either list the returned results or send one to a chat.",
+   "parameters": [
+    "bot",
+    "bot_username",
+    "index",
+    "inline_bot",
+    "limit",
+    "q",
+    "query",
+    "result_index",
+    "send",
+    "silent",
+    "summary",
+    "text",
+    "via"
+   ],
+   "effect": "mixed",
+   "confirmation": ""
+  },
+  "telegram_invite_accept": {
+   "name": "session.invite.accept",
+   "description": "Invite accept.",
+   "parameters": [
+    "link",
+    "summary",
+    "target"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_invite_link_create": {
+   "name": "session.invite.link.create",
+   "description": "Invite link create.",
+   "parameters": [
+    "expire_date",
+    "expire_in_seconds",
+    "link",
+    "one_time",
+    "request_needed",
+    "revoked",
+    "summary",
+    "title",
+    "usage_limit"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_invite_link_delete": {
+   "name": "session.invite.link.delete",
+   "description": "Invite link delete.",
+   "parameters": [
+    "expire_date",
+    "expire_in_seconds",
+    "link",
+    "one_time",
+    "request_needed",
+    "revoked",
+    "summary",
+    "title",
+    "usage_limit"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_invite_link_edit": {
+   "name": "session.invite.link.edit",
+   "description": "Invite link edit.",
+   "parameters": [
+    "expire_date",
+    "expire_in_seconds",
+    "link",
+    "one_time",
+    "request_needed",
+    "revoked",
+    "summary",
+    "title",
+    "usage_limit"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_invite_link_reset": {
+   "name": "session.invite.link.reset",
+   "description": "Invite link reset.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_location_send": {
+   "name": "session.location.send",
+   "description": "Location send.",
+   "parameters": [
+    "accuracy",
+    "accuracy_radius",
+    "lat",
+    "latitude",
+    "lng",
+    "lon",
+    "longitude",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_lookup": {
+   "name": "session.lookup",
+   "description": "Lookup.",
+   "parameters": [
+    "limit",
+    "query",
+    "summary",
+    "target"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_media_group_send": {
+   "name": "session.media.group_send",
+   "description": "Media group send.",
+   "parameters": [
+    "caption",
+    "filename",
+    "parallel_repeat",
+    "paths",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_ban": {
+   "name": "session.member.ban",
+   "description": "Member ban.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "expire_date",
+    "expire_in_seconds",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "parallel_limit",
+    "participant_limit",
+    "permissions",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "until_date",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_member_invite": {
+   "name": "session.member.invite",
+   "description": "Member invite.",
+   "parameters": [
+    "summary",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_kick": {
+   "name": "session.member.kick",
+   "description": "Member kick.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "parallel_limit",
+    "participant_limit",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_member_mute": {
+   "name": "session.member.mute",
+   "description": "Member mute.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "expire_date",
+    "expire_in_seconds",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "parallel_limit",
+    "participant_limit",
+    "permissions",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "until_date",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_request_approve": {
+   "name": "session.member.request.approve",
+   "description": "Member request approve.",
+   "parameters": [
+    "link",
+    "summary",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_request_approve_all": {
+   "name": "session.member.request.approve_all",
+   "description": "Member request approve all.",
+   "parameters": [
+    "link",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_request_list": {
+   "name": "session.member.request.list",
+   "description": "Member request list.",
+   "parameters": [
+    "limit",
+    "link",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_member_request_reject": {
+   "name": "session.member.request.reject",
+   "description": "Member request reject.",
+   "parameters": [
+    "link",
+    "summary",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_request_reject_all": {
+   "name": "session.member.request.reject_all",
+   "description": "Member request reject all.",
+   "parameters": [
+    "link",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_member_unban": {
+   "name": "session.member.unban",
+   "description": "Member unban.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "parallel_limit",
+    "participant_limit",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_mentions_send": {
+   "name": "session.mentions.send",
+   "description": "Mentions send.",
+   "parameters": [
+    "admins_only",
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "count",
+    "include_bots",
+    "include_self",
+    "limit",
+    "participant_limit",
+    "pick_strategy",
+    "pick_user_from",
+    "repeat",
+    "reply_to_source",
+    "separate_messages",
+    "summary",
+    "target",
+    "times",
+    "user",
+    "users"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_copy": {
+   "name": "session.message.copy",
+   "description": "Message copy.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_edit": {
+   "name": "session.message.edit",
+   "description": "Message edit.",
+   "parameters": [
+    "caption",
+    "link_preview",
+    "message_ids",
+    "summary",
+    "text"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_forward": {
+   "name": "session.message.forward",
+   "description": "Message forward.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_get": {
+   "name": "session.message.get",
+   "description": "Message get.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_to_source",
+    "summary",
+    "target",
+    "text",
+    "texts"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_history_get": {
+   "name": "session.message.history",
+   "description": "Get raw recent messages without searching. Params: ``target``, ``limit`` (1..200). ``target`` accepts the full alias set (current_chat, me, reply_user, fuzzy, t.me/, numeric, @username).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_links": {
+   "name": "session.message.link",
+   "description": "Message links.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_to_source",
+    "summary",
+    "target"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_pin": {
+   "name": "session.message.pin",
+   "description": "Message pin.",
+   "parameters": [
+    "message_ids",
+    "notify",
+    "reply_to_source",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_pin_batch": {
+   "name": "session.message.pin_batch",
+   "description": "Message pin batch.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "notify",
+    "operation",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_react": {
+   "name": "session.message.react",
+   "description": "Message react.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "limit",
+    "message_ids",
+    "operation",
+    "query",
+    "random_reaction",
+    "reaction",
+    "reactions",
+    "remove_reaction",
+    "reply_to_source",
+    "summary",
+    "target"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_reactions_list": {
+   "name": "session.message.reactions.list",
+   "description": "Message reactions list.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_to_source",
+    "summary",
+    "target",
+    "top"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_replies_list": {
+   "name": "session.message.replies",
+   "description": "Message replies list.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_to_source",
+    "summary",
+    "target"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_search": {
+   "name": "session.message.search",
+   "description": "Message search.",
+   "parameters": [
+    "limit",
+    "message_ids",
+    "query",
+    "reply_all",
+    "reply_count",
+    "reply_max",
+    "reply_min",
+    "reply_text",
+    "reply_to_source",
+    "summary",
+    "target",
+    "text",
+    "texts"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_stats": {
+   "name": "session.stats.messages",
+   "description": "Message stats.",
+   "parameters": [
+    "limit",
+    "summary",
+    "target",
+    "top"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_message_translate": {
+   "name": "session.message.translate",
+   "description": "Message translate.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "language",
+    "reply_with_translation",
+    "summary"
+   ],
+   "effect": "mixed",
+   "confirmation": ""
+  },
+  "telegram_message_unpin": {
+   "name": "session.message.unpin",
+   "description": "Message unpin.",
+   "parameters": [
+    "message_ids",
+    "reply_to_source",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_unpin_all": {
+   "name": "session.message.unpin_all",
+   "description": "Message unpin all.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_messages_delete": {
+   "name": "session.message.delete",
+   "description": "Messages delete.",
+   "parameters": [
+    "message_ids",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_participants_list": {
+   "name": "session.participants.list",
+   "description": "Participants list.",
+   "parameters": [
+    "admins_only",
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_peer_delete": {
+   "name": "session.chat.delete",
+   "description": "Peer delete.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_peer_info": {
+   "name": "session.chat.info",
+   "description": "Peer info.",
+   "parameters": [
+    "only_fields",
+    "reveal_sensitive",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_permissions_get": {
+   "name": "session.member.permissions",
+   "description": "Read a member's effective rights in a chat/channel.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_pinned_messages_list": {
+   "name": "session.message.pinned.list",
+   "description": "Pinned messages list.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_poll": {
+   "name": "session.poll.create",
+   "description": "Poll.",
+   "parameters": [
+    "anonymous",
+    "explanation",
+    "multiple_choice",
+    "options",
+    "question",
+    "quiz",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_poll_results": {
+   "name": "session.poll.results",
+   "description": "Read current results of a poll without stopping it.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_to_source",
+    "summary",
+    "target"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_poll_stop": {
+   "name": "session.poll.stop",
+   "description": "Poll stop.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_poll_vote": {
+   "name": "session.poll.vote",
+   "description": "Poll vote.",
+   "parameters": [
+    "message_id",
+    "message_ids",
+    "option",
+    "options",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_profile_music_send": {
+   "name": "session.profile.music.send",
+   "description": "Profile music send.",
+   "parameters": [
+    "deliver_target",
+    "limit",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_profile_photo_remove": {
+   "name": "session.self.profile_photo.remove",
+   "description": "Delete the current profile photo (newest one).",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_profile_photo_set": {
+   "name": "session.self.profile_photo.set",
+   "description": "Upload a new profile photo. Params: ``path`` (local file) OR ``url`` (http/https). Optional ``fallback:true`` makes it a fallback photo (shown to people you haven't shared phone with).",
+   "parameters": [
+    "fallback",
+    "summary",
+    "url"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_profile_photos_send": {
+   "name": "session.profile.photos.send",
+   "description": "Profile photos send.",
+   "parameters": [
+    "deliver_target",
+    "limit",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_reaction_paid_send": {
+   "name": "session.reaction.paid.send",
+   "description": "Disabled: paid reactions spend the owner's Telegram Stars; the bridge never spends Stars.",
+   "parameters": [
+    "anonymous",
+    "count",
+    "message_id",
+    "message_ids",
+    "stars",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_recent_actions": {
+   "name": "session.recent_actions",
+   "description": "Recent actions.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_reply_batch": {
+   "name": "session.message.reply",
+   "description": "Reply batch.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "limit",
+    "message_ids",
+    "query",
+    "reply_text",
+    "reply_to_source",
+    "summary",
+    "target"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_resolve_phone": {
+   "name": "session.user.resolve_phone",
+   "description": "Find a user by phone number. Params: ``phone`` (str, with or without +).",
+   "parameters": [
+    "number",
+    "phone",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_saved_gifts": {
+   "name": "session.gifts.saved",
+   "description": "List star gifts received/saved on a profile. Params: ``target`` (default self), ``limit`` (1..100).",
+   "parameters": [
+    "limit",
+    "summary",
+    "target"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_scheduled_delete": {
+   "name": "session.scheduled.delete",
+   "description": "Delete scheduled messages. Params: ``target``, ``message_ids`` (list).",
+   "parameters": [
+    "ids",
+    "message_ids",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_scheduled_list": {
+   "name": "session.scheduled.list",
+   "description": "List scheduled messages for a peer. Params: ``target``.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_scheduled_send": {
+   "name": "session.message.schedule",
+   "description": "Scheduled send.",
+   "parameters": [
+    "caption",
+    "filename",
+    "force_document",
+    "link_preview",
+    "name",
+    "schedule_date",
+    "schedule_in_hours",
+    "schedule_in_minutes",
+    "schedule_in_seconds",
+    "summary",
+    "supports_streaming",
+    "video_note",
+    "voice_note"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_scheduled_send_now": {
+   "name": "session.scheduled.send_now",
+   "description": "Send a scheduled message immediately. Params: ``target``, ``message_ids``.",
+   "parameters": [
+    "ids",
+    "message_ids",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_self_profile_update": {
+   "name": "session.self.profile.update",
+   "description": "Self profile update.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_self_username_check": {
+   "name": "session.self.username.check",
+   "description": "Self username check.",
+   "parameters": [
+    "summary",
+    "username"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_self_username_set": {
+   "name": "session.self.username.set",
+   "description": "Self username set.",
+   "parameters": [
+    "summary",
+    "username"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_send": {
+   "name": "session.message.send",
+   "description": "Send.",
+   "parameters": [
+    "caption",
+    "filename",
+    "force_document",
+    "limit",
+    "message_ids",
+    "name",
+    "parallel_repeat",
+    "query",
+    "reply_to",
+    "reply_to_message_id",
+    "reply_to_source",
+    "summary",
+    "supports_streaming",
+    "target",
+    "text",
+    "texts",
+    "video_note",
+    "voice_note"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_smart_flow": {
+   "name": "session.flow.run",
+   "description": "Smart flow.",
+   "parameters": [
+    "continue_on_error",
+    "max_steps",
+    "mode",
+    "parallel",
+    "parallel_limit",
+    "save_as",
+    "steps",
+    "summary"
+   ],
+   "effect": "mixed",
+   "confirmation": ""
+  },
+  "telegram_stats": {
+   "name": "session.stats.peer",
+   "description": "Stats.",
+   "parameters": [
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_sticker_packs_list": {
+   "name": "session.stickers.my_packs",
+   "description": "List the user's INSTALLED sticker sets (packs) with title, short_name, count and type. Params: ``kind`` (``stickers`` default / ``masks`` / ``emoji``), ``limit``.",
+   "parameters": [
+    "kind",
+    "limit",
+    "summary",
+    "type"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_sticker_recent_clear": {
+   "name": "session.sticker.recent.clear",
+   "description": "Clear recently used stickers. Params: ``attached:bool``.",
+   "parameters": [
+    "attached",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_sticker_recent_list": {
+   "name": "session.sticker.recent.list",
+   "description": "List recently used stickers. Params: ``attached:bool`` (false=stickers, true=attached media stickers), ``limit``.",
+   "parameters": [
+    "attached",
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_sticker_send": {
+   "name": "session.sticker.send",
+   "description": "Sticker send.",
+   "parameters": [
+    "document_id",
+    "emoji",
+    "emoji_id",
+    "file_id",
+    "sticker",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_sticker_send_by_pack": {
+   "name": "session.sticker.send_by_pack",
+   "description": "Send a specific sticker from a pack by index.",
+   "parameters": [
+    "index",
+    "n",
+    "pack",
+    "q",
+    "query",
+    "set",
+    "short_name",
+    "silent",
+    "summary",
+    "url"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_stickerset_install": {
+   "name": "session.stickerset.install",
+   "description": "Install a sticker/emoji pack. Params: ``short_name`` (str) or ``url``.",
+   "parameters": [
+    "short_name",
+    "summary",
+    "url"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_stickerset_uninstall": {
+   "name": "session.stickerset.uninstall",
+   "description": "Stickerset uninstall.",
+   "parameters": [
+    "short_name",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_story_delete": {
+   "name": "session.story.delete",
+   "description": "Delete your own stories. Params: ``story_ids`` (list of ints).",
+   "parameters": [
+    "ids",
+    "story_ids",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "high"
+  },
+  "telegram_story_list": {
+   "name": "session.story.list",
+   "description": "List active stories for a peer. Params: ``target`` (user/channel).",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_story_send": {
+   "name": "session.story.send",
+   "description": "Post a story to your own account. Params: ``path`` (local photo file) OR ``url`` (http/https image), optional ``caption``, ``period`` (hours: 6/12/24/48, default 24), ``privacy`` (everyone|contacts|close_friends, default everyone), ``pinned`` (bool, keep on profile).",
+   "parameters": [
+    "caption",
+    "file",
+    "hours",
+    "path",
+    "period",
+    "pinned",
+    "privacy",
+    "summary",
+    "text",
+    "url"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_story_view": {
+   "name": "session.story.view",
+   "description": "Mark stories as seen. Params: ``target``, ``story_ids`` (list).",
+   "parameters": [
+    "ids",
+    "story_ids",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_top_peers_list": {
+   "name": "session.top_peers.list",
+   "description": "Telegram-server-side ranking of most contacted peers. Params: ``limit`` (1..50), ``category`` (correspondents|bots_inline|bots_pm|groups|channels).",
+   "parameters": [
+    "category",
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_topic_list": {
+   "name": "session.topic.list",
+   "description": "Topic list.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_topic_manage": {
+   "name": "session.topic.manage",
+   "description": "Topic manage.",
+   "parameters": [
+    "limit",
+    "operation",
+    "summary",
+    "title",
+    "topic_id"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_typing_send": {
+   "name": "session.typing.send",
+   "description": "Typing send.",
+   "parameters": [
+    "action_type",
+    "duration",
+    "summary",
+    "typing_action"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_user_analysis": {
+   "name": "session.user.analyze",
+   "description": "User analysis.",
+   "parameters": [
+    "limit",
+    "message_scan_limit",
+    "reveal_sensitive",
+    "source_target",
+    "summary",
+    "target",
+    "user"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_user_block": {
+   "name": "session.user.block",
+   "description": "User block.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "participant_limit",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_user_common_chats": {
+   "name": "session.user.common_chats",
+   "description": "User common chats.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_user_photos_get": {
+   "name": "session.user.photos",
+   "description": "List a peer's profile photos. ``user`` / ``target`` accepts @username, numeric id, ``reply_user``, ``me``, fuzzy title, t.me/ link — anything the rest of the bridge accepts.",
+   "parameters": [
+    "limit",
+    "summary"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_user_unblock": {
+   "name": "session.user.unblock",
+   "description": "User unblock.",
+   "parameters": [
+    "batch_all",
+    "batch_count",
+    "batch_max",
+    "batch_min",
+    "include_bots",
+    "include_self",
+    "limit",
+    "message_scan_limit",
+    "participant_limit",
+    "pick_strategy",
+    "pick_user_from",
+    "source_target",
+    "summary",
+    "target",
+    "user",
+    "users",
+    "users_from_reactions",
+    "users_from_silence"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_venue_send": {
+   "name": "session.venue.send",
+   "description": "Venue send.",
+   "parameters": [
+    "address",
+    "lat",
+    "latitude",
+    "lng",
+    "lon",
+    "longitude",
+    "provider",
+    "summary",
+    "title",
+    "venue_id",
+    "venue_type"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_media_download": {
+   "name": "session.media.download",
+   "description": "Download Telegram attachments to the agent workspace.",
+   "parameters": [
+    "target",
+    "message_ids",
+    "filename",
+    "timeout"
+   ],
+   "effect": "local_write",
+   "confirmation": ""
+  },
+  "telegram_public_search": {
+   "name": "session.public.search",
+   "description": "Search public Telegram peers.",
+   "parameters": [
+    "query",
+    "limit"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_skill_list": {
+   "name": "session.skill.list",
+   "description": "List all saved AI custom skills and procedures from AI_SKILLS.md.",
+   "parameters": [],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_skill_create": {
+   "name": "session.skill.create",
+   "description": "Save or update a reusable AI skill or recipe in AI_SKILLS.md.",
+   "parameters": [
+    "name",
+    "description",
+    "content"
+   ],
+   "effect": "local_write",
+   "confirmation": ""
+  },
+  "telegram_skill_get": {
+   "name": "session.skill.get",
+   "description": "Retrieve instructions of a saved skill by number (1..N), ID, or name.",
+   "parameters": [
+    "name"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_skill_delete": {
+   "name": "session.skill.delete",
+   "description": "Delete a skill by number (1..N), ID, or name.",
+   "parameters": [
+    "name"
+   ],
+   "effect": "local_write",
+   "confirmation": ""
+  },
+  "telegram_skill_clear": {
+   "name": "session.skill.clear",
+   "description": "Delete all custom skills from AI_SKILLS.md.",
+   "parameters": [],
+   "effect": "local_write",
+   "confirmation": ""
+  },
+  "telegram_memory_search": {
+   "name": "session.memory.search",
+   "description": "Search archival episodic memory themes (outside sliding window) via embeddings/FTS5, or read exact conversation pairs of a theme.",
+   "parameters": [],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_ask_user": {
+   "name": "session.ask_user",
+   "description": "Ask the owner a question mid-task and wait for the answer (buttons with options and/or free text). Use it when the owner gave too little to do it well, the request is ambiguous and the answer would change what you do (which chat or person, which of several readings) or before something irreversible (sending, deleting, editing others' data); give 2-6 short button options. Don't ask what you can check yourself or trivial details; the result has the answer.",
+   "parameters": [
+    "question",
+    "options",
+    "allow_text"
+   ],
+   "effect": "read",
+   "confirmation": ""
+  }
+ },
+ "action_aliases": {
+  "session.ask_user": "telegram_ask_user",
+  "session.user.ask": "telegram_ask_user",
+  "utility.ask_user": "telegram_ask_user",
+  "ask_user": "telegram_ask_user",
+  "telegram_ask_user": "telegram_ask_user",
+  "session.chat.interact": "telegram_chat_interact",
+  "session.chat.dialogue": "telegram_chat_interact",
+  "session.chat.talk": "telegram_chat_interact",
+  "session.chat": "telegram_chat_interact",
+  "session.message.chat": "telegram_chat_interact",
+  "telegram_chat_interact": "telegram_chat_interact",
+  "telegram_chat_dialogue": "telegram_chat_interact",
+  "telegram_chat": "telegram_chat_interact",
+  "chat_interact": "telegram_chat_interact",
+  "chat": "telegram_chat_interact",
+  "session.memory.search": "telegram_memory_search",
+  "session.themes.search": "telegram_memory_search",
+  "telegram_memory_search": "telegram_memory_search",
+  "telegram_themes_search": "telegram_memory_search",
+  "telegram_bridge_actions": "telegram_bridge_actions_list",
+  "telegram_actions_list": "telegram_bridge_actions_list",
+  "heroku_eval": "telegram_eval",
+  "tg_eval": "telegram_eval",
+  "session.telegram.eval": "telegram_eval",
+  "telegram_python_eval": "telegram_eval",
+  "telegram_command_eval": "telegram_eval",
+  "tg_send": "telegram_send",
+  "telegram_schedule_send": "telegram_scheduled_send",
+  "telegram_forward": "telegram_message_forward",
+  "telegram_copy": "telegram_message_copy",
+  "telegram_mentions": "telegram_mentions_send",
+  "telegram_mention": "telegram_mentions_send",
+  "telegram_tag": "telegram_mentions_send",
+  "telegram_ping": "telegram_mentions_send",
+  "telegram_channel_delete": "telegram_peer_delete",
+  "telegram_group_delete": "telegram_peer_delete",
+  "telegram_chat_delete": "telegram_peer_delete",
+  "telegram_block": "telegram_user_block",
+  "telegram_unblock": "telegram_user_unblock",
+  "telegram_user_blacklist_add": "telegram_user_block",
+  "telegram_user_blacklist_remove": "telegram_user_unblock",
+  "telegram_history_clear": "telegram_history_delete",
+  "telegram_chat_history_delete": "telegram_history_delete",
+  "telegram_dialog_history_delete": "telegram_history_delete",
+  "telegram_conversation_delete": "telegram_history_delete",
+  "telegram_invite_link_revoke": "telegram_invite_link_delete",
+  "telegram_invite_link_remove": "telegram_invite_link_delete",
+  "telegram_chat_recent_actions": "telegram_recent_actions",
+  "telegram_chat_stats": "telegram_stats",
+  "telegram_chat_message_stats": "telegram_message_stats",
+  "telegram_top_posters": "telegram_message_stats",
+  "telegram_top_senders": "telegram_message_stats",
+  "telegram_message_read": "telegram_message_get",
+  "telegram_messages_get": "telegram_message_get",
+  "telegram_message_link": "telegram_message_links",
+  "telegram_message_links": "telegram_message_links",
+  "telegram_message_thread": "telegram_message_replies_list",
+  "telegram_message_replies": "telegram_message_replies_list",
+  "telegram_message_comments": "telegram_message_replies_list",
+  "telegram_message_reactions": "telegram_message_reactions_list",
+  "telegram_message_reactors": "telegram_message_reactions_list",
+  "telegram_pinned_messages": "telegram_pinned_messages_list",
+  "telegram_messages_pinned": "telegram_pinned_messages_list",
+  "telegram_chat_analyze": "telegram_chat_analysis",
+  "telegram_group_analyze": "telegram_chat_analysis",
+  "telegram_peer_chat_analyze": "telegram_chat_analysis",
+  "telegram_user_analyze": "telegram_user_analysis",
+  "telegram_profile_analyze": "telegram_user_analysis",
+  "telegram_peer_analyze": "telegram_user_analysis",
+  "telegram_flow": "telegram_smart_flow",
+  "telegram_actions": "telegram_smart_flow",
+  "telegram_batch": "telegram_smart_flow",
+  "smartflow": "telegram_smart_flow",
+  "smart_flow": "telegram_smart_flow",
+  "flow": "telegram_smart_flow",
+  "telegram_chat_photo_set": "telegram_chat_avatar_set",
+  "telegram_chat_photo_remove": "telegram_chat_photo_remove",
+  "telegram_album_send": "telegram_media_group_send",
+  "telegram_media_album_send": "telegram_media_group_send",
+  "telegram_message_reply_batch": "telegram_reply_batch",
+  "telegram_found_module_send": "telegram_found_module_send",
+  "telegram_module_send": "telegram_found_module_send",
+  "telegram_module_file_send": "telegram_found_module_send",
+  "telegram_react": "telegram_message_react",
+  "telegram_unreact": "telegram_message_react",
+  "telegram_message_reply": "telegram_reply_batch",
+  "telegram_pin_batch": "telegram_message_pin_batch",
+  "telegram_unpin_batch": "telegram_message_pin_batch",
+  "telegram_topics_list": "telegram_topic_list",
+  "telegram_message_translate": "telegram_message_translate",
+  "telegram_translate_message": "telegram_message_translate",
+  "telegram_poll_close": "telegram_poll_stop",
+  "telegram_poll_finish": "telegram_poll_stop",
+  "telegram_member_mute": "telegram_member_mute",
+  "telegram_mute": "telegram_member_mute",
+  "telegram_member_unmute": "telegram_member_unban",
+  "telegram_unmute": "telegram_member_unban",
+  "telegram_join": "telegram_chat_join",
+  "telegram_leave": "telegram_chat_leave",
+  "telegram_accept_invite": "telegram_invite_accept",
+  "telegram_dialog_read": "telegram_dialog_read",
+  "telegram_dialog_archive": "telegram_dialog_archive",
+  "telegram_dialog_unarchive": "telegram_dialog_unarchive",
+  "telegram_dialog_mute": "telegram_dialog_mute",
+  "telegram_dialog_unmute": "telegram_dialog_unmute",
+  "telegram_dialog_pin": "telegram_dialog_pin",
+  "telegram_dialog_unpin": "telegram_dialog_unpin",
+  "telegram_dialog_delete": "telegram_dialog_delete",
+  "telegram_dialog_remove": "telegram_dialog_delete",
+  "telegram_dialog_mark_unread": "telegram_dialog_mark_unread",
+  "telegram_dialog_folder_set": "telegram_dialog_folder_set",
+  "telegram_dialog_folder_list": "telegram_dialog_folder_list",
+  "telegram_member_request_list": "telegram_member_request_list",
+  "telegram_member_request_approve": "telegram_member_request_approve",
+  "telegram_member_request_reject": "telegram_member_request_reject",
+  "telegram_member_request_approve_all": "telegram_member_request_approve_all",
+  "telegram_member_request_reject_all": "telegram_member_request_reject_all",
+  "session.bridge.actions": "telegram_bridge_actions_list",
+  "session.lookup": "telegram_lookup",
+  "session.dialogs.list": "telegram_dialogs_list",
+  "session.chat.info": "telegram_peer_info",
+  "session.chat.analyze": "telegram_chat_analysis",
+  "session.chat.analysis": "telegram_chat_analysis",
+  "session.group.analyze": "telegram_chat_analysis",
+  "session.group.analysis": "telegram_chat_analysis",
+  "session.peer.info": "telegram_peer_info",
+  "session.user.info": "telegram_peer_info",
+  "session.user.analyze": "telegram_user_analysis",
+  "session.user.analysis": "telegram_user_analysis",
+  "session.profile.analyze": "telegram_user_analysis",
+  "session.profile.analysis": "telegram_user_analysis",
+  "session.peer.analyze": "telegram_user_analysis",
+  "session.peer.analysis": "telegram_user_analysis",
+  "session.self.info": "telegram_peer_info",
+  "session.me.info": "telegram_peer_info",
+  "session.account.info": "telegram_peer_info",
+  "session.participants.list": "telegram_participants_list",
+  "session.recent_actions": "telegram_recent_actions",
+  "session.stats.peer": "telegram_stats",
+  "session.stats.messages": "telegram_message_stats",
+  "session.message.get": "telegram_message_get",
+  "session.messages.get": "telegram_message_get",
+  "session.message.read": "telegram_message_get",
+  "session.message.link": "telegram_message_links",
+  "session.message.links": "telegram_message_links",
+  "session.message.replies": "telegram_message_replies_list",
+  "session.message.thread": "telegram_message_replies_list",
+  "session.message.comments": "telegram_message_replies_list",
+  "session.message.reactions.list": "telegram_message_reactions_list",
+  "session.message.reactors": "telegram_message_reactions_list",
+  "session.message.pinned.list": "telegram_pinned_messages_list",
+  "session.pinned.list": "telegram_pinned_messages_list",
+  "session.topic.list": "telegram_topic_list",
+  "session.message.send": "telegram_send",
+  "session.message.schedule": "telegram_scheduled_send",
+  "session.message.forward": "telegram_message_forward",
+  "session.message.copy": "telegram_message_copy",
+  "session.message.edit": "telegram_message_edit",
+  "session.message.reply": "telegram_reply_batch",
+  "session.message.react": "telegram_message_react",
+  "session.message.unreact": "telegram_message_react",
+  "session.message.translate": "telegram_message_translate",
+  "session.message.search": "telegram_message_search",
+  "session.flow.run": "telegram_smart_flow",
+  "session.flow": "telegram_smart_flow",
+  "session.smart_flow": "telegram_smart_flow",
+  "session.smartflow": "telegram_smart_flow",
+  "session.actions.run": "telegram_smart_flow",
+  "session.actions.batch": "telegram_smart_flow",
+  "session.module.send": "telegram_found_module_send",
+  "session.module.file.send": "telegram_found_module_send",
+  "session.found_module.send": "telegram_found_module_send",
+  "session.search.result.send_file": "telegram_found_module_send",
+  "session.message.delete": "telegram_messages_delete",
+  "session.messages.delete": "telegram_messages_delete",
+  "session.message.pin": "telegram_message_pin",
+  "session.message.unpin": "telegram_message_unpin",
+  "session.message.pin_batch": "telegram_message_pin_batch",
+  "session.media.group_send": "telegram_media_group_send",
+  "session.mentions.send": "telegram_mentions_send",
+  "session.poll.create": "telegram_poll",
+  "session.poll.stop": "telegram_poll_stop",
+  "session.profile.photos.send": "telegram_profile_photos_send",
+  "session.profile.music.send": "telegram_profile_music_send",
+  "session.profile.music.download": "telegram_profile_music_send",
+  "session.self.music.send": "telegram_profile_music_send",
+  "session.contact.add": "telegram_contact_add",
+  "session.contact.delete": "telegram_contact_delete",
+  "session.user.block": "telegram_user_block",
+  "session.user.unblock": "telegram_user_unblock",
+  "session.channel.create": "telegram_channel_create",
+  "session.group.create": "telegram_group_create",
+  "session.chat.create": "telegram_chat_create",
+  "session.chat.delete": "telegram_peer_delete",
+  "session.chat.history.delete": "telegram_history_delete",
+  "session.chat.edit": "telegram_chat_edit",
+  "session.chat.title.set": "telegram_chat_edit",
+  "session.chat.rename": "telegram_chat_edit",
+  "session.chat.about.set": "telegram_chat_edit",
+  "session.chat.description.set": "telegram_chat_edit",
+  "session.chat.username.set": "telegram_chat_username_set",
+  "session.chat.username.clear": "telegram_chat_username_clear",
+  "session.chat.reactions.set": "telegram_chat_reactions_set",
+  "session.chat.reactions.enable_all": "telegram_chat_reactions_set",
+  "session.chat.reactions.disable": "telegram_chat_reactions_set",
+  "session.chat.reactions.clear": "telegram_chat_reactions_set",
+  "session.chat.forum.set": "telegram_chat_forum_toggle",
+  "session.chat.topics.enable": "telegram_chat_forum_toggle",
+  "session.chat.topics.disable": "telegram_chat_forum_toggle",
+  "session.chat.avatar.set": "telegram_chat_avatar_set",
+  "session.chat.photo.set": "telegram_chat_avatar_set",
+  "session.chat.avatar.remove": "telegram_chat_photo_remove",
+  "session.chat.photo.remove": "telegram_chat_photo_remove",
+  "session.chat.join": "telegram_chat_join",
+  "session.chat.leave": "telegram_chat_leave",
+  "session.invite.accept": "telegram_invite_accept",
+  "session.invite.link.create": "telegram_invite_link_create",
+  "session.invite.link.edit": "telegram_invite_link_edit",
+  "session.invite.link.delete": "telegram_invite_link_delete",
+  "session.invite.link.reset": "telegram_invite_link_reset",
+  "session.topic.manage": "telegram_topic_manage",
+  "session.topic.create": "telegram_topic_manage",
+  "session.topic.edit": "telegram_topic_manage",
+  "session.topic.rename": "telegram_topic_manage",
+  "session.topic.open": "telegram_topic_manage",
+  "session.topic.close": "telegram_topic_manage",
+  "session.topic.delete": "telegram_topic_manage",
+  "session.topic.hide": "telegram_topic_manage",
+  "session.topic.unhide": "telegram_topic_manage",
+  "session.admin.add": "telegram_admin_set",
+  "session.admin.remove": "telegram_admin_remove",
+  "session.member.invite": "telegram_member_invite",
+  "session.member.ban": "telegram_member_ban",
+  "session.member.mute": "telegram_member_mute",
+  "session.member.unmute": "telegram_member_unban",
+  "session.member.unban": "telegram_member_unban",
+  "session.member.kick": "telegram_member_kick",
+  "session.member.request.list": "telegram_member_request_list",
+  "session.member.request.approve": "telegram_member_request_approve",
+  "session.member.request.reject": "telegram_member_request_reject",
+  "session.member.request.approve_all": "telegram_member_request_approve_all",
+  "session.member.request.reject_all": "telegram_member_request_reject_all",
+  "session.permissions.default": "telegram_default_permissions",
+  "session.dialog.read": "telegram_dialog_read",
+  "session.dialog.archive": "telegram_dialog_archive",
+  "session.dialog.unarchive": "telegram_dialog_unarchive",
+  "session.dialog.mute": "telegram_dialog_mute",
+  "session.dialog.unmute": "telegram_dialog_unmute",
+  "session.dialog.pin": "telegram_dialog_pin",
+  "session.dialog.unpin": "telegram_dialog_unpin",
+  "session.dialog.delete": "telegram_dialog_delete",
+  "session.dialog.mark_unread": "telegram_dialog_mark_unread",
+  "session.dialog.folder.set": "telegram_dialog_folder_set",
+  "session.dialog.folder.list": "telegram_dialog_folder_list",
+  "session.command.eval": "telegram_eval",
+  "session.heroku.eval": "telegram_eval",
+  "session.python.eval": "telegram_eval",
+  "session.e": "telegram_eval",
+  "session.self.profile.update": "telegram_self_profile_update",
+  "session.self.bio.set": "telegram_self_profile_update",
+  "session.self.name.set": "telegram_self_profile_update",
+  "session.self.about.set": "telegram_self_profile_update",
+  "session.self.username.check": "telegram_self_username_check",
+  "session.account.username.check": "telegram_self_username_check",
+  "session.self.username.set": "telegram_self_username_set",
+  "session.self.username.clear": "telegram_self_username_set",
+  "session.account.status.set": "telegram_account_status_set",
+  "session.account.online": "telegram_account_status_set",
+  "session.account.offline": "telegram_account_status_set",
+  "session.account.ttl.get": "telegram_account_ttl_get",
+  "session.account.ttl.set": "telegram_account_ttl_set",
+  "session.account.privacy.get": "telegram_account_privacy_get",
+  "session.account.privacy.set": "telegram_account_privacy_set",
+  "session.account.notify.get": "telegram_account_notify_settings_get",
+  "session.account.notify.set": "telegram_account_notify_settings_set",
+  "session.account.notify.reset": "telegram_account_notify_settings_reset",
+  "session.account.content.get": "telegram_account_content_settings_get",
+  "session.account.content.set": "telegram_account_content_settings_set",
+  "session.account.sensitive.get": "telegram_account_content_settings_get",
+  "session.account.sensitive.set": "telegram_account_content_settings_set",
+  "session.account.global_privacy.get": "telegram_account_global_privacy_get",
+  "session.account.global_privacy.set": "telegram_account_global_privacy_set",
+  "session.account.web_browser.get": "telegram_account_web_browser_settings_get",
+  "session.account.web_browser.set": "telegram_account_web_browser_settings_set",
+  "session.account.settings.set": "telegram_account_general_settings_set",
+  "session.account.default_emoji_statuses.get": "telegram_account_default_emoji_statuses_get",
+  "session.account.recent_emoji_statuses.get": "telegram_account_recent_emoji_statuses_get",
+  "session.account.recent_emoji_statuses.clear": "telegram_account_recent_emoji_statuses_clear",
+  "session.account.connected_bots.list": "telegram_account_connected_bots_list",
+  "session.account.web_authorizations.list": "telegram_account_web_authorizations_list",
+  "session.account.web_sessions.list": "telegram_account_web_authorizations_list",
+  "session.account.web_authorization.revoke": "telegram_account_web_authorization_revoke",
+  "session.account.web_authorizations.reset": "telegram_account_web_authorizations_reset",
+  "session.account.contact_signup.get": "telegram_account_contact_signup_get",
+  "session.account.contact_signup.set": "telegram_account_contact_signup_set",
+  "session.account.reactions_notify.get": "telegram_account_reactions_notify_get",
+  "session.chat.slowmode.set": "telegram_chat_slowmode_set",
+  "session.chat.slowmode.clear": "telegram_chat_slowmode_set",
+  "session.typing.send": "telegram_typing_send",
+  "session.action.send": "telegram_typing_send",
+  "session.poll.vote": "telegram_poll_vote",
+  "session.bot.start": "telegram_bot_start",
+  "session.location.send": "telegram_location_send",
+  "session.geo.send": "telegram_location_send",
+  "session.venue.send": "telegram_venue_send",
+  "session.contact.send": "telegram_contact_send",
+  "session.vcard.send": "telegram_contact_send",
+  "session.dice.send": "telegram_dice_send",
+  "session.emoji.animated.send": "telegram_dice_send",
+  "session.sticker.send": "telegram_sticker_send",
+  "session.draft.set": "telegram_draft_set",
+  "session.draft.save": "telegram_draft_set",
+  "session.draft.clear": "telegram_draft_clear",
+  "session.reaction.paid.send": "telegram_reaction_paid_send",
+  "session.paid_reaction.send": "telegram_reaction_paid_send",
+  "session.message.unpin_all": "telegram_message_unpin_all",
+  "session.global.search": "telegram_global_search",
+  "session.messages.search_global": "telegram_global_search",
+  "session.user.common_chats": "telegram_user_common_chats",
+  "session.common_chats": "telegram_user_common_chats",
+  "session.chat.boost.apply": "telegram_chat_boost_apply",
+  "session.channel.boost.apply": "telegram_chat_boost_apply",
+  "session.chat.owner": "telegram_chat_owner",
+  "session.chat.creator": "telegram_chat_owner",
+  "session.chat.admins": "telegram_chat_owner",
+  "session.owner": "telegram_chat_owner",
+  "session.account.emoji_status.set": "telegram_account_emoji_status_set",
+  "session.account.emoji_status": "telegram_account_emoji_status_set",
+  "session.self.emoji_status.set": "telegram_account_emoji_status_set",
+  "session.account.emoji_status.clear": "telegram_account_emoji_status_clear",
+  "session.account.emoji_status.remove": "telegram_account_emoji_status_clear",
+  "session.account.color.set": "telegram_account_color_set",
+  "session.account.color": "telegram_account_color_set",
+  "session.self.color.set": "telegram_account_color_set",
+  "session.account.birthday.set": "telegram_account_birthday_set",
+  "session.self.birthday.set": "telegram_account_birthday_set",
+  "session.account.birthday.clear": "telegram_account_birthday_clear",
+  "session.account.birthday.remove": "telegram_account_birthday_clear",
+  "session.account.personal_channel.set": "telegram_account_personal_channel_set",
+  "session.self.personal_channel.set": "telegram_account_personal_channel_set",
+  "session.stickerset.install": "telegram_stickerset_install",
+  "session.stickerset.add": "telegram_stickerset_install",
+  "session.emoji_pack.install": "telegram_stickerset_install",
+  "session.stickerset.uninstall": "telegram_stickerset_uninstall",
+  "session.stickerset.remove": "telegram_stickerset_uninstall",
+  "session.emoji_pack.uninstall": "telegram_stickerset_uninstall",
+  "session.default_reaction.set": "telegram_default_reaction_set",
+  "session.reaction.default.set": "telegram_default_reaction_set",
+  "session.account.default_reaction.set": "telegram_default_reaction_set",
+  "session.user.photos": "telegram_user_photos_get",
+  "session.user.profile_photos": "telegram_user_photos_get",
+  "session.profile.photos.list": "telegram_user_photos_get",
+  "session.message.history": "telegram_message_history_get",
+  "session.message.history.get": "telegram_message_history_get",
+  "session.messages.history": "telegram_message_history_get",
+  "session.self.profile_photo.set": "telegram_profile_photo_set",
+  "session.account.profile_photo.set": "telegram_profile_photo_set",
+  "session.self.avatar.set": "telegram_profile_photo_set",
+  "session.self.profile_photo.remove": "telegram_profile_photo_remove",
+  "session.account.profile_photo.remove": "telegram_profile_photo_remove",
+  "session.self.avatar.remove": "telegram_profile_photo_remove",
+  "session.scheduled.list": "telegram_scheduled_list",
+  "session.message.scheduled.list": "telegram_scheduled_list",
+  "session.scheduled.delete": "telegram_scheduled_delete",
+  "session.message.scheduled.delete": "telegram_scheduled_delete",
+  "session.scheduled.send_now": "telegram_scheduled_send_now",
+  "session.message.scheduled.send_now": "telegram_scheduled_send_now",
+  "session.story.list": "telegram_story_list",
+  "session.stories.list": "telegram_story_list",
+  "session.user.stories": "telegram_story_list",
+  "session.story.view": "telegram_story_view",
+  "session.story.read": "telegram_story_view",
+  "session.stories.read": "telegram_story_view",
+  "session.story.send": "telegram_story_send",
+  "session.story.post": "telegram_story_send",
+  "session.stories.post": "telegram_story_send",
+  "session.story.delete": "telegram_story_delete",
+  "session.stories.delete": "telegram_story_delete",
+  "session.gifts.available": "telegram_gifts_available",
+  "session.stargifts.catalog": "telegram_gifts_available",
+  "session.gifts.saved": "telegram_saved_gifts",
+  "session.gifts.list": "telegram_saved_gifts",
+  "session.business.intro.set": "telegram_business_intro_set",
+  "session.business.location.set": "telegram_business_location_set",
+  "session.business.away_message.set": "telegram_business_away_message_set",
+  "session.business.away_message.clear": "telegram_business_away_message_clear",
+  "session.business.greeting_message.set": "telegram_business_greeting_message_set",
+  "session.business.greeting_message.clear": "telegram_business_greeting_message_clear",
+  "session.business.work_hours.set": "telegram_business_work_hours_set",
+  "session.business.work_hours.clear": "telegram_business_work_hours_clear",
+  "session.dialogs.search": "telegram_dialogs_search",
+  "session.blocked.list": "telegram_blocked_list",
+  "session.account.blocked.list": "telegram_blocked_list",
+  "session.contacts.blocked": "telegram_blocked_list",
+  "session.top_peers.list": "telegram_top_peers_list",
+  "session.peers.top": "telegram_top_peers_list",
+  "session.contacts.top": "telegram_top_peers_list",
+  "session.user.resolve_phone": "telegram_resolve_phone",
+  "session.contacts.resolve_phone": "telegram_resolve_phone",
+  "session.phone.resolve": "telegram_resolve_phone",
+  "session.gif.list": "telegram_gif_list",
+  "session.gifs.saved": "telegram_gif_list",
+  "session.gif.save": "telegram_gif_save",
+  "session.gif.unsave": "telegram_gif_unsave",
+  "session.gif.remove": "telegram_gif_unsave",
+  "session.sticker.recent.list": "telegram_sticker_recent_list",
+  "session.stickers.recent": "telegram_sticker_recent_list",
+  "session.stickers.my_packs": "telegram_sticker_packs_list",
+  "session.stickers.list": "telegram_sticker_packs_list",
+  "session.sticker.packs": "telegram_sticker_packs_list",
+  "session.emoji.packs.list": "telegram_emoji_packs_list",
+  "session.emoji.list": "telegram_emoji_packs_list",
+  "session.premium.emojis": "telegram_emoji_packs_list",
+  "session.tgp.list": "telegram_emoji_packs_list",
+  "session.emoji.packs.send": "telegram_emoji_packs_send",
+  "session.emoji.send": "telegram_emoji_packs_send",
+  "session.tgp.send": "telegram_emoji_packs_send",
+  "session.tgp": "telegram_emoji_packs_send",
+  "session.emoji.packs.add": "telegram_emoji_packs_add",
+  "session.emoji.add": "telegram_emoji_packs_add",
+  "session.tgp.add": "telegram_emoji_packs_add",
+  "session.emoji.packs.remove": "telegram_emoji_packs_remove",
+  "session.emoji.remove": "telegram_emoji_packs_remove",
+  "session.emoji.packs.delete": "telegram_emoji_packs_remove",
+  "session.tgp.del": "telegram_emoji_packs_remove",
+  "session.emoji.packs.clear": "telegram_emoji_packs_clear",
+  "session.tgp.clear": "telegram_emoji_packs_clear",
+  "session.sticker.recent.clear": "telegram_sticker_recent_clear",
+  "session.stickers.recent.clear": "telegram_sticker_recent_clear",
+  "session.folder.create": "telegram_folder_create",
+  "session.dialog.folder.create": "telegram_folder_create",
+  "session.folder.delete": "telegram_folder_delete",
+  "session.dialog.folder.delete": "telegram_folder_delete",
+  "session.inline.query": "telegram_inline_query",
+  "session.bot.inline_query": "telegram_inline_query",
+  "session.inline.search": "telegram_inline_query",
+  "session.member.permissions": "telegram_permissions_get",
+  "session.chat.permissions.get": "telegram_permissions_get",
+  "session.user.permissions": "telegram_permissions_get",
+  "session.drafts.list": "telegram_drafts_list",
+  "session.draft.list": "telegram_drafts_list",
+  "session.gift.upgrade": "telegram_gift_upgrade",
+  "session.stargift.upgrade": "telegram_gift_upgrade",
+  "session.poll.results": "telegram_poll_results",
+  "session.poll.result": "telegram_poll_results",
+  "session.poll.votes": "telegram_poll_results",
+  "session.sticker.send_by_pack": "telegram_sticker_send_by_pack",
+  "session.sticker.send_from_pack": "telegram_sticker_send_by_pack",
+  "session.stickers.send_by_pack": "telegram_sticker_send_by_pack",
+  "session.sticker.pack.send": "telegram_sticker_send_by_pack",
+  "session.translate": "telegram_message_translate",
+  "session.reactions.list": "telegram_message_reactions_list",
+  "session.chat.export_invite": "telegram_invite_link_create",
+  "session.chat.revoke_invite": "telegram_invite_link_delete",
+  "session.media.download": "telegram_media_download",
+  "session.message.download": "telegram_media_download",
+  "session.file.download": "telegram_media_download",
+  "telegram_download": "telegram_media_download",
+  "session.public.search": "telegram_public_search",
+  "session.contacts.search": "telegram_public_search",
+  "session.search.contacts": "telegram_public_search",
+  "session.skill.list": "telegram_skill_list",
+  "session.skills.list": "telegram_skill_list",
+  "session.skill.create": "telegram_skill_create",
+  "session.skill.add": "telegram_skill_create",
+  "session.skill.save": "telegram_skill_create",
+  "session.skill.get": "telegram_skill_get",
+  "session.skill.show": "telegram_skill_get",
+  "session.skill.delete": "telegram_skill_delete",
+  "session.skill.remove": "telegram_skill_delete",
+  "session.skill.del": "telegram_skill_delete",
+  "session.skill.clear": "telegram_skill_clear"
+ }
+}
