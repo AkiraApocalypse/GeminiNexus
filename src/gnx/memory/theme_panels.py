@@ -200,7 +200,7 @@ class MemoryThemePanelsMixin:
 
         sliced, (first, last) = self._theme_history(theme)
         if sliced:
-            where = f"📍 <b>Пары в памяти:</b> <code>{first} – {last}</code>"
+            where = f"📍 <b>Пары в памяти:</b> <code>{first} - {last}</code>"
         else:
             where = "📍 <b>Сообщения:</b> <i>уже не в истории - осталось только краткое содержание</i>"
 

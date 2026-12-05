@@ -149,15 +149,6 @@ def find_xray(extra: Tuple[str, ...] = ()) -> str:
     return ""
 
 
-def xray_version(binary: str) -> str:
-    try:
-        out = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return ""
-    m = re.search(r"Xray\s+([\w.\-]+)", out or "")
-    return m.group(1) if m else ""
-
-
 def test_config(binary: str, config: Dict) -> Tuple[bool, str]:
     try:
         res = subprocess.run([binary, "run", "-test", "-config", "stdin:"], input=json.dumps(config),
@@ -276,4 +267,3 @@ class XrayRunner:
     async def stop(self):
         async with self._lock:
             await self._stop_locked()
-

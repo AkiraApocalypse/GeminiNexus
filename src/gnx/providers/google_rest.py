@@ -226,10 +226,8 @@ class ProvidersGoogleRestMixin:
         started = time.time()
         poll_every = int(self.config.get("deep_research_poll_interval", 10) or 10)
         timeout = int(self.config.get("deep_research_timeout", 900) or 900)
-        last_status = ""
         while time.time() - started <= timeout:
             status = str(self._node_get(interaction, "status") or "running").lower()
-            last_status = status
             if status in {"completed", "succeeded", "done"}:
                 text, images = self._extract_deep_research_outputs(interaction)
                 return text, images, interaction_id, status

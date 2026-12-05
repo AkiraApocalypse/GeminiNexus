@@ -85,7 +85,6 @@ class UiDispatchMixin:
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
                 return
-        is_premium = self._user_is_premium()
         tool_html = self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         rendered_total = self._rendered_len(text_to_send)
 

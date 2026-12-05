@@ -6,6 +6,8 @@ import time
 import asyncio
 import base64
 import contextlib
+import glob
+import json
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.utils import get_peer_id
@@ -19,7 +21,7 @@ from gnx.bridge.catalog import (
     BridgeActionError,
     BridgeResult,
 )
-from ..base import _PictureB64, _gnx_secret_reason_with, _scrub_secrets, logger
+from ..base import _PictureB64, _gnx_secret_reason_with, _scrub_secrets, _set_secret_source, logger
 
 
 class BridgeGuardsMixin:
@@ -63,6 +65,62 @@ class BridgeGuardsMixin:
     def _bridge_secret_reason(cls, value: str) -> str:
         return _gnx_secret_reason_with(cls._BRIDGE_SECRET_NAME_RE, tuple(cls._BRIDGE_SECRET_DIR_PARTS), value)
 
+    _TOKEN_FIELD_RE = re.compile(r"^(access_?token|refresh_?token|id_?token|openai_api_key|(anthropic_?)?api_?key)$",
+                                 re.IGNORECASE)
+
+    def _subscription_tokens(self) -> list:
+        files = []
+        subs = getattr(self, "cli_subs_pool", None)
+        if subs is not None:
+            codex_home = os.environ.get("CODEX_HOME") or os.path.join(subs.home_dir, ".codex")
+            files += [os.path.join(subs.home_dir, ".claude", ".credentials.json"), os.path.join(codex_home, "auth.json")]
+            profiles = os.path.join(glob.escape(subs.pool_dir), "*", "*")
+            files += glob.glob(os.path.join(profiles, "auth.json"))
+            files += glob.glob(os.path.join(profiles, ".claude", ".credentials.json"))
+        agy = getattr(self, "agy_pool", None)
+        if agy is not None:
+            files.append(agy.server_token_file)
+            files += glob.glob(os.path.join(glob.escape(agy.profiles_dir), "*", ".gemini", "antigravity-cli",
+                                            "antigravity-oauth-token"))
+        signature = []
+        for path in files:
+            with contextlib.suppress(OSError):
+                info = os.stat(path)
+                signature.append((path, info.st_mtime_ns, info.st_size, info.st_ino))
+        cached = getattr(self, "_sub_tokens_cache", None)
+        if cached and cached[0] == signature:
+            return cached[1]
+        values = set(cached[1] if cached else ())
+
+        def walk(node):
+            if isinstance(node, dict):
+                for key, item in node.items():
+                    if isinstance(item, str) and len(item) >= 12 and self._TOKEN_FIELD_RE.match(str(key)):
+                        values.add(item)
+                    else:
+                        walk(item)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        for path, *_changed in signature:
+            with contextlib.suppress(Exception):
+                with open(path, "rb") as fh:
+                    walk(json.loads(fh.read(1_000_000)))
+        self._sub_tokens_cache = (signature, sorted(values))
+        return self._sub_tokens_cache[1]
+
+    def _secret_values_cached(self) -> list:
+        now = time.monotonic()
+        cached = getattr(self, "_secret_cache", None)
+        if not cached or now - cached[0] > 3:
+            cached = self._secret_cache = (now, self._bridge_known_secrets())
+        return cached[1]
+
+    def _register_secret_source(self) -> None:
+        self._secret_cache = None
+        _set_secret_source(self._secret_values_cached)
+
     def _bridge_known_secrets(self) -> list:
         out = set()
 
@@ -92,6 +150,15 @@ class BridgeGuardsMixin:
                     take([own, parsed_own.username or ""])
                 elif parsed_own.password:
                     take([parsed_own.password])
+        for name in ("proxy", "keycheck_proxy", "ag_unlocker_proxy"):
+            with contextlib.suppress(Exception):
+                raw = str(self.config.get(name, "") or "").strip()
+                parsed_proxy = urlparse(raw if "://" in raw else f"http://{raw}")
+                if parsed_proxy.password:
+                    out.add(parsed_proxy.netloc)
+                    take([parsed_proxy.password])
+        with contextlib.suppress(Exception):
+            out.update(self._subscription_tokens())
         with contextlib.suppress(Exception):
             take(getattr(self.client, "api_hash", None))
         with contextlib.suppress(Exception):
@@ -331,10 +398,12 @@ class BridgeGuardsMixin:
     def _bridge_secret_document_name(self, message) -> str:
         document = (getattr(getattr(message, "media", None), "document", None) or getattr(message, "document", None)
                     or (message if hasattr(message, "attributes") else None))
-        for attr in getattr(document, "attributes", None) or []:
-            name = str(getattr(attr, "file_name", "") or "")
-            if name and self._BRIDGE_SECRET_NAME_RE.search(name):
-                return name
+        rich_documents = getattr(getattr(message, "rich_message", None), "documents", None)
+        for item in [document, *(rich_documents or [])]:
+            for attr in getattr(item, "attributes", None) or []:
+                name = str(getattr(attr, "file_name", "") or "")
+                if name and self._BRIDGE_SECRET_NAME_RE.search(name):
+                    return name
         return ""
 
     def _bridge_check_resend(self, items) -> None:
@@ -349,12 +418,23 @@ class BridgeGuardsMixin:
                     "through the bridge. Nothing was done.",
                 )
             text = str(getattr(message, "message", None) or getattr(message, "text", None) or "")
-            if known and any(k in text for k in known):
+            plain = self._rich_plain_text(message)
+            if known and any(k in text or k in plain for k in known):
                 raise BridgeActionError(
                     "SECRET_TEXT",
                     "Refused: this message carries a secret of this userbot (API key, token). It never leaves through "
                     "the bridge. Nothing was done.",
                 )
+
+    async def _bridge_check_resend_whole(self, items) -> None:
+        messages = await self._rich_full_messages(items)
+        if any(getattr(getattr(m, "rich_message", None), "part", False) for m in messages):
+            raise BridgeActionError(
+                "UNCHECKED_MESSAGE",
+                "Refused: Telegram did not return the whole long message, so it could not be checked for secrets. "
+                "Nothing was done.",
+            )
+        self._bridge_check_resend(messages)
 
     def _bridge_outgoing_secret_guard(self, action_name: str, action: dict) -> None:
         if (self._bridge_action_specs().get(action_name) or {}).get("effect", "write") == "read":

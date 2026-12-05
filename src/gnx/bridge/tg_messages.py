@@ -60,7 +60,7 @@ class BridgeTgMessagesMixin:
             details.append("• <code>revoke=true</code>")
         return self._merge_codex_bridge_result(user_summary, "\n".join(details))
 
-    async def _tg_act_message_get(self, ctx) -> str:
+    async def _tg_act_message_get(self, ctx) -> BridgeResult:
         action = ctx.action
         try:
             default_limit = int(action.get("limit") or action.get("batch_count") or 5)
@@ -381,7 +381,7 @@ class BridgeTgMessagesMixin:
             lines.append(await self._format_codex_bridge_message_read_line(item, index))
         return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
 
-    async def _tg_act_message_search(self, ctx) -> str:
+    async def _tg_act_message_search(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         reply_user_ref = ctx.reply_user_ref
@@ -902,7 +902,7 @@ class BridgeTgMessagesMixin:
         fallback = self.strings["codex_tg_action_done"].format("message_unpin_all")
         return self._merge_codex_bridge_result(user_summary, tech) or fallback
 
-    async def _tg_act_global_search(self, ctx) -> str:
+    async def _tg_act_global_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or "").strip()
         if not query and not action.get("filter"):
@@ -951,7 +951,7 @@ class BridgeTgMessagesMixin:
         )
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_message_history_get(self, ctx) -> str:
+    async def _tg_act_message_history_get(self, ctx) -> BridgeResult:
         action = ctx.action
         peer = ctx.target_peer
         if peer is None:
@@ -1057,7 +1057,7 @@ class BridgeTgMessagesMixin:
             text = header + "\n" + "\n".join(lines)
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_public_search(self, ctx) -> str:
+    async def _tg_act_public_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or "").strip()
         if not query:
@@ -1077,7 +1077,7 @@ class BridgeTgMessagesMixin:
         )
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_media_download(self, ctx) -> str:
+    async def _tg_act_media_download(self, ctx) -> BridgeResult:
         action = ctx.action
         ids = action.get("message_ids") or []
         if not isinstance(ids, list) or not 1 <= len(ids) <= 20 or any(type(mid) is not int or mid <= 0 for mid in ids):
@@ -1100,17 +1100,34 @@ class BridgeTgMessagesMixin:
             if received > max_bytes or (total and total > max_bytes):
                 raise BridgeActionError("FILE_TOO_LARGE", "File exceeds codex_tg_max_file_mb")
 
+        def note_error(mid, exc):
+            errors.append({"chat_id": chat_id, "message_id": mid,
+                           "code": getattr(exc, "code", "DOWNLOAD_TIMEOUT" if isinstance(exc, asyncio.TimeoutError) else "DOWNLOAD_FAILED"),
+                           "message": str(exc)[:300] or type(exc).__name__})
+
+        targets = []
         for mid in ids:
-            path = None
-            complete = False
             try:
                 msg = by_id.get(mid)
                 if msg is None:
                     raise BridgeActionError("MESSAGE_NOT_FOUND", f"Message {mid} was not found")
-                info = getattr(msg, "file", None)
-                if info is None or not (getattr(msg, "document", None) or getattr(msg, "photo", None)):
+                found = [item for item in await self._message_attachments(msg)
+                         if getattr(item, "file", None) is not None
+                         and (getattr(item, "document", None) or getattr(item, "photo", None))]
+                if not found:
                     raise BridgeActionError("NO_MEDIA", f"Message {mid} has no downloadable file or photo")
-                self._bridge_check_resend([msg])
+                self._bridge_check_resend(found)
+                found = found[:self._RICH_MEDIA_MAX]
+                targets.extend((mid, f"{mid}_{number}_" if len(found) > 1 else f"{mid}_", item)
+                               for number, item in enumerate(found, 1))
+            except Exception as exc:
+                note_error(mid, exc)
+
+        for mid, prefix, msg in targets:
+            path = None
+            complete = False
+            try:
+                info = msg.file
                 progress(0, getattr(info, "size", None) or 0)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1118,14 +1135,14 @@ class BridgeTgMessagesMixin:
                 if directory is None:
                     directory = await utils.run_sync(tempfile.mkdtemp, prefix="tg-download-", dir=workspace)
                 filename = self._sanitize_attachment_filename(
-                    action.get("filename") if len(ids) == 1 else "",
+                    action.get("filename") if len(targets) == 1 else "",
                     fallback=self._sanitize_attachment_filename(
                         getattr(info, "name", None), fallback=f"media{getattr(info, 'ext', None) or '.bin'}"
                     ),
                 )[:160]
-                path = os.path.join(directory, f"{mid}_{filename}")
+                path = os.path.join(directory, f"{prefix}{filename}")
                 saved, size = await asyncio.wait_for(
-                    self._download_into_workspace(msg, directory, f"{mid}_{filename}", workspace,
+                    self._download_into_workspace(msg, directory, f"{prefix}{filename}", workspace,
                                                   progress_callback=progress),
                     timeout=remaining,
                 )
@@ -1142,9 +1159,7 @@ class BridgeTgMessagesMixin:
                 })
                 complete = True
             except Exception as exc:
-                errors.append({"chat_id": chat_id, "message_id": mid,
-                               "code": getattr(exc, "code", "DOWNLOAD_TIMEOUT" if isinstance(exc, asyncio.TimeoutError) else "DOWNLOAD_FAILED"),
-                               "message": str(exc)[:300] or type(exc).__name__})
+                note_error(mid, exc)
             finally:
                 if path and not complete:
                     with contextlib.suppress(OSError):

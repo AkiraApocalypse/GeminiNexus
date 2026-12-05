@@ -57,6 +57,7 @@ class CommandsEmojiPacksMixin:
             for ent in getattr(reply, "entities", None) or []:
                 if hasattr(ent, "document_id") and ent.document_id:
                     doc_ids_to_fetch.add(ent.document_id)
+            doc_ids_to_fetch.update(doc_id for _alt, doc_id in self._custom_emoji_fragments(reply))
             media = getattr(reply, "media", None)
             doc = getattr(media, "document", None) or getattr(reply, "document", None)
             if doc:

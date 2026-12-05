@@ -644,7 +644,7 @@ class NexusThemesEngine:
             title, synopsis, keywords = summary
             title = title or f"Диалог #{start_pair}-{end_pair}"
         else:
-            title = f"Диалог (пары {start_pair}–{end_pair})"
+            title = f"Диалог (пары {start_pair}-{end_pair})"
             synopsis = "Смысловой блок диалога"
             keywords = "память"
 

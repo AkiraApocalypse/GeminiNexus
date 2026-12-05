@@ -156,7 +156,7 @@ class CommandsSkillsMixin:
 
         btns.append([
             {"text": "📦 Экспорт всех", "data": "gemini:gskills_expall"},
-            {"text": "🔄", "data": f"gemini:gskills_page:{page}"},
+            {"text": "🔄 Обновить", "data": f"gemini:gskills_page:{page}"},
             {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
         ])
         btns.append([{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}])
@@ -482,7 +482,7 @@ class CommandsSkillsMixin:
         elif action in ("import", "load", "restore"):
             apply_bridge = "--bridge" in rest.split()
             clean_rest = " ".join(t for t in rest.split() if t != "--bridge").strip()
-            reply = await message.get_reply_message()
+            reply = await self._rich_file_reply(await message.get_reply_message())
             raw_text = None
             fname = ""
             if reply and reply.file:
@@ -493,8 +493,8 @@ class CommandsSkillsMixin:
                         raw_text = file_bytes.decode("utf-8")
                 except Exception as e:
                     return await self._ui_answer(message, f"🚫 Ошибка скачивания файла: {utils.escape_html(str(e))}")
-            elif reply and reply.text:
-                raw_text = reply.text
+            elif reply and reply.raw_text:
+                raw_text = reply.raw_text
             elif clean_rest:
                 raw_text = clean_rest
 

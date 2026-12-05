@@ -87,6 +87,7 @@ class BridgeTgStickersMixin:
             ctx, keys=("target", "peer", "chat"), allow_current_chat=True
         )
         msg = await self.client.get_messages(peer, ids=mid)
+        msg = await self._rich_file_reply(msg)
         if msg is None or not getattr(msg, "document", None):
             raise RuntimeError("message has no document/gif")
         doc = msg.document
@@ -113,6 +114,7 @@ class BridgeTgStickersMixin:
             ctx, keys=("target", "peer", "chat"), allow_current_chat=True
         )
         msg = await self.client.get_messages(peer, ids=mid)
+        msg = await self._rich_file_reply(msg)
         if msg is None or not getattr(msg, "document", None):
             raise RuntimeError("message has no document/gif")
         doc = msg.document
@@ -160,9 +162,8 @@ class BridgeTgStickersMixin:
         await self.client(ClearRecentStickersRequest(attached=attached))
         return f"✓ recent stickers cleared (attached={attached})"
 
-    async def _tg_act_sticker_packs_list(self, ctx) -> str:
+    async def _tg_act_sticker_packs_list(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
-        user_summary = getattr(ctx, "user_summary", "") or ""
         kind = str(action.get("kind") or action.get("type") or "stickers").lower()
         try:
             limit = max(1, min(int(action.get("limit") or 100), 500))
@@ -212,7 +213,7 @@ class BridgeTgStickersMixin:
         packs = [{"id": getattr(st, "id", None), "title": str(getattr(st, "title", "") or ""), "short_name": str(getattr(st, "short_name", "") or ""), "count": int(getattr(st, "count", 0) or 0)} for st in sets[:limit]]
         return BridgeResult("\n".join(lines), data={"packs": packs, "total": len(sets), "kind": kind, "truncated": len(sets) > limit})
 
-    async def _tg_act_emoji_packs_list(self, ctx) -> str:
+    async def _tg_act_emoji_packs_list(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("query") or "").strip()
         try:
@@ -253,7 +254,7 @@ class BridgeTgStickersMixin:
             }
         )
 
-    async def _tg_act_emoji_packs_send(self, ctx) -> str:
+    async def _tg_act_emoji_packs_send(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         raw_target = action.get("target") or "current_chat"
         query = str(action.get("query") or "").strip()
@@ -282,7 +283,7 @@ class BridgeTgStickersMixin:
             data={"target": label, "messages_sent": sent_count, "packs_total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_add(self, ctx) -> str:
+    async def _tg_act_emoji_packs_add(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("pack") or action.get("query") or action.get("url") or "").strip()
         msg = getattr(ctx, "message", None)
@@ -306,7 +307,7 @@ class BridgeTgStickersMixin:
             data={"added": [p["short_name"] for p in packs], "total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_remove(self, ctx) -> str:
+    async def _tg_act_emoji_packs_remove(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("pack") or action.get("query") or action.get("short_name") or "").strip().lower()
         if not query:
@@ -333,7 +334,7 @@ class BridgeTgStickersMixin:
             data={"removed": removed.get("short_name"), "total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_clear(self, ctx) -> str:
+    async def _tg_act_emoji_packs_clear(self, ctx) -> BridgeResult:
         saved = self._get_saved_tgp_packs()
         count = len(saved)
         self._save_tgp_packs({})

@@ -181,7 +181,7 @@ class BridgeWebMixin:
 
         try:
             resp = do_request(safe_url)
-        except urllib.error.HTTPError as exc:
+        except urllib.error.HTTPError:
             if ("wikimedia.org" in safe_url or "wikipedia.org" in safe_url) and "/thumb/" in safe_url:
                 orig_url = re.sub(r"/thumb(/[^/]+/[^/]+/[^/]+)/.*$", r"\1", safe_url)
                 if orig_url != safe_url:

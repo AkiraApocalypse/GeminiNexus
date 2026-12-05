@@ -166,8 +166,8 @@ class CommandsGenerationMixin:
         args_raw = " ".join(kept).strip()
         if not args_raw:
             reply = await message.get_reply_message()
-            if reply and reply.text:
-                args_raw = reply.text
+            if reply and reply.raw_text:
+                args_raw = reply.raw_text
         if not args_raw:
             return await self._ui_answer(message, "⚠️ <i>Введите текст запроса или ответьте на сообщение.</i>")
 
@@ -287,7 +287,10 @@ class CommandsGenerationMixin:
                     media_messages = [reply]
             else:
                 media_messages = [reply]
-            for m in media_messages:
+            attachments = []
+            for item in media_messages:
+                attachments.extend(await self._message_attachments(item))
+            for m in attachments[:self._RICH_MEDIA_MAX]:
                 if m.photo or (m.document and m.document.mime_type.startswith("image/")):
                     b = await self.client.download_media(m, bytes)
                     if b:

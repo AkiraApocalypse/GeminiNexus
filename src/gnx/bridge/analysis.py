@@ -169,6 +169,7 @@ class BridgeAnalysisMixin:
         return lines
 
     def _describe_codex_user_analysis_media(self, message) -> tuple[str, str]:
+        message = (self._rich_media_views(message) or [message])[0]
         if getattr(message, "sticker", None):
             attrs = getattr(message.sticker, "attributes", None) or []
             sticker_attr = next(

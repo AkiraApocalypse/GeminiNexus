@@ -152,6 +152,7 @@ class BridgeSearchMixin:
         )
         filename = ""
         mime_type = ""
+        message = self._rich_file_view(message)
         document = getattr(message, "document", None)
         if document is None and getattr(message, "media", None) is not None:
             document = getattr(message.media, "document", None)
@@ -170,9 +171,12 @@ class BridgeSearchMixin:
     async def _extract_codex_bridge_py_document_preview(
         self, message, *, char_limit: int = 5000
     ) -> str:
+        message = self._rich_file_view((await self._rich_full_messages([message]))[0])
         filename, mime_type = self._get_document_media_meta(message)
         ext = self._get_file_extension(filename)
         if ext != "py" and mime_type not in TEXT_MIME_TYPES:
+            return ""
+        if self._bridge_secret_document_name(message):
             return ""
         document = getattr(message, "document", None)
         if document is None and getattr(message, "media", None) is not None:

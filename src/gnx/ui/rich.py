@@ -77,7 +77,8 @@ class UiRichMixin:
     def _rich_panel_html(cls, html_text: str) -> str:
         out = []
         first = True
-        pieces = re.split(r"(<blockquote\b[^>]*>.*?</blockquote>)", str(html_text or ""), flags=re.S | re.I)
+        pieces = re.split(r"(<blockquote\b[^>]*>.*?</blockquote>|<pre\b[^>]*>.*?</pre>)", str(html_text or ""),
+                          flags=re.S | re.I)
         for piece in pieces:
             if not piece or not piece.strip():
                 continue
@@ -85,6 +86,10 @@ class UiRichMixin:
                 block = cls._rich_blocks_from_tg_html(piece)
                 if block:
                     out.append(block)
+                first = False
+                continue
+            if re.match(r"\s*<pre\b", piece, flags=re.I):
+                out.append(piece.strip())
                 first = False
                 continue
             para, table = [], []
@@ -245,15 +250,6 @@ class UiRichMixin:
                 what = ""
             lines.append(f"{seg} - {what}" if what else seg)
         return self._rich_details(" · ".join(segments), lines)
-
-    @staticmethod
-    def _rich_short_num(value) -> str:
-        n = int(value or 0)
-        if n >= 1_000_000:
-            return f"{n / 1_000_000:.1f}M"
-        if n >= 1000:
-            return f"{n / 1000:.1f}k"
-        return str(n)
 
     def _rich_prose_fences_to_quotes(self, body: str) -> str:
         def repl(m):

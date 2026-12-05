@@ -7,7 +7,14 @@ import contextlib
 from heroku import loader, utils
 from herokutl.tl.types import Message
 from herokutl.utils import get_display_name
-from ..base import DB_GEMINI_AUTOMOD_CHATS_KEY, DB_GEMINI_AUTOMOD_RULES_KEY, DB_IMPERSONATION_KEY, _spawn, logger
+from ..base import (
+    DB_GEMINI_AUTOMOD_CHATS_KEY,
+    DB_GEMINI_AUTOMOD_RULES_KEY,
+    DB_IMPERSONATION_KEY,
+    _parse_switch,
+    _spawn,
+    logger,
+)
 
 
 class CommandsAutoMixin:
@@ -85,7 +92,7 @@ class CommandsAutoMixin:
         chat_id = utils.get_chat_id(message)
         target_label = str(chat_id)
 
-        if args[0].lower() in ("reset", "clear", "off", "-"):
+        if args[0].lower() in ("reset", "clear", "off", "выкл", "сброс", "-"):
             chance_cfg = str(self.config.get("chat_reply_chances") or "").strip()
             new_lines = []
             for line in chance_cfg.splitlines():
@@ -164,14 +171,14 @@ class CommandsAutoMixin:
         parts = args.split(maxsplit=1)
         action = parts[0].lower()
         payload = parts[1].strip() if len(parts) > 1 else ""
-        if action in {"on", "вкл"}:
+        if _parse_switch(action) is True:
             self.automod_chats.add(chat_id)
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, list(self.automod_chats))
             note = ""
             if not (self._get_sorted_keys() if hasattr(self, "_get_sorted_keys") else list(self.api_keys)):
                 note = "\n⚠️ Модерация работает через Gemini API: добавьте Google-ключ (<code>api_key</code>), иначе проверки не будет."
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod включён</b> для этого чата." + note)
-        if action in {"off", "выкл"}:
+        if _parse_switch(action) is False:
             self.automod_chats.discard(chat_id)
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, list(self.automod_chats))
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod выключен</b> для этого чата.")
@@ -210,15 +217,16 @@ class CommandsAutoMixin:
         state_arg = args[0].lower()
         target_chat_id = None
         action = None
+        words = {True: "on", False: "off"}
         if len(args) == 1:
-            if state_arg in ("on", "off"):
+            if _parse_switch(state_arg) is not None:
                 target_chat_id = chat_id
-                action = state_arg
+                action = words[_parse_switch(state_arg)]
         elif len(args) == 2:
             try:
                 entity = await self.client.get_entity(args[0])
                 target_chat_id = entity.id
-                action = args[1].lower()
+                action = words.get(_parse_switch(args[1]))
             except Exception:
                 await self._ui_answer(message, self.strings["gauto_chat_not_found"].format(utils.escape_html(args[0])))
                 return
@@ -249,11 +257,6 @@ class CommandsAutoMixin:
                 await self._ui_answer(message, self.strings["gauto_state_updated"].format(f"<code>{target_chat_id}</code>", self.strings["gauto_disabled"]))
         else:
             await self._ui_answer(message, self.strings["auto_mode_usage"])
-
-    async def gchance(self, message: Message):
-        args_raw = utils.get_args_raw(message).strip()
-        return await self._gauto_chance_command(message, args_raw)
-
 
 
 

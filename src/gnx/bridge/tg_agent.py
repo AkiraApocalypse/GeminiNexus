@@ -29,7 +29,7 @@ class BridgeTgAgentMixin:
             user_summary, self._build_codex_bridge_actions_summary()
         )
 
-    async def _tg_act_eval(self, ctx) -> str:
+    async def _tg_act_eval(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         reply_to_source = ctx.reply_to_source
@@ -342,7 +342,7 @@ class BridgeTgAgentMixin:
         outcome["_known"] = known
         return outcome
 
-    async def _tg_act_smart_flow(self, ctx) -> str:
+    async def _tg_act_smart_flow(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         request_text = ctx.request_text
@@ -799,7 +799,7 @@ class BridgeTgAgentMixin:
         unverified = any(item.get("status") == "unverified" for item in context["trace"])
         return BridgeResult("\n".join(lines), ok=False if failed else None if unverified else True, status="partial" if failed else "unverified" if unverified else "success", data={"steps": context["trace"], "results": context["results"], "last": context.get("last")}, effect="mixed")
 
-    async def _tg_act_agent_tools_list(self, ctx) -> str:
+    async def _tg_act_agent_tools_list(self, ctx) -> BridgeResult:
         action = ctx.action
         data = self._bridge_tool_catalog(action.get("query", ""), action.get("offset", 0), action.get("limit", 30))
         lines = [f"<b>Tools</b> · <code>{data['total']}</code>"]
@@ -809,7 +809,7 @@ class BridgeTgAgentMixin:
             lines.append(f"offset: <code>{data['next_offset']}</code>")
         return BridgeResult("\n".join(lines), data=data, effect="read")
 
-    async def _tg_act_agent_tool_help(self, ctx) -> str:
+    async def _tg_act_agent_tool_help(self, ctx) -> BridgeResult:
         action = ctx.action
         name = str(action.get("tool") or action.get("name") or action.get("query") or action.get("text") or action.get("body") or "").strip().lower()
         if not name:
@@ -829,7 +829,7 @@ class BridgeTgAgentMixin:
         note = str(action.get("note") or action.get("text") or action.get("body") or "")
         return f"<b>Note</b>\n{utils.escape_html(note[:1200])}" if note else "<b>Note</b>"
 
-    async def _tg_act_web_search(self, ctx) -> str:
+    async def _tg_act_web_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or action.get("q") or "").strip()
         if not query:
@@ -856,7 +856,7 @@ class BridgeTgAgentMixin:
                 lines.append(f"{idx}. <a href=\"{u}\"><b>{t}</b></a>\n{s}")
         return BridgeResult("\n\n".join(lines), data=data, effect="read")
 
-    async def _tg_act_web_fetch(self, ctx) -> str:
+    async def _tg_act_web_fetch(self, ctx) -> BridgeResult:
         action = ctx.action
         url = str(action.get("url") or action.get("avatar_url") or "").strip()
         if not url:
@@ -1029,7 +1029,7 @@ class BridgeTgAgentMixin:
                 )
                 lines.append(f"<i>Суть:</i> {utils.escape_html(theme.synopsis)}")
             else:
-                lines.append(f"<b>Архив пар {actual_range[0]}–{actual_range[1]}:</b>")
+                lines.append(f"<b>Архив пар {actual_range[0]}-{actual_range[1]}:</b>")
             for pair_no, pair in found:
                 u_msg = str(pair[0].get("content", "") or "")
                 m_msg = str(pair[1].get("content", "") or "") if len(pair) > 1 else ""

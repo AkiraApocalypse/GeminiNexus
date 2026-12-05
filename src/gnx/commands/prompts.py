@@ -6,7 +6,7 @@ from heroku import loader, utils
 from herokutl.errors.rpcerrorlist import ChannelPrivateError, ChatAdminRequiredError, UserNotParticipantError
 from herokutl.tl.types import Message
 from herokutl.utils import get_display_name
-from ..base import DB_PRESETS_KEY, GOOGLE_AVAILABLE, genai, types
+from ..base import DB_PRESETS_KEY, GOOGLE_AVAILABLE, _parse_switch, genai, types
 
 
 class CommandsPromptsMixin:
@@ -33,10 +33,9 @@ class CommandsPromptsMixin:
             return await self.gmemexport(message, rest)
         if sub in {"import", "load"}:
             return await self.gmemimport(message, rest)
-        if sub in {"on", "enable"}:
-            return await self.gmemon(message, rest)
-        if sub in {"off", "disable"}:
-            return await self.gmemoff(message, rest)
+        switch = _parse_switch(sub)
+        if switch is not None:
+            return await (self.gmemon if switch else self.gmemoff)(message, rest)
         if sub in {"chats", "list"}:
             return await self.gmemchats(message, rest)
         if sub in {"notes", "note", "заметки", "заметка"}:
@@ -158,8 +157,9 @@ class CommandsPromptsMixin:
         if action == "save":
             if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gpresets save [Имя] текст</code>")
             reply = await message.get_reply_message()
+            original, reply = reply, await self._rich_file_reply(reply)
             if not content and reply:
-                if reply.text: content = reply.text
+                if reply.raw_text and (reply is original or self._rich_plain_text(original).strip()): content = reply.raw_text
                 elif reply.file:
                     try: content = (await self.client.download_file(reply.media, bytes)).decode("utf-8", errors="ignore")
                     except Exception: pass
@@ -190,7 +190,7 @@ class CommandsPromptsMixin:
     async def gprompt(self, message: Message):
         """<текст / пресет / -c / show> - установить системный промпт; show - показать его целиком."""
         args = utils.get_args_raw(message)
-        reply = await message.get_reply_message()
+        reply = await self._rich_file_reply(await message.get_reply_message())
         if args == "-c":
             self.config["system_instruction"] = ""
             return await self._ui_answer(message, self.strings["gprompt_cleared"])

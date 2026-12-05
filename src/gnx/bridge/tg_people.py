@@ -954,7 +954,6 @@ class BridgeTgPeopleMixin:
             result = await self.client(ResolvePhoneRequest(phone=phone))
         except Exception as exc:
             return f"phone +{phone} not resolved: {exc}"
-        peer = getattr(result, "peer", None)
         users = getattr(result, "users", []) or []
         if not users:
             return f"phone +{phone}: no user found"

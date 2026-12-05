@@ -12,6 +12,7 @@ from ..base import (
     PDF_AVAILABLE,
     PW_AVAILABLE,
     ProxyConnector,
+    _parse_switch,
     _scrub_secrets,
     genai,
     types,
@@ -272,10 +273,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("thinking_preview", True) else "off"
             return await self._ui_answer(message, f"👁 <b>gpreview:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["thinking_preview"] = True
             return await self._ui_answer(message, "👁 <b>gpreview:</b> thinking-preview <b>включён</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["thinking_preview"] = False
             return await self._ui_answer(message, "👁 <b>gpreview:</b> thinking-preview <b>выключен</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg preview on|off</code>")
@@ -285,10 +286,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("show_agent_log", True) else "off"
             return await self._ui_answer(message, f"📋 <b>glog:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["show_agent_log"] = True
             return await self._ui_answer(message, "📋 <b>glog:</b> Agent Log <b>включён</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["show_agent_log"] = False
             return await self._ui_answer(message, "📋 <b>glog:</b> Agent Log <b>выключен</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg log on|off</code>")
@@ -298,10 +299,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("show_agent_commands", False) else "off"
             return await self._ui_answer(message, f"🖥 <b>gcmdlog:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["show_agent_commands"] = True
             return await self._ui_answer(message, "🖥 <b>gcmdlog:</b> shell-команды <b>включены</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["show_agent_commands"] = False
             return await self._ui_answer(message, "🖥 <b>gcmdlog:</b> shell-команды <b>выключены</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg cmdlog on|off</code>")

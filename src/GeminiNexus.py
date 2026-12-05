@@ -22,8 +22,8 @@
 
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
-# requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow
-__version__ = (1, 0, 2)
+# requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
+__version__ = (1, 0, 3)
 
 # meta banner: https://files.catbox.moe/wiad8s.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -145,6 +145,7 @@ try:
     from gnx.media import audio_video as gnx_part_media_audio_video
     from gnx.media import emoji_files as gnx_part_media_emoji_files
     from gnx.media import prepare as gnx_part_media_prepare
+    from gnx.media import rich_media as gnx_part_media_rich_media
     from gnx.memory import history as gnx_part_memory_history
     from gnx.memory import notes_skills as gnx_part_memory_notes_skills
     from gnx.memory import theme_panels as gnx_part_memory_theme_panels
@@ -226,7 +227,9 @@ from gnx.base import (
     _gnx_multichoice,
     _normalize_newlines,
     _reported,
+    _SECRET_SOURCE,
     _scrub_secrets,
+    _set_secret_source,
     _spawn,
     get_commands,
     logger,
@@ -319,6 +322,7 @@ class GeminiNexus(
     gnx_part_media_audio_video.MediaAudioVideoMixin,
     gnx_part_media_emoji_files.MediaEmojiFilesMixin,
     gnx_part_media_prepare.MediaPrepareMixin,
+    gnx_part_media_rich_media.MediaRichMediaMixin,
     gnx_part_memory_history.MemoryHistoryMixin,
     gnx_part_memory_notes_skills.MemoryNotesSkillsMixin,
     gnx_part_memory_theme_panels.MemoryThemePanelsMixin,
@@ -1887,6 +1891,7 @@ class GeminiNexus(
     async def client_ready(self, client, db):
         self.client = client
         self.db = db
+        self._register_secret_source()
         self.me = await client.get_me()
         self._request_sessions: dict = {}
         self._chat_running: set = set()
@@ -2177,6 +2182,8 @@ class GeminiNexus(
             await call.edit(text, reply_markup=btns)
 
     async def on_unload(self):
+        if _SECRET_SOURCE == [self._secret_values_cached]:
+            _set_secret_source(None)
         with contextlib.suppress(Exception):
             self._stop_mcp_ipc_server()
         with contextlib.suppress(Exception):
@@ -2424,7 +2431,7 @@ class GeminiNexus(
     class NetRouteError(RuntimeError):
         pass
 
-    _GANS_MAX_IMAGES = 8
+    _GANS_MAX_IMAGES = 20
     _GANS_NOTE_MAX = 12000
     _GANS_FILE_TTL = 2 * 3600
 

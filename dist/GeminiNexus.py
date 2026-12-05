@@ -20,8 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow
-__version__ = (1, 0, 2)
+# requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
+__version__ = (1, 0, 3)
 
 # meta banner: https://files.catbox.moe/wiad8s.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -446,34 +446,54 @@ GENERATED_FILE_RE = re.compile(
     re.DOTALL | re.I,
 )
 
+_SECRET_SOURCE: list = []
+
+
+def _set_secret_source(source) -> None:
+    _SECRET_SOURCE[:] = [source] if source else []
+
+
+_NO_KEY_BEFORE = r"(?<![A-Za-z0-9_\-])"
 _SECRET_PATTERNS = (
-    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
-    re.compile(r"sk-(?:ant-)?[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"sk-or-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"xai-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"hf_[A-Za-z0-9]{20,}"),
-    re.compile(r"gsk_[A-Za-z0-9]{20,}"),
-    re.compile(r"pplx-[A-Za-z0-9]{20,}"),
-    re.compile(r"r8_[A-Za-z0-9]{20,}"),
-    re.compile(r"nvapi-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"Bearer\s+[A-Za-z0-9_\-\.]{20,}", re.IGNORECASE),
-    re.compile(r"x-api-key:\s*[^\s\"']+", re.IGNORECASE),
-    re.compile(r"Authorization:\s*Bearer\s+[^\s\"']+", re.IGNORECASE),
-    re.compile(r"\"api_key\"\s*:\s*\"[^\"]+\""),
-    re.compile(r"\b\d{8,10}:[a-zA-Z0-9_-]{35}\b"),
-    re.compile(r"1[0-9a-zA-Z_\-]{80,}"),
-    re.compile(r"1[0-9a-zA-Z+/=]{80,}"),
-    re.compile(r"(?:session(?:_string)?|auth_key|api_hash|phone_number|api_id)[:=\s]+['\"]?[^\s'\",]+['\"]?", re.IGNORECASE),
-    re.compile(r"[\w\./\-]+\.session\b"),
+    re.compile(_NO_KEY_BEFORE + r"AIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(_NO_KEY_BEFORE + r"sk-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"(?:xai|nvapi)-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"pplx-[A-Za-z0-9]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"(?:hf|gsk|r8)_[A-Za-z0-9]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"gh[pousr]_[A-Za-z0-9]{36,}"),
+    re.compile(_NO_KEY_BEFORE + r"github_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(_NO_KEY_BEFORE + r"ya29\.[A-Za-z0-9_\-]{30,}"),
+    re.compile(_NO_KEY_BEFORE + r"1//0[A-Za-z0-9_\-]{30,}"),
+    re.compile(r"(\bAuthorization:\s*Bearer\s+)[A-Za-z0-9_\-\.=]{20,}", re.IGNORECASE),
+    re.compile(r"(\bBearer\s+)(?:(?=[A-Za-z0-9_\-\.]*\d)[A-Za-z0-9_\-\.]{20,}|[A-Za-z]{20,}(?![A-Za-z0-9_\-]))",
+               re.IGNORECASE),
+    re.compile(r"(\bx-api-key:\s*)(?:(?=[A-Za-z0-9_\-\.]*\d)[A-Za-z0-9_\-\.]{16,}|[A-Za-z]{16,}(?![A-Za-z0-9_\-]))",
+               re.IGNORECASE),
+    re.compile(r"(\"api_key\"\s*:\s*\")(?:(?=[^\"\s]*\d)[^\"\s]{16,}|[A-Za-z]{16,})(?=\")"),
+    re.compile(r"(?<!\d)\d{8,12}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
+    re.compile(_NO_KEY_BEFORE + r"1[A-Za-z0-9_\-]{300,}={0,2}"),
+    re.compile(r"(\bapi_hash\b[\"']?\s*[:=]\s*[\"']?)[0-9a-f]{32}\b", re.IGNORECASE),
+    re.compile(r"(\bauth_key\b[\"']?\s*[:=]\s*b?[\"']?)(?=[A-Za-z0-9+/=\\]*\d)[A-Za-z0-9+/=\\]{64,}", re.IGNORECASE),
+    re.compile(r"(\bphone_number\b[\"']?\s*[:=]\s*[\"']?)\+?\d{10,15}\b", re.IGNORECASE),
+    re.compile(r"(?<![\w./\-])[\w./\-]*(?:heroku|hikka)-\d{5,}\.session\b"),
 )
+
+
+def _hide_secret(match) -> str:
+    return (match.group(1) if match.re.groups else "") + "***REDACTED***"
 
 
 def _scrub_secrets(text: str) -> str:
     if not text:
         return text
     out = str(text)
+    if _SECRET_SOURCE:
+        with contextlib.suppress(Exception):
+            for value in sorted(_SECRET_SOURCE[0](), key=len, reverse=True):
+                if value and value in out:
+                    out = out.replace(value, "***REDACTED***")
     for pat in _SECRET_PATTERNS:
-        out = pat.sub("***REDACTED***", out)
+        out = pat.sub(_hide_secret, out)
     return out
 
 
@@ -724,9 +744,20 @@ def _gnx_format_sections(data: dict) -> str:
     return "\n\n".join(f"[{cli}]\n{data[cli]}" for cli in _GNX_CLI_NAMES if data.get(cli))
 
 
+_ON_WORDS = frozenset({"1", "true", "yes", "y", "on", "enable", "enabled", "вкл", "да"})
+_OFF_WORDS = frozenset({"0", "false", "no", "n", "off", "disable", "disabled", "выкл", "нет"})
+
+
+def _parse_switch(value):
+    word = str(value or "").strip().lower()
+    if word in _ON_WORDS:
+        return True
+    return False if word in _OFF_WORDS else None
+
+
 def _gnx_truthy(value) -> bool:
     if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "вкл", "да"}
+        return _parse_switch(value) is True
     return bool(value)
 
 
@@ -1768,7 +1799,11 @@ def make_client(rpc):
         async def download_media(self, message, file=None, *, thumb=None, progress_callback=None):
             media = getattr(message, "media", message)
             if media is None:
-                return None
+                rich = getattr(message, "rich_message", None)
+                items = [*(getattr(rich, "photos", None) or []), *(getattr(rich, "documents", None) or [])]
+                if not items:
+                    return None
+                media = items[0]
             path = await rpc.call("download", media=media, thumb=thumb if isinstance(thumb, int) else None)
             if not path:
                 return None
@@ -2919,6 +2954,354 @@ def apply_process_timezone(tz_name: str | None, default: str = "Europe/Moscow") 
             time.tzset()
     return name
 ''')
+    _bundle['gnx.tool_help'] = (False, r'''
+from __future__ import annotations
+
+import html
+import json
+
+_EXAMPLES = (
+    ("Погода (http). Город модель передаст в query.",
+     "weather | http | Погода: название города в query | https://wttr.in/{query}?format=3"),
+    ("Счётчик слов (python).",
+     'words | python | Считает слова в тексте query | result = len(str(args.get("query", "")).split())'),
+    ("Ваш Telegram ID (telethon).",
+     "my_id | telethon | Telegram ID владельца | result = (await client.get_me()).id"),
+    ("Место на диске (shell).",
+     "disk | shell | Свободное место на диске сервера | df -h /"),
+    ("Заметка в Избранное (macro).",
+     'note | macro | Сохраняет текст query в Избранное | [{"action": "telegram_send", "target": "me", "text": "{query}"}]'),
+)
+
+AI_PROMPT = """Напиши тул для команды gmcp import. Он должен: (опишите здесь)
+Ответь только одним блоком JSON с полями:
+name - латиницей;
+kind - http, python, telethon, shell или macro;
+description - одно предложение, когда его вызывать;
+inputSchema - JSON Schema с аргументами;
+handler:
+ для http {"method", "url", "headers", "body"}, аргументы пишутся как {имя};
+ для python и telethon {"code"}: аргументы в словаре args, ответ положи в result, в telethon есть client и chat_id;
+ для shell {"command"}, аргументы как {имя};
+ для macro {"steps": [{"action": ...}]}."""
+
+
+def add_examples(prefix: str = ".") -> list:
+    return [f"{prefix}gmcp add {body}" for _, body in _EXAMPLES]
+
+
+def import_example() -> dict:
+    return {"name": "weather_check", "kind": "http", "description": "Погода по названию города (query)",
+            "handler": {"method": "GET", "url": "https://wttr.in/{query}?format=3"}}
+
+
+def file_example() -> dict:
+    return {
+        "name": "to_fahrenheit",
+        "kind": "python",
+        "description": "Переводит градусы Цельсия в Фаренгейты",
+        "inputSchema": {"type": "object",
+                        "properties": {"celsius": {"type": "number", "description": "температура в Цельсиях"}},
+                        "required": ["celsius"]},
+        "handler": {"code": "result = float(args['celsius']) * 9 / 5 + 32"},
+    }
+
+
+def pages(prefix: str = ".") -> list:
+    def esc(text: str) -> str:
+        return html.escape(text, quote=False)
+
+    p = esc(prefix)
+
+    def block(text: str) -> str:
+        return f"<pre>{esc(text)}</pre>"
+
+    total = 4
+
+    def title(number: int, name: str) -> str:
+        return f"❓ <b>{name}</b> ({number}/{total})\n"
+
+    basics = [
+        title(1, "Как сделать свой тул"),
+        "Тул - это действие, которое модель может вызвать сама: узнать погоду, посчитать, выполнить команду. "
+        "Описание тула читает модель и по нему решает, когда его звать.",
+        "\n<b>Типы</b>",
+        "• <code>http</code> - запрос на адрес в интернете",
+        "• <code>python</code> - ваш код внутри бота",
+        "• <code>telethon</code> - то же и ещё ваш аккаунт",
+        "• <code>shell</code> - команда на сервере",
+        "• <code>macro</code> - цепочка действий моста",
+        "\n<b>Одной командой</b>",
+        f"<code>{p}gmcp add имя | тип | что делает | адрес, код или команда</code>",
+        "Бот покажет карточку тула, включится он после кнопки «Одобрить и включить». Аргумент у него один: query.",
+        "Тулы с ключами и токенами добавляйте в Избранном: карточка показывает код прямо в чате.",
+        "\n<b>Файлом или JSON</b>",
+        f"<code>{p}gmcp import</code> - тул приходит выключенным и ждёт вашего одобрения.",
+        "\n<b>Дальше</b>",
+        "Модель видит тул как custom.имя и перед запуском спрашивает кнопкой (кроме YOLO).",
+        f"<code>{p}gmcp edit</code> · <code>{p}gmcp toggle</code> · <code>{p}gmcp del</code> · "
+        f"<code>{p}gmcp export</code>",
+    ]
+
+    commands = [title(2, "Готовые примеры"), "Нажмите на блок, чтобы скопировать, и отправьте в любой чат, "
+                "например в Избранное. Потом нажмите «Одобрить и включить»."]
+    for (about, _), command in zip(_EXAMPLES, add_examples(prefix)):
+        commands += [f"\n{about}", block(command)]
+
+    arguments = [
+        title(3, "Импорт и свои аргументы"),
+        "Проверить экран одобрения: отправьте это, тул придёт выключенным.",
+        block(f"{prefix}gmcp import " + json.dumps(import_example(), ensure_ascii=False)),
+        "\nСвои аргументы задаются в <code>inputSchema</code>. Сохраните в файл .json и ответьте на него "
+        f"<code>{p}gmcp import</code>, или вставьте JSON после команды.",
+        block(json.dumps(file_example(), ensure_ascii=False, indent=2)),
+        "\n<b>В python и telethon:</b> аргументы в <code>args</code>, ответ в <code>result</code> или через "
+        "<code>print</code>. В telethon ещё есть <code>client</code> и <code>chat_id</code>.",
+        "<b>В http и shell:</b> аргумент пишется как <code>{имя}</code>, значение подставляется как данные.",
+    ]
+
+    ask = [
+        title(4, "Пусть напишет модель"),
+        f"Скопируйте, допишите задачу и отправьте модели (<code>{p}g</code>):",
+        block(AI_PROMPT),
+        f"\nJSON из ответа отправьте так: <code>{p}gmcp import</code> и вставка после пробела. Перед одобрением "
+        "прочитайте код: модель тоже ошибается, а тул может всё, что может бот.",
+        "\nДлинный код, а также код с двойными подчёркиваниями, звёздочками или обратными кавычками "
+        "присылайте файлом: в сообщении Telegram превращает их в оформление, и символы пропадают.",
+    ]
+    return ["\n".join(page) for page in (basics, commands, arguments, ask)]
+''')
+    _bundle['gnx.tool_review'] = (False, r'''
+from __future__ import annotations
+
+import ast
+import json
+import re
+from urllib.parse import urlsplit
+
+from nexus_mcp_tools import INVISIBLE_CHARS, code_as_read, mark_invisible
+
+NETWORK_MODULES = frozenset({"aiohttp", "requests", "httpx", "urllib", "urllib3", "socket", "smtplib", "ftplib",
+                             "websockets", "websocket", "http", "telnetlib", "paramiko", "asyncssh"})
+PROCESS_MODULES = frozenset({"subprocess", "pty"})
+SENSITIVE_NAMES = (".session", "config-", "database.db", ".env", ".ssh", "id_rsa", "authorized_keys", "/etc/",
+                   ".claude", ".codex", ".gemini", ".aws")
+_PROCESS_CALL = re.compile(r"^(subprocess\.|os\.(system|popen|exec|spawn|posix_spawn)|asyncio\.create_subprocess|pty\.)")
+_FILE_CALL = re.compile(r"^((io\.)?open$|shutil\.|os\.(remove|unlink|rmdir|rename|replace|listdir|walk|scandir|chmod|"
+                        r"chown|makedirs|mkdir|open)$)")
+_FILE_METHODS = frozenset({"open", "read_text", "read_bytes", "write_text", "write_bytes", "unlink", "rmtree",
+                           "iterdir", "rglob"})
+_DYNAMIC_NAMES = frozenset({"__builtins__", "__subclasses__", "__globals__"})
+_DYNAMIC_CALL = re.compile(r"^(exec|eval|compile|__import__|importlib\.import_module|bytes\.fromhex|codecs\.decode|"
+                           r"marshal\.loads|pickle\.loads|zlib\.decompress|(base64\.)?(urlsafe_)?(standard_)?"
+                           r"b(16|32|64|85)decode)$")
+_URL = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"<>`)]+", re.IGNORECASE)
+_ENCODED = re.compile(r"^(?:[A-Za-z0-9+/=_\-]{120,}|(?:\\x[0-9a-fA-F]{2}){40,})$")
+_WIDE = re.compile(r"\S[ \t]{30,}\S|^[ \t]{60,}\S|^.{200}", re.MULTILINE)
+
+
+def _unique(items, limit: int = 8, room: int = 150) -> str:
+    seen = list(dict.fromkeys(mark_invisible(" ".join(str(item).split())) for item in items if item))
+    shown = []
+    for item in seen[:limit]:
+        short = item if len(item) <= 48 else f"{item[:24]}...{item[-20:]}"
+        if shown and len(", ".join(shown + [short])) > room:
+            break
+        shown.append(short)
+    return ", ".join(shown) + (f" и ещё {len(seen) - len(shown)}" if len(seen) > len(shown) else "")
+
+
+def _hosts(texts) -> list:
+    found = []
+    for text in texts:
+        for url in _URL.findall(str(text)):
+            try:
+                host = urlsplit(url).hostname or ""
+            except ValueError:
+                host = ""
+            found.append("адрес собирается из переменных" if not host or "{" in host else host)
+    return found
+
+
+def _dotted(node, depth: int = 12) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute) and len(parts) < depth:
+        parts.append(node.attr)
+        node = node.value
+    parts.append(node.id if isinstance(node, ast.Name) else "?")
+    return ".".join(reversed(parts))
+
+
+def _imported_names(tree) -> dict:
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update({alias.asname: alias.name for alias in node.names if alias.asname})
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
+    return names
+
+
+def _python_signs(code: str) -> list:
+    wrapped = "async def tool():\n" + "\n".join(f"    {line}" for line in code.splitlines()) + "\n    pass"
+    try:
+        tree = ast.parse(wrapped)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ["• Код не разбирается Python - проверьте его вручную."]
+    texts, imports, files, processes, dynamic, environment, telegram = [], [], [], [], [], [], []
+    names = _imported_names(tree)
+
+    def full(node) -> str:
+        head, dot, rest = _dotted(node).partition(".")
+        return names.get(head, head) + dot + rest
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports += [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            imports.append((node.module or "").split(".")[0])
+            telegram += [alias.name for alias in node.names if alias.name == "StringSession"]
+        elif isinstance(node, ast.JoinedStr):
+            texts.append("".join(str(p.value) if isinstance(p, ast.Constant) else "{x}" for p in node.values))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            value = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+            texts.append(value)
+            if _ENCODED.match(value):
+                dynamic.append("длинная закодированная строка")
+        elif isinstance(node, ast.Attribute):
+            name = full(node)
+            if name == "os.environ":
+                environment.append(name)
+            if name.startswith("client.") or node.attr == "auth_key" or name.endswith("session.save"):
+                telegram.append(name)
+            if node.attr in _DYNAMIC_NAMES:
+                dynamic.append(node.attr)
+        elif isinstance(node, ast.Name):
+            if node.id.endswith("Request") or node.id == "StringSession":
+                telegram.append(node.id)
+            if node.id in _DYNAMIC_NAMES:
+                dynamic.append(node.id)
+            if names.get(node.id) == "os.environ":
+                environment.append("os.environ")
+        if isinstance(node, ast.Call):
+            name = full(node.func)
+            if _PROCESS_CALL.match(name):
+                processes.append(name)
+            if _FILE_CALL.match(name) or (isinstance(node.func, ast.Attribute) and node.func.attr in _FILE_METHODS):
+                files.append(name)
+            if _DYNAMIC_CALL.match(name):
+                dynamic.append(name)
+            if name == "getattr" and len(node.args) > 1 and not isinstance(node.args[1], ast.Constant):
+                dynamic.append("getattr с именем из переменной")
+            if name in ("os.getenv", "getenv"):
+                environment.append(name)
+    network = _hosts(texts)
+    libraries = [module for module in imports if module in NETWORK_MODULES]
+    if libraries and not network:
+        network = [f"{_unique(libraries)} (адреса в коде не видны)"]
+    processes += [module for module in imports if module in PROCESS_MODULES and not processes]
+    files += [mark for mark in SENSITIVE_NAMES if any(mark in text for text in texts)]
+    rows = (("Сеть", network), ("Telegram", telegram), ("Файлы", files), ("Запуск программ", processes),
+            ("Переменные окружения", environment), ("Скрытый или динамический код", dynamic))
+    return [f"• {title}: {_unique(items)}" for title, items in rows if items]
+
+
+def _shell_signs(command: str) -> list:
+    def words(pattern: str) -> list:
+        return [m.group(0).strip() for m in re.finditer(pattern, command)]
+
+    network = _hosts([command]) or words(r"\b(curl|wget|nc|ncat|ssh|scp|sftp|rsync|ftp|telnet|socat)\b")
+    files = words(r"\b(rm|mv|cp|dd|chmod|chown|tee|cat|tar|find|ln|truncate)\b") + words(r">>?(?=\s*[^&\s])")
+    files += [mark for mark in SENSITIVE_NAMES if mark in command]
+    dynamic = words(r"\bbase64\b|\beval\b|\bxxd\b|\|\s*(ba|z)?sh\b|\bpython3?\s+-c\b|\bperl\s+-e\b|\$\(|`")
+    environment = words(r"\$\{?(?!MCP_ARG_)[A-Z_][A-Z0-9_]{2,}")
+    rows = (("Сеть", network), ("Файлы", files), ("Переменные окружения", environment),
+            ("Скрытый или динамический код", dynamic))
+    return [f"• {title}: {_unique(items)}" for title, items in rows if items]
+
+
+def _http_signs(handler: dict) -> list:
+    url = str(handler.get("url") or "")
+    parts = url.split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1]
+    lines = [f"• Сеть: {_unique(_hosts([url])) or 'адрес не распознан'}"]
+    if "{" in parts:
+        lines.append("• Куда уйдёт запрос, выбирает модель: адрес подставляется из аргументов.")
+    headers = handler.get("headers") if isinstance(handler.get("headers"), dict) else {}
+    if any(re.search(r"auth|token|key|cookie|secret", str(name), re.IGNORECASE) for name in headers):
+        lines.append("• В заголовках есть токен или ключ.")
+    return lines
+
+
+def _handler(tool: dict) -> dict:
+    handler = tool.get("handler")
+    return handler if isinstance(handler, dict) else {}
+
+
+def _strings(value):
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _display_warnings(tool: dict) -> list:
+    handler = _handler(tool)
+    lines = []
+    shown = [handler, tool.get("description"), tool.get("inputSchema")]
+    shell = str(tool.get("kind") or "").lower() == "shell"
+    if any(INVISIBLE_CHARS.search(text if shell else text.replace("\r\n", "\n")) for text in _strings(shown)):
+        lines.append("⚠️ Есть невидимые или управляющие символы: на экране код может выглядеть не так, "
+                     "как выполнится.")
+    if any(_WIDE.search(text) for text in _strings(handler)):
+        lines.append("⚠️ Есть очень длинные строки или большие пробелы: дочитайте каждую строку до конца "
+                     "(возможно, придётся прокрутить вбок).")
+    return lines
+
+
+def inspect_tool(tool: dict) -> list:
+    kind = str(tool.get("kind") or "").lower()
+    handler = _handler(tool)
+    if kind in ("python", "telethon"):
+        lines = ["⚠️ Выполняется внутри бота: может всё, что может сам бот - ваш аккаунт и сервер."]
+        lines += _python_signs(str(handler.get("code") or ""))
+    elif kind == "shell":
+        lines = ["⚠️ Команда выполняется на сервере и получает переменные окружения бота."]
+        lines += _shell_signs(str(handler.get("command") or ""))
+    elif kind == "http":
+        lines = ["Запрос в интернет, значения в него подставляет модель."]
+        lines += _http_signs(handler)
+    elif kind == "macro":
+        raw = handler.get("steps")
+        steps = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+        lines = ["Цепочка действий моста, проверки у них обычные.",
+                 f"• Действия: {_unique(s.get('action') for s in steps) or 'не указаны'}"]
+    else:
+        lines = [f"Неизвестный тип тула: {kind or '-'}."]
+    lines += _display_warnings(tool)
+    lines.append("Это поиск очевидных признаков: если ничего не найдено, это не значит, что тул безопасен.")
+    return lines
+
+
+def full_content(tool: dict) -> tuple:
+    kind = str(tool.get("kind") or "").lower()
+    handler = _handler(tool)
+    name = str(tool.get("name") or "tool")
+    stem = f"tool_{name}_{str(tool.get('code_sha256') or '')[:8]}"
+    if kind in ("python", "telethon", "shell"):
+        head = [f"Тул: {name}", f"Тип: {kind}", f"Описание: {tool.get('description') or ''}",
+                f"Аргументы: {json.dumps(tool.get('inputSchema') or {}, ensure_ascii=False)}"]
+        header = "\n".join(f"# {line}" for item in head for line in item.splitlines())
+        body = code_as_read(kind, handler.get("command" if kind == "shell" else "code") or "")
+        return f"{stem}.{'sh' if kind == 'shell' else 'py'}", f"{mark_invisible(header)}\n\n{body}\n"
+    data = {key: tool.get(key) for key in ("name", "kind", "description", "inputSchema")}
+    data["handler"] = handler
+    return f"{stem}.json", mark_invisible(json.dumps(data, ensure_ascii=False, indent=2)) + "\n"
+''')
     _bundle['gnx.xray_link'] = (False, r'''
 from __future__ import annotations
 
@@ -3069,15 +3452,6 @@ def find_xray(extra: Tuple[str, ...] = ()) -> str:
     return ""
 
 
-def xray_version(binary: str) -> str:
-    try:
-        out = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return ""
-    m = re.search(r"Xray\s+([\w.\-]+)", out or "")
-    return m.group(1) if m else ""
-
-
 def test_config(binary: str, config: Dict) -> Tuple[bool, str]:
     try:
         res = subprocess.run([binary, "run", "-test", "-config", "stdin:"], input=json.dumps(config),
@@ -3196,7 +3570,6 @@ class XrayRunner:
     async def stop(self):
         async with self._lock:
             await self._stop_locked()
-
 ''')
     _bundle['gnx.bridge.action_extractor'] = (False, r'''
 from __future__ import annotations
@@ -4900,13 +5273,17 @@ class BridgeActionsMixin:
                 chat_id = int(get_peer_id(peer))
             date = getattr(message, "date", None)
             mid = getattr(message, "id", None)
-            info = getattr(message, "file", None)
-            file_data = None
-            if info is not None:
-                file_data = {
+            views = self._rich_media_views(message)
+            shown = views[0] if views else message
+            cut = self._rich_has_media(message) and bool(getattr(message.rich_message, "part", False))
+
+            def describe(info):
+                return None if info is None else {
                     "name": getattr(info, "name", None), "size": getattr(info, "size", None),
                     "mime_type": getattr(info, "mime_type", None), "extension": getattr(info, "ext", None),
                 }
+
+            file_data = describe(getattr(shown, "file", None))
             link = None
             if chat_id is not None and chat_id <= -1000000000000 and mid:
                 link = f"https://t.me/c/{-chat_id - 1000000000000}/{mid}"
@@ -4923,13 +5300,15 @@ class BridgeActionsMixin:
                 "sender_link": sender_link,
                 "date": date.isoformat() if isinstance(date, datetime) else None,
                 "text": str(item.get("text") or getattr(message, "raw_text", None) or getattr(message, "message", None) or "")[:4000],
-                "file": file_data, "has_media": bool(getattr(message, "media", None)),
-                "downloadable": bool(getattr(message, "document", None) or getattr(message, "photo", None)),
+                "file": file_data, "has_media": bool(getattr(message, "media", None)) or self._rich_has_media(message),
+                "downloadable": cut or bool(getattr(shown, "document", None) or getattr(shown, "photo", None)),
                 "grouped_id": getattr(message, "grouped_id", None),
                 "reply_to_message_id": getattr(message, "reply_to_msg_id", None),
                 "protected_content": bool(getattr(message, "noforwards", False) or getattr(peer, "noforwards", False)),
                 "link": link,
             })
+            if views:
+                records[-1]["rich_attachments"] = [describe(view.file) for view in views[:self._RICH_MEDIA_MAX]]
         return records
 
     def _bridge_tool_catalog(self, query: str = "", offset: int = 0, limit: int = 30) -> dict:
@@ -5244,6 +5623,7 @@ class BridgeAnalysisMixin:
         return lines
 
     def _describe_codex_user_analysis_media(self, message) -> tuple[str, str]:
+        message = (self._rich_media_views(message) or [message])[0]
         if getattr(message, "sticker", None):
             attrs = getattr(message.sticker, "attributes", None) or []
             sticker_attr = next(
@@ -7249,20 +7629,6 @@ def _find_bridge_tools_json_path() -> str | None:
 
 
 def _load_bridge_catalog_data() -> tuple[dict, dict, dict, dict]:
-    path = _find_bridge_tools_json_path()
-    if path:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            params = data.get("parameter_schemas", {})
-            action_schemas = data.get("action_schemas", {})
-            metadata = data.get("action_metadata", {})
-            aliases = data.get("action_aliases", {})
-            if metadata:
-                return params, action_schemas, metadata, aliases
-        except Exception as exc:
-            logger.warning("Could not load bridge catalog from %s: %s", path, exc)
-
     try:
         from gnx.bridge import _catalog_snapshot
 
@@ -7278,6 +7644,20 @@ def _load_bridge_catalog_data() -> tuple[dict, dict, dict, dict]:
         pass
     except Exception as exc:
         logger.warning("Could not load embedded bridge catalog snapshot: %s", exc)
+
+    path = _find_bridge_tools_json_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            params = data.get("parameter_schemas", {})
+            action_schemas = data.get("action_schemas", {})
+            metadata = data.get("action_metadata", {})
+            aliases = data.get("action_aliases", {})
+            if metadata:
+                return params, action_schemas, metadata, aliases
+        except Exception as exc:
+            logger.warning("Could not load bridge catalog from %s: %s", path, exc)
 
     fallback_params = {
         "target": {"type": ["string", "integer"], "description": "Chat/recipient: current_chat, me, reply_user, @username or peer ID."},
@@ -10586,14 +10966,15 @@ class BridgeFilesMixin:
             or ""
         )
         is_noise = self._looks_like_codex_bridge_noise_message(text)
-        if not is_noise:
-            filename, mime_type = self._get_document_media_meta(message)
+        document_message = self._rich_file_view((await self._rich_full_messages([message]))[0])
+        if not is_noise and not self._bridge_secret_document_name(document_message):
+            filename, mime_type = self._get_document_media_meta(document_message)
             if self._get_file_extension(filename) == "py" or mime_type in {
                 "application/x-python",
                 "text/x-python",
             }:
                 try:
-                    data = await self.client.download_media(message, bytes)
+                    data = await self.client.download_media(document_message, bytes)
                 except Exception as exc:
                     errors.append(str(exc))
                     data = None
@@ -10817,8 +11198,10 @@ class BridgeFilesMixin:
         if not reply_to_source:
             raise RuntimeError("reply media is not available")
         message = await self.client.get_messages(current_chat_id, ids=reply_to_source)
-        if not message or not getattr(message, "media", None):
+        found = await self._message_attachments(message) if message else []
+        if not found:
             raise RuntimeError("reply message does not contain media")
+        message = next((item for item in found if getattr(item, "photo", None)), found[0])
         data = await self.client.download_media(message, bytes)
         if not data:
             raise RuntimeError("reply media could not be downloaded")
@@ -11287,6 +11670,8 @@ import time
 import asyncio
 import base64
 import contextlib
+import glob
+import json
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.utils import get_peer_id
@@ -11300,7 +11685,7 @@ from gnx.bridge.catalog import (
     BridgeActionError,
     BridgeResult,
 )
-from ..base import _PictureB64, _gnx_secret_reason_with, _scrub_secrets, logger
+from ..base import _PictureB64, _gnx_secret_reason_with, _scrub_secrets, _set_secret_source, logger
 
 
 class BridgeGuardsMixin:
@@ -11344,6 +11729,62 @@ class BridgeGuardsMixin:
     def _bridge_secret_reason(cls, value: str) -> str:
         return _gnx_secret_reason_with(cls._BRIDGE_SECRET_NAME_RE, tuple(cls._BRIDGE_SECRET_DIR_PARTS), value)
 
+    _TOKEN_FIELD_RE = re.compile(r"^(access_?token|refresh_?token|id_?token|openai_api_key|(anthropic_?)?api_?key)$",
+                                 re.IGNORECASE)
+
+    def _subscription_tokens(self) -> list:
+        files = []
+        subs = getattr(self, "cli_subs_pool", None)
+        if subs is not None:
+            codex_home = os.environ.get("CODEX_HOME") or os.path.join(subs.home_dir, ".codex")
+            files += [os.path.join(subs.home_dir, ".claude", ".credentials.json"), os.path.join(codex_home, "auth.json")]
+            profiles = os.path.join(glob.escape(subs.pool_dir), "*", "*")
+            files += glob.glob(os.path.join(profiles, "auth.json"))
+            files += glob.glob(os.path.join(profiles, ".claude", ".credentials.json"))
+        agy = getattr(self, "agy_pool", None)
+        if agy is not None:
+            files.append(agy.server_token_file)
+            files += glob.glob(os.path.join(glob.escape(agy.profiles_dir), "*", ".gemini", "antigravity-cli",
+                                            "antigravity-oauth-token"))
+        signature = []
+        for path in files:
+            with contextlib.suppress(OSError):
+                info = os.stat(path)
+                signature.append((path, info.st_mtime_ns, info.st_size, info.st_ino))
+        cached = getattr(self, "_sub_tokens_cache", None)
+        if cached and cached[0] == signature:
+            return cached[1]
+        values = set(cached[1] if cached else ())
+
+        def walk(node):
+            if isinstance(node, dict):
+                for key, item in node.items():
+                    if isinstance(item, str) and len(item) >= 12 and self._TOKEN_FIELD_RE.match(str(key)):
+                        values.add(item)
+                    else:
+                        walk(item)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        for path, *_changed in signature:
+            with contextlib.suppress(Exception):
+                with open(path, "rb") as fh:
+                    walk(json.loads(fh.read(1_000_000)))
+        self._sub_tokens_cache = (signature, sorted(values))
+        return self._sub_tokens_cache[1]
+
+    def _secret_values_cached(self) -> list:
+        now = time.monotonic()
+        cached = getattr(self, "_secret_cache", None)
+        if not cached or now - cached[0] > 3:
+            cached = self._secret_cache = (now, self._bridge_known_secrets())
+        return cached[1]
+
+    def _register_secret_source(self) -> None:
+        self._secret_cache = None
+        _set_secret_source(self._secret_values_cached)
+
     def _bridge_known_secrets(self) -> list:
         out = set()
 
@@ -11373,6 +11814,15 @@ class BridgeGuardsMixin:
                     take([own, parsed_own.username or ""])
                 elif parsed_own.password:
                     take([parsed_own.password])
+        for name in ("proxy", "keycheck_proxy", "ag_unlocker_proxy"):
+            with contextlib.suppress(Exception):
+                raw = str(self.config.get(name, "") or "").strip()
+                parsed_proxy = urlparse(raw if "://" in raw else f"http://{raw}")
+                if parsed_proxy.password:
+                    out.add(parsed_proxy.netloc)
+                    take([parsed_proxy.password])
+        with contextlib.suppress(Exception):
+            out.update(self._subscription_tokens())
         with contextlib.suppress(Exception):
             take(getattr(self.client, "api_hash", None))
         with contextlib.suppress(Exception):
@@ -11612,10 +12062,12 @@ class BridgeGuardsMixin:
     def _bridge_secret_document_name(self, message) -> str:
         document = (getattr(getattr(message, "media", None), "document", None) or getattr(message, "document", None)
                     or (message if hasattr(message, "attributes") else None))
-        for attr in getattr(document, "attributes", None) or []:
-            name = str(getattr(attr, "file_name", "") or "")
-            if name and self._BRIDGE_SECRET_NAME_RE.search(name):
-                return name
+        rich_documents = getattr(getattr(message, "rich_message", None), "documents", None)
+        for item in [document, *(rich_documents or [])]:
+            for attr in getattr(item, "attributes", None) or []:
+                name = str(getattr(attr, "file_name", "") or "")
+                if name and self._BRIDGE_SECRET_NAME_RE.search(name):
+                    return name
         return ""
 
     def _bridge_check_resend(self, items) -> None:
@@ -11630,12 +12082,23 @@ class BridgeGuardsMixin:
                     "through the bridge. Nothing was done.",
                 )
             text = str(getattr(message, "message", None) or getattr(message, "text", None) or "")
-            if known and any(k in text for k in known):
+            plain = self._rich_plain_text(message)
+            if known and any(k in text or k in plain for k in known):
                 raise BridgeActionError(
                     "SECRET_TEXT",
                     "Refused: this message carries a secret of this userbot (API key, token). It never leaves through "
                     "the bridge. Nothing was done.",
                 )
+
+    async def _bridge_check_resend_whole(self, items) -> None:
+        messages = await self._rich_full_messages(items)
+        if any(getattr(getattr(m, "rich_message", None), "part", False) for m in messages):
+            raise BridgeActionError(
+                "UNCHECKED_MESSAGE",
+                "Refused: Telegram did not return the whole long message, so it could not be checked for secrets. "
+                "Nothing was done.",
+            )
+        self._bridge_check_resend(messages)
 
     def _bridge_outgoing_secret_guard(self, action_name: str, action: dict) -> None:
         if (self._bridge_action_specs().get(action_name) or {}).get("effect", "write") == "read":
@@ -11796,7 +12259,6 @@ import os
 import time
 import json
 import contextlib
-import inspect
 import html
 from heroku import utils
 from heroku.inline.types import InlineCall
@@ -11879,18 +12341,6 @@ class BridgeHelpersMixin:
             return ast.unparse(tree)
         except Exception:
             return body
-
-    async def _run_codex_eval_code(self, code: str, namespace: dict):
-        if not str(code or "").strip():
-            return None
-        wrapper_source, wrapper_name = self._codex_eval_wrapper_source(code)
-        exec(compile(wrapper_source, "<heroku-eval>", "exec"), namespace)
-        result = namespace[wrapper_name]()
-        if inspect.isawaitable(result):
-            result = await result
-        if inspect.isawaitable(result):
-            result = await result
-        return result
 
     def _format_codex_eval_value(self, value, limit: int = 1800) -> str:
         if value is None:
@@ -17582,6 +18032,7 @@ class BridgeSearchMixin:
         )
         filename = ""
         mime_type = ""
+        message = self._rich_file_view(message)
         document = getattr(message, "document", None)
         if document is None and getattr(message, "media", None) is not None:
             document = getattr(message.media, "document", None)
@@ -17600,9 +18051,12 @@ class BridgeSearchMixin:
     async def _extract_codex_bridge_py_document_preview(
         self, message, *, char_limit: int = 5000
     ) -> str:
+        message = self._rich_file_view((await self._rich_full_messages([message]))[0])
         filename, mime_type = self._get_document_media_meta(message)
         ext = self._get_file_extension(filename)
         if ext != "py" and mime_type not in TEXT_MIME_TYPES:
+            return ""
+        if self._bridge_secret_document_name(message):
             return ""
         document = getattr(message, "document", None)
         if document is None and getattr(message, "media", None) is not None:
@@ -18615,6 +19069,12 @@ class BridgeSendMixin:
             or ""
         )
         media = getattr(message, "media", None)
+        if media is None and getattr(message, "rich_message", None) is not None:
+            await self.client.forward_messages(
+                target_peer, message, drop_author=True,
+                reply_to=tg_types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None,
+            )
+            return
         if media is not None:
             data = await self.client.download_media(message, bytes)
             if data:
@@ -21151,7 +21611,7 @@ class BridgeTgAgentMixin:
             user_summary, self._build_codex_bridge_actions_summary()
         )
 
-    async def _tg_act_eval(self, ctx) -> str:
+    async def _tg_act_eval(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         reply_to_source = ctx.reply_to_source
@@ -21464,7 +21924,7 @@ class BridgeTgAgentMixin:
         outcome["_known"] = known
         return outcome
 
-    async def _tg_act_smart_flow(self, ctx) -> str:
+    async def _tg_act_smart_flow(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         request_text = ctx.request_text
@@ -21921,7 +22381,7 @@ class BridgeTgAgentMixin:
         unverified = any(item.get("status") == "unverified" for item in context["trace"])
         return BridgeResult("\n".join(lines), ok=False if failed else None if unverified else True, status="partial" if failed else "unverified" if unverified else "success", data={"steps": context["trace"], "results": context["results"], "last": context.get("last")}, effect="mixed")
 
-    async def _tg_act_agent_tools_list(self, ctx) -> str:
+    async def _tg_act_agent_tools_list(self, ctx) -> BridgeResult:
         action = ctx.action
         data = self._bridge_tool_catalog(action.get("query", ""), action.get("offset", 0), action.get("limit", 30))
         lines = [f"<b>Tools</b> · <code>{data['total']}</code>"]
@@ -21931,7 +22391,7 @@ class BridgeTgAgentMixin:
             lines.append(f"offset: <code>{data['next_offset']}</code>")
         return BridgeResult("\n".join(lines), data=data, effect="read")
 
-    async def _tg_act_agent_tool_help(self, ctx) -> str:
+    async def _tg_act_agent_tool_help(self, ctx) -> BridgeResult:
         action = ctx.action
         name = str(action.get("tool") or action.get("name") or action.get("query") or action.get("text") or action.get("body") or "").strip().lower()
         if not name:
@@ -21951,7 +22411,7 @@ class BridgeTgAgentMixin:
         note = str(action.get("note") or action.get("text") or action.get("body") or "")
         return f"<b>Note</b>\n{utils.escape_html(note[:1200])}" if note else "<b>Note</b>"
 
-    async def _tg_act_web_search(self, ctx) -> str:
+    async def _tg_act_web_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or action.get("q") or "").strip()
         if not query:
@@ -21978,7 +22438,7 @@ class BridgeTgAgentMixin:
                 lines.append(f"{idx}. <a href=\"{u}\"><b>{t}</b></a>\n{s}")
         return BridgeResult("\n\n".join(lines), data=data, effect="read")
 
-    async def _tg_act_web_fetch(self, ctx) -> str:
+    async def _tg_act_web_fetch(self, ctx) -> BridgeResult:
         action = ctx.action
         url = str(action.get("url") or action.get("avatar_url") or "").strip()
         if not url:
@@ -22151,7 +22611,7 @@ class BridgeTgAgentMixin:
                 )
                 lines.append(f"<i>Суть:</i> {utils.escape_html(theme.synopsis)}")
             else:
-                lines.append(f"<b>Архив пар {actual_range[0]}–{actual_range[1]}:</b>")
+                lines.append(f"<b>Архив пар {actual_range[0]}-{actual_range[1]}:</b>")
             for pair_no, pair in found:
                 u_msg = str(pair[0].get("content", "") or "")
                 m_msg = str(pair[1].get("content", "") or "") if len(pair) > 1 else ""
@@ -23069,7 +23529,7 @@ class BridgeTgMessagesMixin:
             details.append("• <code>revoke=true</code>")
         return self._merge_codex_bridge_result(user_summary, "\n".join(details))
 
-    async def _tg_act_message_get(self, ctx) -> str:
+    async def _tg_act_message_get(self, ctx) -> BridgeResult:
         action = ctx.action
         try:
             default_limit = int(action.get("limit") or action.get("batch_count") or 5)
@@ -23390,7 +23850,7 @@ class BridgeTgMessagesMixin:
             lines.append(await self._format_codex_bridge_message_read_line(item, index))
         return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
 
-    async def _tg_act_message_search(self, ctx) -> str:
+    async def _tg_act_message_search(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         reply_user_ref = ctx.reply_user_ref
@@ -23911,7 +24371,7 @@ class BridgeTgMessagesMixin:
         fallback = self.strings["codex_tg_action_done"].format("message_unpin_all")
         return self._merge_codex_bridge_result(user_summary, tech) or fallback
 
-    async def _tg_act_global_search(self, ctx) -> str:
+    async def _tg_act_global_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or "").strip()
         if not query and not action.get("filter"):
@@ -23960,7 +24420,7 @@ class BridgeTgMessagesMixin:
         )
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_message_history_get(self, ctx) -> str:
+    async def _tg_act_message_history_get(self, ctx) -> BridgeResult:
         action = ctx.action
         peer = ctx.target_peer
         if peer is None:
@@ -24066,7 +24526,7 @@ class BridgeTgMessagesMixin:
             text = header + "\n" + "\n".join(lines)
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_public_search(self, ctx) -> str:
+    async def _tg_act_public_search(self, ctx) -> BridgeResult:
         action = ctx.action
         query = str(action.get("query") or "").strip()
         if not query:
@@ -24086,7 +24546,7 @@ class BridgeTgMessagesMixin:
         )
         return BridgeResult(text, data=data, effect="read")
 
-    async def _tg_act_media_download(self, ctx) -> str:
+    async def _tg_act_media_download(self, ctx) -> BridgeResult:
         action = ctx.action
         ids = action.get("message_ids") or []
         if not isinstance(ids, list) or not 1 <= len(ids) <= 20 or any(type(mid) is not int or mid <= 0 for mid in ids):
@@ -24109,17 +24569,34 @@ class BridgeTgMessagesMixin:
             if received > max_bytes or (total and total > max_bytes):
                 raise BridgeActionError("FILE_TOO_LARGE", "File exceeds codex_tg_max_file_mb")
 
+        def note_error(mid, exc):
+            errors.append({"chat_id": chat_id, "message_id": mid,
+                           "code": getattr(exc, "code", "DOWNLOAD_TIMEOUT" if isinstance(exc, asyncio.TimeoutError) else "DOWNLOAD_FAILED"),
+                           "message": str(exc)[:300] or type(exc).__name__})
+
+        targets = []
         for mid in ids:
-            path = None
-            complete = False
             try:
                 msg = by_id.get(mid)
                 if msg is None:
                     raise BridgeActionError("MESSAGE_NOT_FOUND", f"Message {mid} was not found")
-                info = getattr(msg, "file", None)
-                if info is None or not (getattr(msg, "document", None) or getattr(msg, "photo", None)):
+                found = [item for item in await self._message_attachments(msg)
+                         if getattr(item, "file", None) is not None
+                         and (getattr(item, "document", None) or getattr(item, "photo", None))]
+                if not found:
                     raise BridgeActionError("NO_MEDIA", f"Message {mid} has no downloadable file or photo")
-                self._bridge_check_resend([msg])
+                self._bridge_check_resend(found)
+                found = found[:self._RICH_MEDIA_MAX]
+                targets.extend((mid, f"{mid}_{number}_" if len(found) > 1 else f"{mid}_", item)
+                               for number, item in enumerate(found, 1))
+            except Exception as exc:
+                note_error(mid, exc)
+
+        for mid, prefix, msg in targets:
+            path = None
+            complete = False
+            try:
+                info = msg.file
                 progress(0, getattr(info, "size", None) or 0)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -24127,14 +24604,14 @@ class BridgeTgMessagesMixin:
                 if directory is None:
                     directory = await utils.run_sync(tempfile.mkdtemp, prefix="tg-download-", dir=workspace)
                 filename = self._sanitize_attachment_filename(
-                    action.get("filename") if len(ids) == 1 else "",
+                    action.get("filename") if len(targets) == 1 else "",
                     fallback=self._sanitize_attachment_filename(
                         getattr(info, "name", None), fallback=f"media{getattr(info, 'ext', None) or '.bin'}"
                     ),
                 )[:160]
-                path = os.path.join(directory, f"{mid}_{filename}")
+                path = os.path.join(directory, f"{prefix}{filename}")
                 saved, size = await asyncio.wait_for(
-                    self._download_into_workspace(msg, directory, f"{mid}_{filename}", workspace,
+                    self._download_into_workspace(msg, directory, f"{prefix}{filename}", workspace,
                                                   progress_callback=progress),
                     timeout=remaining,
                 )
@@ -24151,9 +24628,7 @@ class BridgeTgMessagesMixin:
                 })
                 complete = True
             except Exception as exc:
-                errors.append({"chat_id": chat_id, "message_id": mid,
-                               "code": getattr(exc, "code", "DOWNLOAD_TIMEOUT" if isinstance(exc, asyncio.TimeoutError) else "DOWNLOAD_FAILED"),
-                               "message": str(exc)[:300] or type(exc).__name__})
+                note_error(mid, exc)
             finally:
                 if path and not complete:
                     with contextlib.suppress(OSError):
@@ -25123,7 +25598,6 @@ class BridgeTgPeopleMixin:
             result = await self.client(ResolvePhoneRequest(phone=phone))
         except Exception as exc:
             return f"phone +{phone} not resolved: {exc}"
-        peer = getattr(result, "peer", None)
         users = getattr(result, "users", []) or []
         if not users:
             return f"phone +{phone}: no user found"
@@ -25302,7 +25776,7 @@ class BridgeTgSendMixin:
             details = f"{details}\n{failure_summary}"
         return self._merge_codex_bridge_result(user_summary, details)
 
-    async def _tg_act_chat_interact(self, ctx) -> str:
+    async def _tg_act_chat_interact(self, ctx) -> BridgeResult:
         action = ctx.action or {}
         peer = ctx.target_peer
         if peer is None:
@@ -25445,7 +25919,7 @@ class BridgeTgSendMixin:
         }
         return BridgeResult("\n".join(summary_lines), data=res_data, ok=True, effect="write" if text else "read")
 
-    async def _tg_act_send(self, ctx) -> str:
+    async def _tg_act_send(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         request_text = ctx.request_text
@@ -25724,7 +26198,7 @@ class BridgeTgSendMixin:
         )
         return details
 
-    async def _tg_act_message_forward(self, ctx) -> str:
+    async def _tg_act_message_forward(self, ctx) -> BridgeResult:
         action = ctx.action
         source = self._build_codex_message_source_action(action, prefer_existing_target=False)
         matches, explicit_ids = await self._collect_codex_batch_message_targets(
@@ -25738,7 +26212,7 @@ class BridgeTgSendMixin:
                                 error={"code": "NO_MATCHES", "message": "No source messages found"})
         total = self._resolve_codex_batch_action_total(action, len(matches), default_all_if_multiple=explicit_ids)
         selected = matches[:total]
-        self._bridge_check_resend(selected)
+        await self._bridge_check_resend_whole(selected)
         grouped = {}
         for item in selected:
             key = int(get_peer_id(item["peer"]))
@@ -25809,7 +26283,7 @@ class BridgeTgSendMixin:
             default_all_if_multiple=explicit_ids,
         )
         selected_matches = list(reversed(matches[:copy_total]))
-        self._bridge_check_resend(selected_matches)
+        await self._bridge_check_resend_whole(selected_matches)
         for index, item in enumerate(selected_matches):
             await self._copy_codex_bridge_message(
                 target_peer,
@@ -27025,6 +27499,7 @@ class BridgeTgStickersMixin:
             ctx, keys=("target", "peer", "chat"), allow_current_chat=True
         )
         msg = await self.client.get_messages(peer, ids=mid)
+        msg = await self._rich_file_reply(msg)
         if msg is None or not getattr(msg, "document", None):
             raise RuntimeError("message has no document/gif")
         doc = msg.document
@@ -27051,6 +27526,7 @@ class BridgeTgStickersMixin:
             ctx, keys=("target", "peer", "chat"), allow_current_chat=True
         )
         msg = await self.client.get_messages(peer, ids=mid)
+        msg = await self._rich_file_reply(msg)
         if msg is None or not getattr(msg, "document", None):
             raise RuntimeError("message has no document/gif")
         doc = msg.document
@@ -27098,9 +27574,8 @@ class BridgeTgStickersMixin:
         await self.client(ClearRecentStickersRequest(attached=attached))
         return f"✓ recent stickers cleared (attached={attached})"
 
-    async def _tg_act_sticker_packs_list(self, ctx) -> str:
+    async def _tg_act_sticker_packs_list(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
-        user_summary = getattr(ctx, "user_summary", "") or ""
         kind = str(action.get("kind") or action.get("type") or "stickers").lower()
         try:
             limit = max(1, min(int(action.get("limit") or 100), 500))
@@ -27150,7 +27625,7 @@ class BridgeTgStickersMixin:
         packs = [{"id": getattr(st, "id", None), "title": str(getattr(st, "title", "") or ""), "short_name": str(getattr(st, "short_name", "") or ""), "count": int(getattr(st, "count", 0) or 0)} for st in sets[:limit]]
         return BridgeResult("\n".join(lines), data={"packs": packs, "total": len(sets), "kind": kind, "truncated": len(sets) > limit})
 
-    async def _tg_act_emoji_packs_list(self, ctx) -> str:
+    async def _tg_act_emoji_packs_list(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("query") or "").strip()
         try:
@@ -27191,7 +27666,7 @@ class BridgeTgStickersMixin:
             }
         )
 
-    async def _tg_act_emoji_packs_send(self, ctx) -> str:
+    async def _tg_act_emoji_packs_send(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         raw_target = action.get("target") or "current_chat"
         query = str(action.get("query") or "").strip()
@@ -27220,7 +27695,7 @@ class BridgeTgStickersMixin:
             data={"target": label, "messages_sent": sent_count, "packs_total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_add(self, ctx) -> str:
+    async def _tg_act_emoji_packs_add(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("pack") or action.get("query") or action.get("url") or "").strip()
         msg = getattr(ctx, "message", None)
@@ -27244,7 +27719,7 @@ class BridgeTgStickersMixin:
             data={"added": [p["short_name"] for p in packs], "total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_remove(self, ctx) -> str:
+    async def _tg_act_emoji_packs_remove(self, ctx) -> BridgeResult:
         action = getattr(ctx, "action", {}) or {}
         query = str(action.get("pack") or action.get("query") or action.get("short_name") or "").strip().lower()
         if not query:
@@ -27271,7 +27746,7 @@ class BridgeTgStickersMixin:
             data={"removed": removed.get("short_name"), "total": len(saved)}
         )
 
-    async def _tg_act_emoji_packs_clear(self, ctx) -> str:
+    async def _tg_act_emoji_packs_clear(self, ctx) -> BridgeResult:
         saved = self._get_saved_tgp_packs()
         count = len(saved)
         self._save_tgp_packs({})
@@ -27613,7 +28088,7 @@ class BridgeWebMixin:
 
         try:
             resp = do_request(safe_url)
-        except urllib.error.HTTPError as exc:
+        except urllib.error.HTTPError:
             if ("wikimedia.org" in safe_url or "wikipedia.org" in safe_url) and "/thumb/" in safe_url:
                 orig_url = re.sub(r"/thumb(/[^/]+/[^/]+/[^/]+)/.*$", r"\1", safe_url)
                 if orig_url != safe_url:
@@ -29588,7 +30063,7 @@ class CliRunnerMixin:
                     "• Медиа: @путь читай напрямую; у видео уже готовы транскрипция и кадры @...frame_*.jpg (учитывай надписи/мемы, НЕ перезапускай транскрибацию в shell). Картинки: image-generator → session.message.send(path=...) → стоп.",
                     "• Targets: current_chat | me/saved_messages | reply_user | название чата (ищется автоматически) | @username | numeric ID.",
                     "• Основные действия моста:",
-                    "  - Чаттинг (только по просьбе пообщаться в чате, до 6–8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
+                    "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
                     "  - Прочее: session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
@@ -29915,7 +30390,14 @@ import contextlib
 from heroku import loader, utils
 from herokutl.tl.types import Message
 from herokutl.utils import get_display_name
-from ..base import DB_GEMINI_AUTOMOD_CHATS_KEY, DB_GEMINI_AUTOMOD_RULES_KEY, DB_IMPERSONATION_KEY, _spawn, logger
+from ..base import (
+    DB_GEMINI_AUTOMOD_CHATS_KEY,
+    DB_GEMINI_AUTOMOD_RULES_KEY,
+    DB_IMPERSONATION_KEY,
+    _parse_switch,
+    _spawn,
+    logger,
+)
 
 
 class CommandsAutoMixin:
@@ -29993,7 +30475,7 @@ class CommandsAutoMixin:
         chat_id = utils.get_chat_id(message)
         target_label = str(chat_id)
 
-        if args[0].lower() in ("reset", "clear", "off", "-"):
+        if args[0].lower() in ("reset", "clear", "off", "выкл", "сброс", "-"):
             chance_cfg = str(self.config.get("chat_reply_chances") or "").strip()
             new_lines = []
             for line in chance_cfg.splitlines():
@@ -30072,14 +30554,14 @@ class CommandsAutoMixin:
         parts = args.split(maxsplit=1)
         action = parts[0].lower()
         payload = parts[1].strip() if len(parts) > 1 else ""
-        if action in {"on", "вкл"}:
+        if _parse_switch(action) is True:
             self.automod_chats.add(chat_id)
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, list(self.automod_chats))
             note = ""
             if not (self._get_sorted_keys() if hasattr(self, "_get_sorted_keys") else list(self.api_keys)):
                 note = "\n⚠️ Модерация работает через Gemini API: добавьте Google-ключ (<code>api_key</code>), иначе проверки не будет."
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod включён</b> для этого чата." + note)
-        if action in {"off", "выкл"}:
+        if _parse_switch(action) is False:
             self.automod_chats.discard(chat_id)
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, list(self.automod_chats))
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod выключен</b> для этого чата.")
@@ -30118,15 +30600,16 @@ class CommandsAutoMixin:
         state_arg = args[0].lower()
         target_chat_id = None
         action = None
+        words = {True: "on", False: "off"}
         if len(args) == 1:
-            if state_arg in ("on", "off"):
+            if _parse_switch(state_arg) is not None:
                 target_chat_id = chat_id
-                action = state_arg
+                action = words[_parse_switch(state_arg)]
         elif len(args) == 2:
             try:
                 entity = await self.client.get_entity(args[0])
                 target_chat_id = entity.id
-                action = args[1].lower()
+                action = words.get(_parse_switch(args[1]))
             except Exception:
                 await self._ui_answer(message, self.strings["gauto_chat_not_found"].format(utils.escape_html(args[0])))
                 return
@@ -30157,11 +30640,6 @@ class CommandsAutoMixin:
                 await self._ui_answer(message, self.strings["gauto_state_updated"].format(f"<code>{target_chat_id}</code>", self.strings["gauto_disabled"]))
         else:
             await self._ui_answer(message, self.strings["auto_mode_usage"])
-
-    async def gchance(self, message: Message):
-        args_raw = utils.get_args_raw(message).strip()
-        return await self._gauto_chance_command(message, args_raw)
-
 
 
 
@@ -30815,6 +31293,7 @@ from ..base import (
     PDF_AVAILABLE,
     PW_AVAILABLE,
     ProxyConnector,
+    _parse_switch,
     _scrub_secrets,
     genai,
     types,
@@ -31075,10 +31554,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("thinking_preview", True) else "off"
             return await self._ui_answer(message, f"👁 <b>gpreview:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["thinking_preview"] = True
             return await self._ui_answer(message, "👁 <b>gpreview:</b> thinking-preview <b>включён</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["thinking_preview"] = False
             return await self._ui_answer(message, "👁 <b>gpreview:</b> thinking-preview <b>выключен</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg preview on|off</code>")
@@ -31088,10 +31567,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("show_agent_log", True) else "off"
             return await self._ui_answer(message, f"📋 <b>glog:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["show_agent_log"] = True
             return await self._ui_answer(message, "📋 <b>glog:</b> Agent Log <b>включён</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["show_agent_log"] = False
             return await self._ui_answer(message, "📋 <b>glog:</b> Agent Log <b>выключен</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg log on|off</code>")
@@ -31101,10 +31580,10 @@ class CommandsDiagnosticsMixin:
         if not args or args == "status":
             state = "on" if self.config.get("show_agent_commands", False) else "off"
             return await self._ui_answer(message, f"🖥 <b>gcmdlog:</b> <code>{state}</code>")
-        if args in {"on", "1", "true", "вкл"}:
+        if _parse_switch(args) is True:
             self.config["show_agent_commands"] = True
             return await self._ui_answer(message, "🖥 <b>gcmdlog:</b> shell-команды <b>включены</b>.")
-        if args in {"off", "0", "false", "выкл"}:
+        if _parse_switch(args) is False:
             self.config["show_agent_commands"] = False
             return await self._ui_answer(message, "🖥 <b>gcmdlog:</b> shell-команды <b>выключены</b>.")
         await self._ui_answer(message, "⚠️ Использование: <code>.gcfg cmdlog on|off</code>")
@@ -31167,6 +31646,7 @@ class CommandsEmojiPacksMixin:
             for ent in getattr(reply, "entities", None) or []:
                 if hasattr(ent, "document_id") and ent.document_id:
                     doc_ids_to_fetch.add(ent.document_id)
+            doc_ids_to_fetch.update(doc_id for _alt, doc_id in self._custom_emoji_fragments(reply))
             media = getattr(reply, "media", None)
             doc = getattr(media, "document", None) or getattr(reply, "document", None)
             if doc:
@@ -31701,8 +32181,8 @@ class CommandsEmojiPacksMixin:
         '        args_raw = " ".join(kept).strip()\n'
         '        if not args_raw:\n'
         '            reply = await message.get_reply_message()\n'
-        '            if reply and reply.text:\n'
-        '                args_raw = reply.text\n'
+        '            if reply and reply.raw_text:\n'
+        '                args_raw = reply.raw_text\n'
         '        if not args_raw:\n'
         '            return await self._ui_answer(message, "⚠️ <i>Введите текст запроса или ответьте на сообщение.</i>")\n'
         '\n'
@@ -31822,7 +32302,10 @@ class CommandsEmojiPacksMixin:
         '                    media_messages = [reply]\n'
         '            else:\n'
         '                media_messages = [reply]\n'
-        '            for m in media_messages:\n'
+        '            attachments = []\n'
+        '            for item in media_messages:\n'
+        '                attachments.extend(await self._message_attachments(item))\n'
+        '            for m in attachments[:self._RICH_MEDIA_MAX]:\n'
         '                if m.photo or (m.document and m.document.mime_type.startswith("image/")):\n'
         '                    b = await self.client.download_media(m, bytes)\n'
         '                    if b:\n'
@@ -31968,14 +32451,19 @@ from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from typing import Optional
 from gnx import paths as gnx_paths
+from gnx import tool_help
+from gnx import tool_review
 from gnx.bridge.catalog import (
     BRIDGE_ACTION_METADATA,
-    BRIDGE_ACTION_SCHEMAS,
     BRIDGE_DISABLED_ACTIONS,
-    BRIDGE_PARAMETER_SCHEMAS,
-    CODEX_TG_ACTION_ALIASES,
 )
 from ..base import _default_mcp_ipc_socket_path, _reported, logger
+
+
+def _one_line(text, room: int = 500) -> str:
+    flat = " ".join(str(text or "").split())
+    flat = flat if len(flat) <= room else f"{flat[:room]}..."
+    return nexus_mcp_tools.mark_invisible(flat)
 
 
 class CommandsMcpMixin:
@@ -31997,6 +32485,31 @@ class CommandsMcpMixin:
             if t.get("name", "").lower() == k or str(t.get("code_sha256") or "").lower().startswith(k):
                 return t
         return mgr.get_tool(key)
+
+    async def _gmcp_send_for_review(self, tool: dict) -> None:
+        filename, content = tool_review.full_content(tool)
+        buf = io.BytesIO(content.encode("utf-8"))
+        buf.name = filename
+        await self.client.send_file(
+            "me",
+            buf,
+            caption=self._apply_ui_theme_text(
+                f"📄 <b>Весь код тула</b> <code>{utils.escape_html(tool['name'])}</code> <b>перед одобрением.</b>\n"
+                f"SHA-256: <code>{tool['code_sha256'][:12]}</code>",
+                promote_leading=True,
+            ),
+        )
+        self.custom_mcp.mark_reviewed(tool["name"], tool["code_sha256"])
+
+    async def _gmcp_confirm_card(self, message, tool: dict, notice: str) -> None:
+        command = utils.escape_html(f"{self._safe_cmd_prefix()}gmcp approve {tool['name']}")
+        text, btns = self._gmcp_custom_detail_view(
+            tool, page=1, notice=f"{notice} Прочитайте код и нажмите «Одобрить и включить» (или <code>{command}</code>).")
+        form = await self._panel_form(text=text, message=message, reply_markup=btns)
+        if form:
+            self._store_inline_form_ref(form, refs_attr="_gmcp_form_refs")
+        else:
+            await self._ui_answer(message, text)
 
     def _agy_bridge_profiles(self) -> tuple:
         pool = getattr(self, "agy_pool", None)
@@ -32054,7 +32567,7 @@ class CommandsMcpMixin:
             lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
         lines.append(
             "\n<i>Команды:</i> <code>.gmcp add</code> · <code>.gmcp edit</code> · <code>.gmcp approve</code> · "
-            "<code>.gmcp export [имя|custom|all]</code> · <code>.gmcp import</code>"
+            "<code>.gmcp export [имя]</code> · <code>.gmcp import</code>"
         )
         custom_label = f"🧩 Модульные ({len(custom_tools)})" + (f" ⚠️{pending_cnt}" if pending_cnt else "")
         btns = [
@@ -32062,7 +32575,10 @@ class CommandsMcpMixin:
                 {"text": custom_label, "data": "gemini:gmcp_clist:1"},
                 {"text": f"🧰 Встроенные ({builtin_allowed})", "data": "gemini:gmcp_blist:1"},
             ],
-            [{"text": f"🛠 Навыки ИИ ({len(skills)})", "data": "gemini:gmcp_skills"}],
+            [
+                {"text": f"🔨 Навыки ИИ ({len(skills)})", "data": "gemini:gmcp_skills"},
+                {"text": "❓ Как сделать тул", "data": "gemini:gmcp_help:1"},
+            ],
             [
                 {"text": "📦 Экспорт модульных", "data": "gemini:gmcp_expcustom"},
                 {"text": "⚡ Настроить MCP", "data": "gemini:gmcp_setup"},
@@ -32073,6 +32589,20 @@ class CommandsMcpMixin:
             ],
         ]
         return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+
+    def _gmcp_help_view(self, page: int = 1) -> tuple:
+        pages = tool_help.pages(self._safe_cmd_prefix())
+        page = max(1, min(int(page or 1), len(pages)))
+        nav = [{"text": f"{page}/{len(pages)}", "data": "gemini:noop"}]
+        if page > 1:
+            nav.insert(0, {"text": "◀️", "data": f"gemini:gmcp_help:{page - 1}"})
+        if page < len(pages):
+            nav.append({"text": "▶️", "data": f"gemini:gmcp_help:{page + 1}"})
+        btns = [nav, [
+            {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
+            {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
+        ]]
+        return self._apply_ui_theme_text(pages[page - 1], promote_leading=True), self._theme_buttons(btns)
 
     def _gmcp_custom_list_view(self, page: int = 1, notice: str = "") -> tuple:
         mgr = getattr(self, "custom_mcp", None)
@@ -32085,13 +32615,15 @@ class CommandsMcpMixin:
         if not tools:
             lines = [
                 f"{self._ui_icon('tools', '🧩')} <b>Модульные MCP-тулы</b>\n",
-                "<i>Пока нет пользовательских тулов.</i>",
+                "<i>Пока нет пользовательских тулов.</i> Кнопка «❓ Как сделать тул» - готовые примеры.",
                 "• Создать: <code>.gmcp add имя | http|python|telethon|shell|macro | описание | код/URL</code>",
                 "• Импортировать: <code>.gmcp import</code> <i>(реплаем на .json; чужие тулы требуют ручного одобрения)</i>",
             ]
             if notice:
                 lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
             return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons([[
+                {"text": "❓ Как сделать тул", "data": "gemini:gmcp_help:1"},
+            ], [
                 {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
                 {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
             ]])
@@ -32115,7 +32647,7 @@ class CommandsMcpMixin:
             badge = nexus_mcp_tools.risk_badge(t.get("kind", ""))
             lines.append(
                 f"{st} <b>#{idx}</b> <code>{utils.escape_html(t['name'])}</code> [{badge}] · <i>{st_txt}</i>\n"
-                f"   └ {utils.escape_html(t.get('description', '')[:80])}"
+                f"   └ {utils.escape_html(_one_line(t.get('description'), 80))}"
             )
             sha12 = str(t.get("code_sha256") or "")[:12]
             row.append({"text": f"{st} {t['name'][:16]}", "data": f"gemini:gmcp_cview:{sha12}:{page}"})
@@ -32157,25 +32689,37 @@ class CommandsMcpMixin:
         else:
             status_str = "✕ <b>Одобрен, но выключен</b>"
 
-        preview = utils.escape_html(mgr.render_code_preview(tool, max_len=1300))
+        preview = utils.escape_html(mgr.render_code_preview(tool, max_len=nexus_mcp_tools.PREVIEW_LIMIT))
+        complete = mgr.preview_is_complete(tool)
+        seen = complete or mgr.is_reviewed(tool)
         props = list((tool.get("inputSchema") or {}).get("properties", {}).keys())
         lines = [
             f"🧩 <b>Модульный тул:</b> <code>{utils.escape_html(tool['name'])}</code>",
             f"• <b>Статус:</b> {status_str}",
             f"• <b>Тип:</b> {nexus_mcp_tools.risk_badge(tool.get('kind'))} · <b>SHA256:</b> <code>{sha12}</code>",
-            f"• <b>Описание:</b> {utils.escape_html(tool.get('description', ''))}",
-            f"• <b>Аргументы:</b> <code>{', '.join(props) or 'нет'}</code>",
+            f"• <b>Описание:</b> {utils.escape_html(_one_line(tool.get('description')))}",
+            f"• <b>Аргументы:</b> <code>{utils.escape_html(_one_line(', '.join(props), 200)) or 'нет'}</code>",
             f"\n<b>Содержимое / Код:</b>\n<pre>{preview}</pre>",
         ]
+        if not complete:
+            total = len(mgr.render_code_preview(tool, max_len=10**9))
+            after = ""
+            if not verified:
+                after = " Файл с полным кодом уже в Избранном." if seen else " Одобрить можно после того, как получите весь код файлом."
+            lines.append(f"⚠️ <b>Это только начало: всего {total} символов.</b>{after}")
+        report = utils.escape_html("\n".join(tool_review.inspect_tool(tool)))
+        lines.append(f"\n<b>Что он трогает:</b>\n<blockquote expandable>{report}</blockquote>")
         if notice:
             lines.append(f"\nℹ️ {notice}")
+        if not verified:
+            lines.append("\n⚠️ <b>Если этот тул сделали не вы, или вам его дали и сказали загрузить - проверьте, "
+                         "точно ли он безопасен.</b>")
 
         btns = []
         if not verified:
-            btns.append([
-                {"text": "✓ Одобрить и включить", "data": f"gemini:gmcp_approve:{sha12}:{page}"},
-                {"text": "🗑 Отклонить / удалить", "data": f"gemini:gmcp_del:{sha12}:{page}"},
-            ])
+            btns.append([{"text": "📄 Весь код файлом", "data": f"gemini:gmcp_cfile:{sha12}:{page}"}])
+            row = [{"text": "✓ Одобрить и включить", "data": f"gemini:gmcp_approve:{sha12}:{page}"}] if seen else []
+            btns.append(row + [{"text": "🗑 Отклонить / удалить", "data": f"gemini:gmcp_del:{sha12}:{page}"}])
         else:
             btns.append([
                 {"text": "✕ Выключить" if enabled else "✓ Включить", "data": f"gemini:gmcp_toggle:{sha12}:{page}"},
@@ -32257,6 +32801,14 @@ class CommandsMcpMixin:
             with contextlib.suppress(Exception):
                 await self._panel_edit(call, text, btns)
             return
+        if action == "gmcp_help":
+            with contextlib.suppress(Exception):
+                await call.answer()
+            number = parts[2] if len(parts) > 2 else ""
+            text, btns = self._gmcp_help_view(int(number) if number.isdigit() else 1)
+            with contextlib.suppress(Exception):
+                await self._panel_edit(call, text, btns)
+            return
         if action == "gmcp_refresh":
             with contextlib.suppress(Exception):
                 await call.answer("🔄 Обновлено")
@@ -32296,12 +32848,33 @@ class CommandsMcpMixin:
             tool = self._find_custom_tool_by_sha_or_name(key)
             if not tool or not str(tool.get("code_sha256") or "").startswith(key):
                 return await call.answer("⚠️ Код тула изменился или тул удалён!", show_alert=True)
-            approved = mgr.approve_tool(tool["name"], enable=True)
+            try:
+                approved = mgr.approve_tool(tool["name"], enable=True)
+            except PermissionError:
+                return await call.answer("⚠️ Сначала получите весь код файлом и прочитайте его", show_alert=True)
             self._sync_mcp_tools_json_files()
             text, btns = self._gmcp_custom_detail_view(approved, page=page, notice="Тул одобрен владельцем, SHA-256 зафиксирован и добавлен в MCP.")
             await self._panel_edit(call, text, btns)
             with contextlib.suppress(Exception):
                 await call.answer("✅ Одобрено и включено")
+            return
+        if action == "gmcp_cfile":
+            key = parts[2] if len(parts) > 2 else ""
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
+            tool = self._find_custom_tool_by_sha_or_name(key)
+            if not tool or not str(tool.get("code_sha256") or "").startswith(key):
+                return await call.answer("⚠️ Код тула изменился или тул удалён!", show_alert=True)
+            try:
+                await self._gmcp_send_for_review(tool)
+            except Exception as exc:
+                logger.warning("The code of tool %s could not be sent for review: %s", tool["name"], exc)
+                return await call.answer("🚫 Файл не отправился, подробности в логах", show_alert=True)
+            text, btns = self._gmcp_custom_detail_view(
+                mgr.get_tool(tool["name"]), page=page,
+                notice="Файл с полным кодом отправлен в Избранное. Прочитайте его перед одобрением.")
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer("📄 Отправлено в Избранное")
             return
         if action == "gmcp_toggle":
             key = parts[2] if len(parts) > 2 else ""
@@ -32424,7 +32997,7 @@ class CommandsMcpMixin:
 
     @loader.command()
     async def gmcp(self, message: Message):
-        """[setup/add/edit/approve/toggle/del/export/tools/import/file/cfg] - управление MCP-сервером и модульными тулами."""
+        """[help/setup/add/edit/approve/toggle/del/export/import/file/cfg] - управление MCP-сервером и модульными тулами."""
         args_raw = (utils.get_args_raw(message) or "").strip()
         if not args_raw or args_raw.lower() in {"status", "panel"}:
             text, btns = self._gmcp_home_view()
@@ -32445,7 +33018,14 @@ class CommandsMcpMixin:
         tools_json_path = str(gnx_paths.mcp_tools_json_file())
         mgr = getattr(self, "custom_mcp", None)
 
-        if sub in ("setup", "install", "deploy"):
+        if sub in ("help", "howto"):
+            text, btns = self._gmcp_help_view()
+            form = await self._panel_form(text=text, message=message, reply_markup=btns)
+            if form:
+                self._store_inline_form_ref(form, refs_attr="_gmcp_form_refs")
+            else:
+                await self._ui_answer(message, text)
+        elif sub in ("setup", "install", "deploy"):
             try:
                 self._gmcp_perform_setup_sync_note()
             except Exception as e:
@@ -32461,54 +33041,40 @@ class CommandsMcpMixin:
                 f"• Сокет: <code>{utils.escape_html(sock_path)}</code>"
             )
 
-        elif sub in ("tools", "catalog", "export"):
+        elif sub == "export":
             target = rest.strip()
             chat_id = utils.get_chat_id(message)
-            if target and target.lower() not in {"all", "full"}:
-                if target.lower() == "custom":
-                    if not mgr or not mgr.list_tools():
-                        return await self._ui_answer(message, "ℹ️ Пока нет модульных кастомных тулов для экспорта.")
-                    bundle = mgr.export_custom_bundle()
-                    file_buf = io.BytesIO(json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8"))
-                    file_buf.name = f"mcp_custom_tools_{int(time.time())}.json"
-                    return await self.client.send_file(
-                        chat_id,
-                        file_buf,
-                        caption=self._apply_ui_theme_text(
-                            f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
-                            promote_leading=True,
-                        ),
-                        reply_to=message.id,
-                    )
-                if mgr:
-                    single = mgr.export_single_tool(target)
-                    if single:
-                        file_buf = io.BytesIO(json.dumps(single, ensure_ascii=False, indent=2).encode("utf-8"))
-                        file_buf.name = f"mcp_tool_{single['name']}.json"
-                        return await self.client.send_file(
-                            chat_id,
-                            file_buf,
-                            caption=self._apply_ui_theme_text(
-                                f"📤 <b>Экспорт модульного тула:</b> <code>{utils.escape_html(single['name'])}</code>\n"
-                                f"• Тип: {nexus_mcp_tools.risk_badge(single['kind'])}\n"
-                                f"<i>Импорт у другого пользователя потребует ручного одобрения.</i>",
-                                promote_leading=True,
-                            ),
-                            reply_to=message.id,
-                        )
+            if target.lower() in {"", "all", "full", "custom"}:
+                if not mgr or not mgr.list_tools():
+                    return await self._ui_answer(message, "ℹ️ Пока нет модульных тулов для экспорта.")
+                bundle = mgr.export_custom_bundle()
+                file_buf = io.BytesIO(json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8"))
+                file_buf.name = f"mcp_custom_tools_{int(time.time())}.json"
+                return await self.client.send_file(
+                    chat_id,
+                    file_buf,
+                    caption=self._apply_ui_theme_text(
+                        f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
+                        promote_leading=True,
+                    ),
+                    reply_to=message.id,
+                )
+            single = mgr.export_single_tool(target) if mgr else None
+            if not single:
                 return await self._ui_answer(message, f"🚫 Модульный тул <code>{utils.escape_html(target)}</code> не найден.")
-
-            catalog = self._export_mcp_tools_json()
-            data_bytes = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")
-            file_buf = io.BytesIO(data_bytes)
-            file_buf.name = f"telegram_mcp_tools_{int(time.time())}.json"
-            caption = self._apply_ui_theme_text(
-                f"🧰 <b>Каталог всех {catalog['total_tools']} MCP-инструментов</b>\n\n"
-                f"• Режим доступа: <code>{catalog['bridge_mode']}</code>\n"
-                "<i>Для экспорта одного модульного тула используйте</i> <code>.gmcp export &lt;имя&gt;</code><i>.</i>",
-                promote_leading=True,
+            file_buf = io.BytesIO(json.dumps(single, ensure_ascii=False, indent=2).encode("utf-8"))
+            file_buf.name = f"mcp_tool_{single['name']}.json"
+            return await self.client.send_file(
+                chat_id,
+                file_buf,
+                caption=self._apply_ui_theme_text(
+                    f"📤 <b>Экспорт модульного тула:</b> <code>{utils.escape_html(single['name'])}</code>\n"
+                    f"• Тип: {nexus_mcp_tools.risk_badge(single['kind'])}\n"
+                    f"<i>Импорт у другого пользователя потребует ручного одобрения.</i>",
+                    promote_leading=True,
+                ),
+                reply_to=message.id,
             )
-            return await self.client.send_file(chat_id, file_buf, caption=caption, reply_to=message.id)
 
         elif sub in ("add", "new", "create"):
             if not mgr:
@@ -32519,7 +33085,8 @@ class CommandsMcpMixin:
                     "ℹ️ <b>Создать модульный MCP-тул:</b>\n"
                     "<code>.gmcp add &lt;имя&gt; | &lt;http|python|telethon|shell|macro&gt; | &lt;описание&gt; | &lt;URL/код/команда&gt;</code>\n\n"
                     "Пример (HTTP): <code>.gmcp add weather_api | http | Погода по городу | https://wttr.in/{query}?format=3</code>\n"
-                    "Пример (Python): <code>.gmcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>"
+                    "Пример (Python): <code>.gmcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>\n\n"
+                    "Тул сохранится выключенным и включится после кнопки «Одобрить и включить»."
                 )
             segs = [s.strip() for s in rest.split("|", 3)]
             if len(segs) < 4:
@@ -32541,16 +33108,15 @@ class CommandsMcpMixin:
             else:
                 return await self._ui_answer(message, "⚠️ Тип должен быть одним из: <code>http</code>, <code>python</code>, <code>telethon</code>, <code>shell</code>, <code>macro</code>.")
             try:
-                saved = mgr.create_or_update_local_tool(t_name, t_kind, t_desc, handler, auto_approve=True)
+                replaced = mgr.get_tool(nexus_mcp_tools.sanitize_tool_name(t_name))
+                saved = mgr.create_or_update_local_tool(t_name, t_kind, t_desc, handler, auto_approve=False)
                 self._sync_mcp_tools_json_files()
-                return await self._ui_answer(
-                    message,
-                    f"✅ <b>Модульный тул создан и включён:</b> <code>{utils.escape_html(saved['name'])}</code>\n"
-                    f"• Тип: {nexus_mcp_tools.risk_badge(saved['kind'])}\n"
-                    f"• Поделиться файлом: <code>.gmcp export {utils.escape_html(saved['name'])}</code>",
-                )
             except Exception as exc:
                 return await self._ui_answer(message, f"🚫 Ошибка создания: {utils.escape_html(str(exc))}")
+            notice = "Тул сохранён выключенным."
+            if replaced:
+                notice += " Прежний тул с этим именем заменён."
+            return await self._gmcp_confirm_card(message, saved, notice)
 
         elif sub in ("edit", "set"):
             if not mgr or not rest:
@@ -32588,10 +33154,14 @@ class CommandsMcpMixin:
                     return await self._ui_answer(message, f"🚫 Неверный JSON для schema: {utils.escape_html(str(exc))}")
             else:
                 return await self._ui_answer(message, "⚠️ Доступные поля: <code>desc</code>, <code>code</code>, <code>url</code>, <code>method</code>, <code>command</code>, <code>effect</code>, <code>schema</code>.")
+            changed = nexus_mcp_tools.compute_handler_sha256(tool["kind"], handler) != tool["code_sha256"]
             saved = mgr.create_or_update_local_tool(
-                tool["name"], tool["kind"], desc, handler, input_schema=schema, effect=effect, auto_approve=bool(tool.get("approved"))
+                tool["name"], tool["kind"], desc, handler, input_schema=schema, effect=effect,
+                auto_approve=bool(tool.get("approved")) and not changed, enabled=bool(tool.get("enabled")),
             )
             self._sync_mcp_tools_json_files()
+            if changed:
+                return await self._gmcp_confirm_card(message, saved, "Код изменён, тул выключен до вашего подтверждения.")
             return await self._ui_answer(
                 message,
                 f"✅ <b>Модульный тул обновлён:</b> <code>{utils.escape_html(saved['name'])}</code> (SHA: <code>{saved['code_sha256'][:12]}</code>)"
@@ -32600,9 +33170,23 @@ class CommandsMcpMixin:
         elif sub in ("approve", "confirm", "verify"):
             if not mgr or not rest:
                 return await self._ui_answer(message, "ℹ️ Укажите имя или номер тула: <code>.gmcp approve &lt;имя|№&gt;</code>")
-            approved = mgr.approve_tool(rest, enable=True)
-            if not approved:
+            tool = mgr.get_tool(rest)
+            if not tool:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
+            if not (tool["verified"] or mgr.is_reviewed(tool)):
+                try:
+                    await self._gmcp_send_for_review(tool)
+                except Exception as exc:
+                    return await self._ui_answer(message, f"🚫 Код не отправился: {utils.escape_html(str(exc))}")
+                name = utils.escape_html(tool["name"])
+                report = utils.escape_html("\n".join(tool_review.inspect_tool(tool)))
+                return await self._ui_answer(
+                    message,
+                    f"📄 <b>Сначала посмотрите код:</b> файл с <code>{name}</code> отправлен в Избранное.\n"
+                    f"<blockquote expandable>{report}</blockquote>\n"
+                    f"Если всё в порядке, повторите <code>.gmcp approve {name}</code>.",
+                )
+            approved = mgr.approve_tool(tool["name"], enable=True)
             self._sync_mcp_tools_json_files()
             return await self._ui_answer(
                 message,
@@ -32640,7 +33224,7 @@ class CommandsMcpMixin:
             return await self._ui_answer(message, f"🗑 Модульный тул <code>{utils.escape_html(removed['name'])}</code> удалён.")
 
         elif sub in ("import", "load", "apply"):
-            reply = await message.get_reply_message()
+            reply = await self._rich_file_reply(await message.get_reply_message())
             raw_json = ""
             if reply and reply.media:
                 try:
@@ -32648,8 +33232,8 @@ class CommandsMcpMixin:
                     raw_json = content_bytes.decode("utf-8-sig") if content_bytes else ""
                 except Exception as exc:
                     return await self._ui_answer(message, f"🚫 Ошибка скачивания файла: {utils.escape_html(str(exc))}")
-            elif reply and reply.text:
-                raw_json = reply.text
+            elif reply and reply.raw_text:
+                raw_json = reply.raw_text
             elif rest:
                 raw_json = rest
 
@@ -32660,7 +33244,7 @@ class CommandsMcpMixin:
             if not raw_json:
                 return await self._ui_answer(
                     message,
-                    "ℹ️ <b>Ответьте на .json файл модульного тула или каталога MCP командой:</b> <code>.gmcp import</code>"
+                    "ℹ️ <b>Ответьте на .json файл модульного тула командой:</b> <code>.gmcp import</code>"
                 )
             try:
                 cat = json.loads(raw_json)
@@ -32708,22 +33292,13 @@ class CommandsMcpMixin:
                     await self._ui_answer(message, text)
                 return
 
-            if not isinstance(cat, dict) or "tools" not in cat:
-                return await self._ui_answer(message, "🚫 Некорректный формат JSON-каталога MCP.")
-            BRIDGE_PARAMETER_SCHEMAS.update(cat.get("parameter_schemas") or {})
-            BRIDGE_ACTION_SCHEMAS.update(cat.get("action_schemas") or {})
-            for k, v in (cat.get("action_metadata") or {}).items():
-                if k in type(self)._CODEX_TG_ACTION_DISPATCH:
-                    BRIDGE_ACTION_METADATA[k] = v
-            CODEX_TG_ACTION_ALIASES.update(cat.get("action_aliases") or {})
-            if hasattr(self, "_bridge_specs_cache"):
-                del self._bridge_specs_cache
-            synced = self._sync_mcp_tools_json_files()
-            return await self._ui_answer(
-                message,
-                "✅ <b>Системный каталог MCP аккуратно объединён (без потери тулов ядра)!</b>\n"
-                f"• Активных тулов: <code>{synced.get('total_tools', 0)}</code>"
-            )
+            if isinstance(cat, dict) and ({"action_metadata", "parameter_schemas", "tools"} & set(cat)):
+                return await self._ui_answer(
+                    message,
+                    "ℹ️ Это каталог встроенных действий. Мост встроен в модуль, поэтому каталог не импортируется: "
+                    "принимаются только ваши тулы.",
+                )
+            return await self._ui_answer(message, "🚫 В этом JSON нет тула. Примеры: <code>.gmcp help</code>")
 
         elif sub in ("file", "get", "send"):
             if not await asyncio.to_thread(os.path.exists, server_path):
@@ -33042,7 +33617,7 @@ class CommandsMemoryMixin:
                  await message.delete()
 
     async def gmemimport(self, message: Message, raw_args: str = None):
-        reply = await message.get_reply_message()
+        reply = await self._rich_file_reply(await message.get_reply_message())
         if not reply or not reply.document:
             return await self._ui_answer(message, "Ответьте на json-файл с памятью.")
         args = (raw_args if raw_args is not None else utils.get_args_raw(message)).lower().strip()
@@ -33547,7 +34122,7 @@ from heroku import loader, utils
 from herokutl.errors.rpcerrorlist import ChannelPrivateError, ChatAdminRequiredError, UserNotParticipantError
 from herokutl.tl.types import Message
 from herokutl.utils import get_display_name
-from ..base import DB_PRESETS_KEY, GOOGLE_AVAILABLE, genai, types
+from ..base import DB_PRESETS_KEY, GOOGLE_AVAILABLE, _parse_switch, genai, types
 
 
 class CommandsPromptsMixin:
@@ -33574,10 +34149,9 @@ class CommandsPromptsMixin:
             return await self.gmemexport(message, rest)
         if sub in {"import", "load"}:
             return await self.gmemimport(message, rest)
-        if sub in {"on", "enable"}:
-            return await self.gmemon(message, rest)
-        if sub in {"off", "disable"}:
-            return await self.gmemoff(message, rest)
+        switch = _parse_switch(sub)
+        if switch is not None:
+            return await (self.gmemon if switch else self.gmemoff)(message, rest)
         if sub in {"chats", "list"}:
             return await self.gmemchats(message, rest)
         if sub in {"notes", "note", "заметки", "заметка"}:
@@ -33699,8 +34273,9 @@ class CommandsPromptsMixin:
         if action == "save":
             if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gpresets save [Имя] текст</code>")
             reply = await message.get_reply_message()
+            original, reply = reply, await self._rich_file_reply(reply)
             if not content and reply:
-                if reply.text: content = reply.text
+                if reply.raw_text and (reply is original or self._rich_plain_text(original).strip()): content = reply.raw_text
                 elif reply.file:
                     try: content = (await self.client.download_file(reply.media, bytes)).decode("utf-8", errors="ignore")
                     except Exception: pass
@@ -33731,7 +34306,7 @@ class CommandsPromptsMixin:
     async def gprompt(self, message: Message):
         """<текст / пресет / -c / show> - установить системный промпт; show - показать его целиком."""
         args = utils.get_args_raw(message)
-        reply = await message.get_reply_message()
+        reply = await self._rich_file_reply(await message.get_reply_message())
         if args == "-c":
             self.config["system_instruction"] = ""
             return await self._ui_answer(message, self.strings["gprompt_cleared"])
@@ -34030,7 +34605,7 @@ class CommandsProvidersMixin:
         'from heroku.inline.types import InlineCall\n'
         'from herokutl.tl.types import Message\n'
         'from gnx.providers import orchestrator as gnx_orchestrator\n'
-        'from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, logger\n'
+        'from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, logger\n'
         '\n'
         '\n'
         'class CommandsSettingsMixin:\n'
@@ -34414,10 +34989,10 @@ class CommandsProvidersMixin:
         '                self.strings["gtools_usage"],\n'
         '            ]\n'
         '            return await self._ui_answer(message, "\\n".join(rows))\n'
-        '        if len(args) != 2 or args[0] not in key_map or args[1] not in {"on", "off", "true", "false", "1", "0"}:\n'
+        '        enabled = _parse_switch(args[1]) if len(args) == 2 else None\n'
+        '        if enabled is None or args[0] not in key_map:\n'
         '            return await self._ui_answer(message, self.strings["gtools_usage"])\n'
         '        cfg_key = key_map[args[0]]\n'
-        '        enabled = args[1] in {"on", "true", "1"}\n'
         '        self.config[cfg_key] = enabled\n'
         '        await self._ui_answer(\n'
         '            message,\n'
@@ -34581,7 +35156,7 @@ class CommandsSkillsMixin:
 
         btns.append([
             {"text": "📦 Экспорт всех", "data": "gemini:gskills_expall"},
-            {"text": "🔄", "data": f"gemini:gskills_page:{page}"},
+            {"text": "🔄 Обновить", "data": f"gemini:gskills_page:{page}"},
             {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
         ])
         btns.append([{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}])
@@ -34907,7 +35482,7 @@ class CommandsSkillsMixin:
         elif action in ("import", "load", "restore"):
             apply_bridge = "--bridge" in rest.split()
             clean_rest = " ".join(t for t in rest.split() if t != "--bridge").strip()
-            reply = await message.get_reply_message()
+            reply = await self._rich_file_reply(await message.get_reply_message())
             raw_text = None
             fname = ""
             if reply and reply.file:
@@ -34918,8 +35493,8 @@ class CommandsSkillsMixin:
                         raw_text = file_bytes.decode("utf-8")
                 except Exception as e:
                     return await self._ui_answer(message, f"🚫 Ошибка скачивания файла: {utils.escape_html(str(e))}")
-            elif reply and reply.text:
-                raw_text = reply.text
+            elif reply and reply.raw_text:
+                raw_text = reply.raw_text
             elif clean_rest:
                 raw_text = clean_rest
 
@@ -35200,9 +35775,10 @@ class CommandsStopAnswerMixin:
         if entry is not None and status_msg is not None:
             entry["status_msg"] = status_msg
 
-    @staticmethod
-    def _gans_has_media(msg) -> bool:
-        return bool(msg is not None and (getattr(msg, "media", None) or getattr(msg, "sticker", None)))
+    @classmethod
+    def _gans_has_media(cls, msg) -> bool:
+        return bool(msg is not None and (getattr(msg, "media", None) or getattr(msg, "sticker", None)
+                                         or cls._rich_has_media(msg)))
 
     async def _gans_album(self, msg) -> list:
         gid = getattr(msg, "grouped_id", None)
@@ -35245,8 +35821,10 @@ class CommandsStopAnswerMixin:
                 os.close(dfd)
 
     async def _gans_save_files(self, media_messages, chat_id) -> list:
-        out = []
-        candidates = [(m, self._gans_file_kind(m)) for m in media_messages]
+        out, attachments = [], []
+        for item in media_messages:
+            attachments.extend((await self._message_attachments(item))[:self._RICH_MEDIA_MAX])
+        candidates = [(m, self._gans_file_kind(m)) for m in attachments]
         candidates = [(m, k) for m, k in candidates if k]
         if not candidates:
             return out
@@ -35254,7 +35832,8 @@ class CommandsStopAnswerMixin:
         workspace = await utils.run_sync(self._get_chat_workspace, chat_id, "gemini")
         directory = os.path.join(workspace, "gans-media")
         await utils.run_sync(self._gans_prune_files, directory, workspace)
-        for msg, kind in candidates:
+        used_names = set()
+        for number, (msg, kind) in enumerate(candidates, 1):
             file_info = getattr(msg, "file", None)
             size = int(getattr(file_info, "size", None) or getattr(getattr(msg, "document", None), "size", 0) or 0)
             if size > max_bytes:
@@ -35264,6 +35843,9 @@ class CommandsStopAnswerMixin:
             if ext and not name.lower().endswith(ext.lower()):
                 name += ext
             fname = f"{int(time.time())}_{getattr(msg, 'id', 0)}_{name}"
+            if fname in used_names:
+                fname = f"{number}_{fname}"
+            used_names.add(fname)
             try:
                 saved, saved_size = await self._download_into_workspace(msg, directory, fname, workspace)
             except Exception as exc:
@@ -35297,6 +35879,9 @@ class CommandsStopAnswerMixin:
             elif mime.startswith("video/"):
                 images.extend(await self._gans_keyframes(blob.data))
         note_lines.extend(str(w) for w in warnings or ())
+        if len(images) > self._GANS_MAX_IMAGES:
+            note_lines.insert(0, f"[Показаны первые {self._GANS_MAX_IMAGES} картинок, ещё "
+                                 f"{len(images) - self._GANS_MAX_IMAGES} не показаны]")
         media_source = message if self._gans_has_media(message) else (reply if self._gans_has_media(reply) else None)
         files = []
         if media_source is not None:
@@ -35423,7 +36008,7 @@ from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx import paths as gnx_paths
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import _scrub_secrets, _spawn
+from ..base import _parse_switch, _scrub_secrets, _spawn
 
 
 class CommandsSubscriptionsMixin:
@@ -35594,7 +36179,7 @@ class CommandsSubscriptionsMixin:
         if sub == "add":
             raw_payload = rest
             if not raw_payload and message.is_reply:
-                reply = await message.get_reply_message()
+                reply = await self._rich_file_reply(await message.get_reply_message())
                 if reply and getattr(reply, "file", None):
                     data_bytes = await reply.download_media(bytes)
                     raw_payload = data_bytes.decode("utf-8", errors="replace") if data_bytes else ""
@@ -35660,9 +36245,9 @@ class CommandsSubscriptionsMixin:
 
             if sub in {"auto", "autorefresh"}:
                 val_s = rest.lower()
-                if val_s in {"on", "1", "true", "yes", "вкл"}:
+                if _parse_switch(val_s) is True:
                     new_val = agy_pool.set_auto_refresh(True)
-                elif val_s in {"off", "0", "false", "no", "выкл"}:
+                elif _parse_switch(val_s) is False:
                     new_val = agy_pool.set_auto_refresh(False)
                 elif not val_s:
                     new_val = agy_pool.set_auto_refresh()
@@ -36347,11 +36932,16 @@ from heroku import utils
 from herokutl.tl import functions as tl_functions
 from herokutl.tl.types import Message, MessageEntityCustomEmoji
 from ..base import Image, _REQUEST_CUSTOM_EMOJI, logger
+from .rich_media import rich_nodes
 
 
 class MediaEmojiFilesMixin:
     @staticmethod
     def _custom_emoji_fragments(message_obj) -> list:
+        rich = getattr(message_obj, "rich_message", None)
+        if rich is not None:
+            return [(node.alt or "", int(node.document_id)) for node in rich_nodes(rich.blocks)
+                    if type(node).__name__ == "TextCustomEmoji"]
         raw = str(getattr(message_obj, "raw_text", None) or getattr(message_obj, "message", "") or "")
         if not raw:
             return []
@@ -36708,7 +37298,8 @@ class MediaPrepareMixin:
                         final_parts.append(types.Part(inline_data=types.Blob(mime_type="image/png", data=data)))
             except Exception as e:
                 warnings.append(f"⚠️ Ошибка создания скриншота для {url}: {e}")
-        media_source = message if message.media or message.sticker else reply
+        own_media = await self._message_attachments(message)
+        media_source = message if own_media or message.sticker else reply
         media_messages = []
         async def _fetch_album(m_source):
             try:
@@ -36724,8 +37315,15 @@ class MediaPrepareMixin:
 
         if media_source and getattr(media_source, "grouped_id", None):
             media_messages = await _fetch_album(media_source)
-        elif media_source and (media_source.media or media_source.sticker):
+        elif media_source:
             media_messages = [media_source]
+        attachments = []
+        for m_obj in media_messages:
+            found = await self._message_attachments(m_obj) or ([m_obj] if m_obj.sticker else [])
+            if len(found) > self._RICH_MEDIA_MAX:
+                warnings.append(f"⚠️ В сообщении {len(found)} вложений, взяты первые {self._RICH_MEDIA_MAX}.")
+            attachments.extend(found[:self._RICH_MEDIA_MAX])
+        media_messages = attachments
         has_media = bool(media_messages)
         async def get_bytes(m_obj):
             bio = io.BytesIO()
@@ -36734,9 +37332,11 @@ class MediaPrepareMixin:
 
         processed_ids = set()
         for m_src in media_messages:
-            if m_src.id in processed_ids:
+            file_obj = getattr(m_src, "photo", None) or getattr(m_src, "document", None)
+            seen_key = (m_src.id, getattr(file_obj, "id", None))
+            if seen_key in processed_ids:
                 continue
-            processed_ids.add(m_src.id)
+            processed_ids.add(seen_key)
             if m_src.sticker and hasattr(m_src.sticker, 'mime_type') and m_src.sticker.mime_type=='application/x-tgsticker':
                 alt_text=next((attr.alt for attr in m_src.sticker.attributes if isinstance(attr, DocumentAttributeSticker)), "?")
                 strip = None
@@ -36984,6 +37584,117 @@ class MediaPrepareMixin:
         except Exception as e:
             logger.warning("ZIP extract error: %s", e)
             return "", f"⚠️ Ошибка чтения ZIP '{filename}': {e}"
+''')
+    _bundle['gnx.media.rich_media'] = (False, r'''
+import copy
+
+from herokutl.tl import functions, types
+from herokutl.tl.tlobject import TLObject
+
+from ..base import logger
+
+_RICH_MEDIA_MAX = 50
+
+
+def rich_nodes(node):
+    if isinstance(node, TLObject):
+        yield node
+        for value in vars(node).values():
+            yield from rich_nodes(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from rich_nodes(item)
+
+
+class MediaRichMediaMixin:
+
+    _RICH_MEDIA_MAX = _RICH_MEDIA_MAX
+
+    @classmethod
+    def _rich_has_media(cls, message) -> bool:
+        rich = getattr(message, "rich_message", None)
+        if rich is None or getattr(message, "media", None) is not None:
+            return False
+        return bool(getattr(rich, "part", False) or cls._rich_media_objects(rich))
+
+    @staticmethod
+    def _rich_media_objects(rich) -> list:
+        photos = {item.id: item for item in getattr(rich, "photos", None) or [] if isinstance(item, types.Photo)}
+        documents = {
+            item.id: item for item in getattr(rich, "documents", None) or []
+            if isinstance(item, types.Document)
+            and not any(isinstance(a, types.DocumentAttributeCustomEmoji) for a in item.attributes)
+        }
+        ordered = []
+        for node in rich_nodes(getattr(rich, "blocks", None) or []):
+            for field, pool in (("photo_id", photos), ("video_id", documents), ("audio_id", documents),
+                                ("document_id", documents)):
+                found = pool.pop(getattr(node, field, None), None)
+                if found is not None:
+                    ordered.append(found)
+        return ordered + list(photos.values()) + list(documents.values())
+
+    @staticmethod
+    def _rich_plain_text(message) -> str:
+        blocks = getattr(getattr(message, "rich_message", None), "blocks", None) or []
+        return "".join(node.text for node in rich_nodes(blocks) if isinstance(getattr(node, "text", None), str))
+
+    @classmethod
+    def _rich_media_views(cls, message) -> list:
+        if not cls._rich_has_media(message):
+            return []
+        views = []
+        for item in cls._rich_media_objects(message.rich_message):
+            view = copy.copy(message)
+            view.media = (types.MessageMediaPhoto(photo=item) if isinstance(item, types.Photo)
+                          else types.MessageMediaDocument(document=item))
+            view._file = None
+            views.append(view)
+        return views
+
+    async def _rich_full_message(self, message):
+        try:
+            peer = getattr(message, "input_chat", None) or message.peer_id
+            result = await self.client(functions.messages.GetRichMessageRequest(peer=peer, id=message.id))
+            for item in getattr(result, "messages", None) or []:
+                if item.id == message.id and getattr(item, "rich_message", None) is not None:
+                    full = copy.copy(message)
+                    full.rich_message = item.rich_message
+                    return full
+        except Exception as exc:
+            logger.warning("Gemini: the full rich message could not be fetched: %s", type(exc).__name__)
+        return message
+
+    async def _rich_full_messages(self, items) -> list:
+        out = []
+        for item in items or []:
+            message = item.get("message") if isinstance(item, dict) else item
+            if getattr(getattr(message, "rich_message", None), "part", False):
+                message = await self._rich_full_message(message)
+            out.append(message)
+        return out
+
+    async def _message_attachments(self, message) -> list:
+        if message is None:
+            return []
+        if getattr(message, "media", None) is not None:
+            return [message]
+        if not self._rich_has_media(message):
+            return []
+        return self._rich_media_views((await self._rich_full_messages([message]))[0])
+
+    def _rich_file_view(self, message, ext: str = "py"):
+        documents = [view for view in self._rich_media_views(message) if view.document]
+        for view in documents:
+            if str(getattr(view.file, "name", "") or "").lower().endswith(f".{ext}"):
+                return view
+        return documents[0] if documents else message
+
+    async def _rich_file_reply(self, message):
+        for view in await self._message_attachments(message):
+            if view.document:
+                return view
+        return message
 ''')
     _bundle['gnx.memory.history'] = (False, r'''
 import re
@@ -38486,7 +39197,7 @@ class MemoryThemePanelsMixin:
 
         sliced, (first, last) = self._theme_history(theme)
         if sliced:
-            where = f"📍 <b>Пары в памяти:</b> <code>{first} – {last}</code>"
+            where = f"📍 <b>Пары в памяти:</b> <code>{first} - {last}</code>"
         else:
             where = "📍 <b>Сообщения:</b> <i>уже не в истории - осталось только краткое содержание</i>"
 
@@ -42165,10 +42876,8 @@ class ProvidersGoogleRestMixin:
         started = time.time()
         poll_every = int(self.config.get("deep_research_poll_interval", 10) or 10)
         timeout = int(self.config.get("deep_research_timeout", 900) or 900)
-        last_status = ""
         while time.time() - started <= timeout:
             status = str(self._node_get(interaction, "status") or "running").lower()
-            last_status = status
             if status in {"completed", "succeeded", "done"}:
                 text, images = self._extract_deep_research_outputs(interaction)
                 return text, images, interaction_id, status
@@ -44299,7 +45008,7 @@ class ProvidersKeyScanMixin:
             provider_arg = args.split(maxsplit=1)[1] if len(args.split(maxsplit=1)) > 1 else "all"
             return await self._run_key_check_command(message, provider_arg)
         if args.startswith("-add"):
-            reply = await message.get_reply_message()
+            reply = await self._rich_file_reply(await message.get_reply_message())
             if not reply or not reply.file:
                 return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.gskey -add</code></b>")
             if reply.file.size > 2 * 1024 * 1024:
@@ -48455,22 +49164,6 @@ class HistoryDB:
             )
             self._conn.commit()
 
-    def delete_chat(self, namespace: str, chat_key: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM conversations WHERE namespace = ? AND chat_key = ?",
-                (str(namespace), str(chat_key)),
-            )
-            self._conn.commit()
-
-    def clear_namespace(self, namespace: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM conversations WHERE namespace = ?",
-                (str(namespace),),
-            )
-            self._conn.commit()
-
     def sync_chats(
         self,
         namespace: str,
@@ -48994,7 +49687,6 @@ class UiDispatchMixin:
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
                 return
-        is_premium = self._user_is_premium()
         tool_html = self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         rendered_total = self._rendered_len(text_to_send)
 
@@ -49302,17 +49994,21 @@ from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx.providers import orchestrator as gnx_orchestrator
 from gnx.ui import theme_engine as gnx_theme_engine
-from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, PRIVACY_CLI_PROVIDERS
+from ..base import (
+    DB_AUTO_MODEL_OPTIN_KEY,
+    GEMINI_THINKING_CHOICES,
+    MODEL_PROFILE_CHOICES,
+    PRIVACY_CLI_PROVIDERS,
+    _parse_switch,
+)
 
 
 class GcfgPanelsMixin:
     def _gcfg_parse_bool(self, raw: str) -> bool:
-        value = str(raw or "").strip().lower()
-        if value in {"1", "true", "on", "yes", "y", "enable"}:
-            return True
-        if value in {"0", "false", "off", "no", "n", "disable"}:
-            return False
-        raise ValueError("bool")
+        value = _parse_switch(raw)
+        if value is None:
+            raise ValueError("bool")
+        return value
 
     def _gcfg_provider_fields(self, provider: str) -> dict:
         provider = self._normalize_provider_name(provider)
@@ -49650,11 +50346,11 @@ class GcfgPanelsMixin:
                 "<b>\u2699\ufe0f gcfg</b> <i>\u0423\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u0438\u0433\u043e\u043c Gemini-\u043c\u043e\u0434\u0443\u043b\u044f.</i>",
                 self._help_block(
                     "1. \u0411\u044b\u0441\u0442\u0440\u044b\u0439 \u0441\u0442\u0430\u0440\u0442",
-                    "<code>.gcfg</code> \u2014 \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0433\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e.",
-                    "<code>.gcfg help</code> \u2014 \u043a\u0440\u0430\u0442\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0430 \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c.",
-                    "<code>.gcfg global</code> \u2014 \u043e\u0431\u0449\u0438\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.",
-                    "<code>.gcfg google</code> \u2014 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043a\u043e\u043d\u043a\u0440\u0435\u0442\u043d\u043e\u0433\u043e provайдера.",
-                    "<code>.gcfg image</code> \u2014 image-layer \u0438 image providers.",
+                    "<code>.gcfg</code> - \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0433\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e.",
+                    "<code>.gcfg help</code> - \u043a\u0440\u0430\u0442\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0430 \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c.",
+                    "<code>.gcfg global</code> - \u043e\u0431\u0449\u0438\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.",
+                    "<code>.gcfg google</code> - \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043a\u043e\u043d\u043a\u0440\u0435\u0442\u043d\u043e\u0433\u043e provайдера.",
+                    "<code>.gcfg image</code> - image-layer \u0438 image providers.",
                 ),
                 self._help_block(
                     "2. \u041a\u0430\u043a \u043c\u0435\u043d\u044f\u0442\u044c \u043f\u043e\u043b\u044f",
@@ -50468,7 +51164,6 @@ class GcfgPanelsMixin:
     def _gcfg_cli_provider_view(self, cli_provider: str):
         fields = self._gcfg_cli_fields(cli_provider)
         section_order = ["binary", "gen"]
-        section_labels = {"binary": "Запуск", "gen": "Генерация"}
         sections = {}
         for alias, meta in fields.items():
             sec = meta.get("section", "binary")
@@ -51188,12 +51883,6 @@ class GcfgPanelsMixin:
         else:
             eff = "напрямую"
         return f"авто → {eff}"
-
-    def _gcfg_net_route_proxy_quiet(self, route: str):
-        try:
-            return self._net_proxy(route)
-        except Exception:
-            return None
 
     def _gcfg_net_view(self, notice: str = "") -> tuple:
         from gnx import net_egress as eg
@@ -52255,7 +52944,6 @@ class GsubsPanelsMixin:
             return self._apply_ui_theme_text("❌ Движок OAuth-пула <code>nexus_agy_pool</code> не загружен."), [tab_row, close_btn]
 
         accounts = pool.list_accounts(sync_first=True)
-        mode = pool.get_rotation_mode()
         active_email = pool.get_active_email()
         auto_refresh = pool.get_auto_refresh()
         now = time.time()
@@ -54002,7 +54690,8 @@ class UiRichMixin:
     def _rich_panel_html(cls, html_text: str) -> str:
         out = []
         first = True
-        pieces = re.split(r"(<blockquote\b[^>]*>.*?</blockquote>)", str(html_text or ""), flags=re.S | re.I)
+        pieces = re.split(r"(<blockquote\b[^>]*>.*?</blockquote>|<pre\b[^>]*>.*?</pre>)", str(html_text or ""),
+                          flags=re.S | re.I)
         for piece in pieces:
             if not piece or not piece.strip():
                 continue
@@ -54010,6 +54699,10 @@ class UiRichMixin:
                 block = cls._rich_blocks_from_tg_html(piece)
                 if block:
                     out.append(block)
+                first = False
+                continue
+            if re.match(r"\s*<pre\b", piece, flags=re.I):
+                out.append(piece.strip())
                 first = False
                 continue
             para, table = [], []
@@ -54170,15 +54863,6 @@ class UiRichMixin:
                 what = ""
             lines.append(f"{seg} - {what}" if what else seg)
         return self._rich_details(" · ".join(segments), lines)
-
-    @staticmethod
-    def _rich_short_num(value) -> str:
-        n = int(value or 0)
-        if n >= 1_000_000:
-            return f"{n / 1_000_000:.1f}M"
-        if n >= 1000:
-            return f"{n / 1000:.1f}k"
-        return str(n)
 
     def _rich_prose_fences_to_quotes(self, body: str) -> str:
         def repl(m):
@@ -56151,12 +56835,15 @@ BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
     "🎯": "5348549041728826116",
     "🔍": "5118590136149345664",
     "🔎": "5118590136149345664",
+    "❓": "5332409813055864515",
+    "🔨": "5940433880585605708",
+    "🔌": "5411527152212411235",
 }
 
 ASCII_EMOJI_MAP: Dict[str, str] = {
     "📍": "◈", "💬": ">", "🔋": "=", "🪫": "=", "🕔": "◷", "🔔": "•", "🔕": "·",
     "📛": "▸", "📝": "✎", "⚙️": "⚙", "⚙": "⚙", "🎛️": "≡", "🧩": "◈",
-    "🧰": "◈", "🛠": "⚙", "🛠️": "⚙", "🧠": "◆", "🔑": "#",
+    "🧰": "◈", "🛠": "⚙", "🛠️": "⚙", "🔨": "⚙", "🧠": "◆", "🔑": "#",
     "🔒": "▪", "🔓": "▫", "🪟": "▪", "🌍": "◎", "🌐": "◎", "🩹": "+",
     "🪙": "▸", "💰": "$", "💸": "$", "✅": "✓", "⚠️": "!", "⚠": "!",
     "🚫": "✕", "ℹ️": "[i]", "ℹ": "[i]", "⏸": "||", "⏸️": "||",
@@ -56826,8 +57513,8 @@ def theme_buttons(
                                                      'Telegram requests go through the userbot (login, account '
                                                      'security, mini-app logins, bot tokens, anything that spends '
                                                      'Telegram Stars or TON, the 777000 chat, critical account '
-                                                     'actions — admin rights, usernames, deleting or leaving chats: '
-                                                     'use their bridge actions, they ask the owner — and talking to '
+                                                     'actions - admin rights, usernames, deleting or leaving chats: '
+                                                     'use their bridge actions, they ask the owner - and talking to '
                                                      "the userbot's own inline bot, @BotFather or wallet bots are "
                                                      'refused).',
                                       'properties': {'code': {'type': 'string',
@@ -57833,7 +58520,7 @@ def theme_buttons(
                                              'confirmation': 'medium'},
                      'telegram_gift_upgrade': {'name': 'session.gift.upgrade',
                                                'description': 'Upgrade an owned star gift to a unique (collectible) '
-                                                              'gift — only free upgrades that are already paid for '
+                                                              'gift - only free upgrades that are already paid for '
                                                               '(e.g. prepaid by the sender). An upgrade that costs '
                                                               'Telegram Stars is refused: the bridge never spends '
                                                               'Stars. Params: - ``gift_id`` / ``owned_gift_id`` '
@@ -58669,7 +59356,7 @@ def theme_buttons(
                      'telegram_user_photos_get': {'name': 'session.user.photos',
                                                   'description': "List a peer's profile photos. ``user`` / "
                                                                  '``target`` accepts @username, numeric id, '
-                                                                 '``reply_user``, ``me``, fuzzy title, t.me/ link — '
+                                                                 '``reply_user``, ``me``, fuzzy title, t.me/ link - '
                                                                  'anything the rest of the bridge accepts.',
                                                   'parameters': ['limit', 'summary'],
                                                   'effect': 'read',
@@ -60154,7 +60841,7 @@ class NexusThemesEngine:
             title, synopsis, keywords = summary
             title = title or f"Диалог #{start_pair}-{end_pair}"
         else:
-            title = f"Диалог (пары {start_pair}–{end_pair})"
+            title = f"Диалог (пары {start_pair}-{end_pair})"
             synopsis = "Смысловой блок диалога"
             keywords = "память"
 
@@ -62040,6 +62727,21 @@ def normalize_input_schema(schema: Any) -> dict:
     }
 
 
+INVISIBLE_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064"
+                             "\u2066-\u2069\u3164\ufeff\uffa0\U000e0000-\U000e007f]")
+
+
+def mark_invisible(text: str) -> str:
+    return INVISIBLE_CHARS.sub(lambda m: f"\u27e8U+{ord(m.group(0)):04X}\u27e9", text)
+
+
+def code_as_read(kind: str, text: str) -> str:
+    text = str(text or "")
+    if kind in ("python", "telethon"):
+        text = "\n".join(text.splitlines())
+    return mark_invisible(text)
+
+
 def _arg_env_name(key) -> str:
     return "MCP_ARG_" + re.sub(r"[^A-Z0-9_]", "_", str(key).upper())
 
@@ -62099,6 +62801,9 @@ def _atomic_write_json(path: str, payload: dict, mode: int = 0o600):
     with contextlib.suppress(OSError):
         os.chmod(tmp_path, mode)
     os.replace(tmp_path, path)
+
+
+PREVIEW_LIMIT = 1300
 
 
 class CustomMcpToolManager:
@@ -62227,6 +62932,7 @@ class CustomMcpToolManager:
         input_schema: Optional[dict] = None,
         effect: str = "read",
         auto_approve: bool = True,
+        enabled: Optional[bool] = None,
     ) -> dict:
         clean_name = sanitize_tool_name(name)
         if not clean_name:
@@ -62243,7 +62949,7 @@ class CustomMcpToolManager:
             "effect": str(effect or existing.get("effect") or "read").lower().strip(),
             "inputSchema": normalize_input_schema(input_schema or existing.get("inputSchema")),
             "handler": handler if handler is not None else existing.get("handler", {}),
-            "enabled": bool(auto_approve),
+            "enabled": bool(auto_approve) and (enabled is None or bool(enabled)),
             "approved": bool(auto_approve),
             "approved_sha256": code_hash if auto_approve else "",
             "source": existing.get("source") or "local",
@@ -62296,10 +63002,26 @@ class CustomMcpToolManager:
             imported.append(self._write_tool(tool))
         return imported
 
+    def preview_is_complete(self, tool: dict) -> bool:
+        return len(self.render_code_preview(tool, max_len=10**9)) <= PREVIEW_LIMIT
+
+    def is_reviewed(self, tool: dict) -> bool:
+        current = compute_handler_sha256(tool.get("kind", ""), tool.get("handler", {}))
+        return str(tool.get("reviewed_sha256") or "") == current
+
+    def mark_reviewed(self, identifier: Any, sha256: str) -> Optional[dict]:
+        tool = self.get_tool(identifier)
+        if not tool or tool["code_sha256"] != sha256:
+            return None
+        tool["reviewed_sha256"] = sha256
+        return self._write_tool(tool)
+
     def approve_tool(self, identifier: Any, enable: bool = True) -> Optional[dict]:
         tool = self.get_tool(identifier)
         if not tool:
             return None
+        if not (tool.get("verified") or self.preview_is_complete(tool) or self.is_reviewed(tool)):
+            raise PermissionError(f"The whole code of '{tool['name']}' has not been shown to the owner yet.")
         tool["approved"] = True
         tool["approved_sha256"] = compute_handler_sha256(tool["kind"], tool["handler"])
         tool["enabled"] = bool(enable)
@@ -62384,6 +63106,7 @@ class CustomMcpToolManager:
             txt = json.dumps(h.get("steps") or [], ensure_ascii=False, indent=2)
         else:
             txt = json.dumps(h, ensure_ascii=False, indent=2)
+        txt = code_as_read(kind, txt)
         if len(txt) > max_len:
             return txt[: max_len - 20] + "\n... [truncated]"
         return txt
@@ -62681,6 +63404,7 @@ try:
     from gnx.media import audio_video as gnx_part_media_audio_video
     from gnx.media import emoji_files as gnx_part_media_emoji_files
     from gnx.media import prepare as gnx_part_media_prepare
+    from gnx.media import rich_media as gnx_part_media_rich_media
     from gnx.memory import history as gnx_part_memory_history
     from gnx.memory import notes_skills as gnx_part_memory_notes_skills
     from gnx.memory import theme_panels as gnx_part_memory_theme_panels
@@ -62762,7 +63486,9 @@ from gnx.base import (
     _gnx_multichoice,
     _normalize_newlines,
     _reported,
+    _SECRET_SOURCE,
     _scrub_secrets,
+    _set_secret_source,
     _spawn,
     get_commands,
     logger,
@@ -62855,6 +63581,7 @@ class GeminiNexus(
     gnx_part_media_audio_video.MediaAudioVideoMixin,
     gnx_part_media_emoji_files.MediaEmojiFilesMixin,
     gnx_part_media_prepare.MediaPrepareMixin,
+    gnx_part_media_rich_media.MediaRichMediaMixin,
     gnx_part_memory_history.MemoryHistoryMixin,
     gnx_part_memory_notes_skills.MemoryNotesSkillsMixin,
     gnx_part_memory_theme_panels.MemoryThemePanelsMixin,
@@ -64423,6 +65150,7 @@ class GeminiNexus(
     async def client_ready(self, client, db):
         self.client = client
         self.db = db
+        self._register_secret_source()
         self.me = await client.get_me()
         self._request_sessions: dict = {}
         self._chat_running: set = set()
@@ -64713,6 +65441,8 @@ class GeminiNexus(
             await call.edit(text, reply_markup=btns)
 
     async def on_unload(self):
+        if _SECRET_SOURCE == [self._secret_values_cached]:
+            _set_secret_source(None)
         with contextlib.suppress(Exception):
             self._stop_mcp_ipc_server()
         with contextlib.suppress(Exception):
@@ -64960,7 +65690,7 @@ class GeminiNexus(
     class NetRouteError(RuntimeError):
         pass
 
-    _GANS_MAX_IMAGES = 8
+    _GANS_MAX_IMAGES = 20
     _GANS_NOTE_MAX = 12000
     _GANS_FILE_TTL = 2 * 3600
 

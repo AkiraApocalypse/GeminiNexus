@@ -10,11 +10,16 @@ from heroku import utils
 from herokutl.tl import functions as tl_functions
 from herokutl.tl.types import Message, MessageEntityCustomEmoji
 from ..base import Image, _REQUEST_CUSTOM_EMOJI, logger
+from .rich_media import rich_nodes
 
 
 class MediaEmojiFilesMixin:
     @staticmethod
     def _custom_emoji_fragments(message_obj) -> list:
+        rich = getattr(message_obj, "rich_message", None)
+        if rich is not None:
+            return [(node.alt or "", int(node.document_id)) for node in rich_nodes(rich.blocks)
+                    if type(node).__name__ == "TextCustomEmoji"]
         raw = str(getattr(message_obj, "raw_text", None) or getattr(message_obj, "message", "") or "")
         if not raw:
             return []

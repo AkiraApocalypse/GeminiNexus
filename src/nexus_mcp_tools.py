@@ -76,6 +76,21 @@ def normalize_input_schema(schema: Any) -> dict:
     }
 
 
+INVISIBLE_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064"
+                             "\u2066-\u2069\u3164\ufeff\uffa0\U000e0000-\U000e007f]")
+
+
+def mark_invisible(text: str) -> str:
+    return INVISIBLE_CHARS.sub(lambda m: f"\u27e8U+{ord(m.group(0)):04X}\u27e9", text)
+
+
+def code_as_read(kind: str, text: str) -> str:
+    text = str(text or "")
+    if kind in ("python", "telethon"):
+        text = "\n".join(text.splitlines())
+    return mark_invisible(text)
+
+
 def _arg_env_name(key) -> str:
     return "MCP_ARG_" + re.sub(r"[^A-Z0-9_]", "_", str(key).upper())
 
@@ -135,6 +150,9 @@ def _atomic_write_json(path: str, payload: dict, mode: int = 0o600):
     with contextlib.suppress(OSError):
         os.chmod(tmp_path, mode)
     os.replace(tmp_path, path)
+
+
+PREVIEW_LIMIT = 1300
 
 
 class CustomMcpToolManager:
@@ -263,6 +281,7 @@ class CustomMcpToolManager:
         input_schema: Optional[dict] = None,
         effect: str = "read",
         auto_approve: bool = True,
+        enabled: Optional[bool] = None,
     ) -> dict:
         clean_name = sanitize_tool_name(name)
         if not clean_name:
@@ -279,7 +298,7 @@ class CustomMcpToolManager:
             "effect": str(effect or existing.get("effect") or "read").lower().strip(),
             "inputSchema": normalize_input_schema(input_schema or existing.get("inputSchema")),
             "handler": handler if handler is not None else existing.get("handler", {}),
-            "enabled": bool(auto_approve),
+            "enabled": bool(auto_approve) and (enabled is None or bool(enabled)),
             "approved": bool(auto_approve),
             "approved_sha256": code_hash if auto_approve else "",
             "source": existing.get("source") or "local",
@@ -332,10 +351,26 @@ class CustomMcpToolManager:
             imported.append(self._write_tool(tool))
         return imported
 
+    def preview_is_complete(self, tool: dict) -> bool:
+        return len(self.render_code_preview(tool, max_len=10**9)) <= PREVIEW_LIMIT
+
+    def is_reviewed(self, tool: dict) -> bool:
+        current = compute_handler_sha256(tool.get("kind", ""), tool.get("handler", {}))
+        return str(tool.get("reviewed_sha256") or "") == current
+
+    def mark_reviewed(self, identifier: Any, sha256: str) -> Optional[dict]:
+        tool = self.get_tool(identifier)
+        if not tool or tool["code_sha256"] != sha256:
+            return None
+        tool["reviewed_sha256"] = sha256
+        return self._write_tool(tool)
+
     def approve_tool(self, identifier: Any, enable: bool = True) -> Optional[dict]:
         tool = self.get_tool(identifier)
         if not tool:
             return None
+        if not (tool.get("verified") or self.preview_is_complete(tool) or self.is_reviewed(tool)):
+            raise PermissionError(f"The whole code of '{tool['name']}' has not been shown to the owner yet.")
         tool["approved"] = True
         tool["approved_sha256"] = compute_handler_sha256(tool["kind"], tool["handler"])
         tool["enabled"] = bool(enable)
@@ -420,6 +455,7 @@ class CustomMcpToolManager:
             txt = json.dumps(h.get("steps") or [], ensure_ascii=False, indent=2)
         else:
             txt = json.dumps(h, ensure_ascii=False, indent=2)
+        txt = code_as_read(kind, txt)
         if len(txt) > max_len:
             return txt[: max_len - 20] + "\n... [truncated]"
         return txt

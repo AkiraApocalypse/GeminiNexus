@@ -137,7 +137,7 @@ class CliRunnerMixin:
                     "• Медиа: @путь читай напрямую; у видео уже готовы транскрипция и кадры @...frame_*.jpg (учитывай надписи/мемы, НЕ перезапускай транскрибацию в shell). Картинки: image-generator → session.message.send(path=...) → стоп.",
                     "• Targets: current_chat | me/saved_messages | reply_user | название чата (ищется автоматически) | @username | numeric ID.",
                     "• Основные действия моста:",
-                    "  - Чаттинг (только по просьбе пообщаться в чате, до 6–8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
+                    "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
                     "  - Прочее: session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",

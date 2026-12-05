@@ -168,7 +168,7 @@ class BridgeTgSendMixin:
             details = f"{details}\n{failure_summary}"
         return self._merge_codex_bridge_result(user_summary, details)
 
-    async def _tg_act_chat_interact(self, ctx) -> str:
+    async def _tg_act_chat_interact(self, ctx) -> BridgeResult:
         action = ctx.action or {}
         peer = ctx.target_peer
         if peer is None:
@@ -311,7 +311,7 @@ class BridgeTgSendMixin:
         }
         return BridgeResult("\n".join(summary_lines), data=res_data, ok=True, effect="write" if text else "read")
 
-    async def _tg_act_send(self, ctx) -> str:
+    async def _tg_act_send(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         request_text = ctx.request_text
@@ -590,7 +590,7 @@ class BridgeTgSendMixin:
         )
         return details
 
-    async def _tg_act_message_forward(self, ctx) -> str:
+    async def _tg_act_message_forward(self, ctx) -> BridgeResult:
         action = ctx.action
         source = self._build_codex_message_source_action(action, prefer_existing_target=False)
         matches, explicit_ids = await self._collect_codex_batch_message_targets(
@@ -604,7 +604,7 @@ class BridgeTgSendMixin:
                                 error={"code": "NO_MATCHES", "message": "No source messages found"})
         total = self._resolve_codex_batch_action_total(action, len(matches), default_all_if_multiple=explicit_ids)
         selected = matches[:total]
-        self._bridge_check_resend(selected)
+        await self._bridge_check_resend_whole(selected)
         grouped = {}
         for item in selected:
             key = int(get_peer_id(item["peer"]))
@@ -675,7 +675,7 @@ class BridgeTgSendMixin:
             default_all_if_multiple=explicit_ids,
         )
         selected_matches = list(reversed(matches[:copy_total]))
-        self._bridge_check_resend(selected_matches)
+        await self._bridge_check_resend_whole(selected_matches)
         for index, item in enumerate(selected_matches):
             await self._copy_codex_bridge_message(
                 target_peer,

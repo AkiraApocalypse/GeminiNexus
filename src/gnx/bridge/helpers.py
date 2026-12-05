@@ -6,7 +6,6 @@ import os
 import time
 import json
 import contextlib
-import inspect
 import html
 from heroku import utils
 from heroku.inline.types import InlineCall
@@ -89,18 +88,6 @@ class BridgeHelpersMixin:
             return ast.unparse(tree)
         except Exception:
             return body
-
-    async def _run_codex_eval_code(self, code: str, namespace: dict):
-        if not str(code or "").strip():
-            return None
-        wrapper_source, wrapper_name = self._codex_eval_wrapper_source(code)
-        exec(compile(wrapper_source, "<heroku-eval>", "exec"), namespace)
-        result = namespace[wrapper_name]()
-        if inspect.isawaitable(result):
-            result = await result
-        if inspect.isawaitable(result):
-            result = await result
-        return result
 
     def _format_codex_eval_value(self, value, limit: int = 1800) -> str:
         if value is None:

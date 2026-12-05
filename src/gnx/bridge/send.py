@@ -333,6 +333,12 @@ class BridgeSendMixin:
             or ""
         )
         media = getattr(message, "media", None)
+        if media is None and getattr(message, "rich_message", None) is not None:
+            await self.client.forward_messages(
+                target_peer, message, drop_author=True,
+                reply_to=tg_types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None,
+            )
+            return
         if media is not None:
             data = await self.client.download_media(message, bytes)
             if data:

@@ -178,34 +178,54 @@ GENERATED_FILE_RE = re.compile(
     re.DOTALL | re.I,
 )
 
+_SECRET_SOURCE: list = []
+
+
+def _set_secret_source(source) -> None:
+    _SECRET_SOURCE[:] = [source] if source else []
+
+
+_NO_KEY_BEFORE = r"(?<![A-Za-z0-9_\-])"
 _SECRET_PATTERNS = (
-    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
-    re.compile(r"sk-(?:ant-)?[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"sk-or-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"xai-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"hf_[A-Za-z0-9]{20,}"),
-    re.compile(r"gsk_[A-Za-z0-9]{20,}"),
-    re.compile(r"pplx-[A-Za-z0-9]{20,}"),
-    re.compile(r"r8_[A-Za-z0-9]{20,}"),
-    re.compile(r"nvapi-[A-Za-z0-9_\-]{20,}"),
-    re.compile(r"Bearer\s+[A-Za-z0-9_\-\.]{20,}", re.IGNORECASE),
-    re.compile(r"x-api-key:\s*[^\s\"']+", re.IGNORECASE),
-    re.compile(r"Authorization:\s*Bearer\s+[^\s\"']+", re.IGNORECASE),
-    re.compile(r"\"api_key\"\s*:\s*\"[^\"]+\""),
-    re.compile(r"\b\d{8,10}:[a-zA-Z0-9_-]{35}\b"),
-    re.compile(r"1[0-9a-zA-Z_\-]{80,}"),
-    re.compile(r"1[0-9a-zA-Z+/=]{80,}"),
-    re.compile(r"(?:session(?:_string)?|auth_key|api_hash|phone_number|api_id)[:=\s]+['\"]?[^\s'\",]+['\"]?", re.IGNORECASE),
-    re.compile(r"[\w\./\-]+\.session\b"),
+    re.compile(_NO_KEY_BEFORE + r"AIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(_NO_KEY_BEFORE + r"sk-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"(?:xai|nvapi)-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"pplx-[A-Za-z0-9]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"(?:hf|gsk|r8)_[A-Za-z0-9]{20,}"),
+    re.compile(_NO_KEY_BEFORE + r"gh[pousr]_[A-Za-z0-9]{36,}"),
+    re.compile(_NO_KEY_BEFORE + r"github_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(_NO_KEY_BEFORE + r"ya29\.[A-Za-z0-9_\-]{30,}"),
+    re.compile(_NO_KEY_BEFORE + r"1//0[A-Za-z0-9_\-]{30,}"),
+    re.compile(r"(\bAuthorization:\s*Bearer\s+)[A-Za-z0-9_\-\.=]{20,}", re.IGNORECASE),
+    re.compile(r"(\bBearer\s+)(?:(?=[A-Za-z0-9_\-\.]*\d)[A-Za-z0-9_\-\.]{20,}|[A-Za-z]{20,}(?![A-Za-z0-9_\-]))",
+               re.IGNORECASE),
+    re.compile(r"(\bx-api-key:\s*)(?:(?=[A-Za-z0-9_\-\.]*\d)[A-Za-z0-9_\-\.]{16,}|[A-Za-z]{16,}(?![A-Za-z0-9_\-]))",
+               re.IGNORECASE),
+    re.compile(r"(\"api_key\"\s*:\s*\")(?:(?=[^\"\s]*\d)[^\"\s]{16,}|[A-Za-z]{16,})(?=\")"),
+    re.compile(r"(?<!\d)\d{8,12}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
+    re.compile(_NO_KEY_BEFORE + r"1[A-Za-z0-9_\-]{300,}={0,2}"),
+    re.compile(r"(\bapi_hash\b[\"']?\s*[:=]\s*[\"']?)[0-9a-f]{32}\b", re.IGNORECASE),
+    re.compile(r"(\bauth_key\b[\"']?\s*[:=]\s*b?[\"']?)(?=[A-Za-z0-9+/=\\]*\d)[A-Za-z0-9+/=\\]{64,}", re.IGNORECASE),
+    re.compile(r"(\bphone_number\b[\"']?\s*[:=]\s*[\"']?)\+?\d{10,15}\b", re.IGNORECASE),
+    re.compile(r"(?<![\w./\-])[\w./\-]*(?:heroku|hikka)-\d{5,}\.session\b"),
 )
+
+
+def _hide_secret(match) -> str:
+    return (match.group(1) if match.re.groups else "") + "***REDACTED***"
 
 
 def _scrub_secrets(text: str) -> str:
     if not text:
         return text
     out = str(text)
+    if _SECRET_SOURCE:
+        with contextlib.suppress(Exception):
+            for value in sorted(_SECRET_SOURCE[0](), key=len, reverse=True):
+                if value and value in out:
+                    out = out.replace(value, "***REDACTED***")
     for pat in _SECRET_PATTERNS:
-        out = pat.sub("***REDACTED***", out)
+        out = pat.sub(_hide_secret, out)
     return out
 
 
@@ -456,9 +476,20 @@ def _gnx_format_sections(data: dict) -> str:
     return "\n\n".join(f"[{cli}]\n{data[cli]}" for cli in _GNX_CLI_NAMES if data.get(cli))
 
 
+_ON_WORDS = frozenset({"1", "true", "yes", "y", "on", "enable", "enabled", "вкл", "да"})
+_OFF_WORDS = frozenset({"0", "false", "no", "n", "off", "disable", "disabled", "выкл", "нет"})
+
+
+def _parse_switch(value):
+    word = str(value or "").strip().lower()
+    if word in _ON_WORDS:
+        return True
+    return False if word in _OFF_WORDS else None
+
+
 def _gnx_truthy(value) -> bool:
     if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "вкл", "да"}
+        return _parse_switch(value) is True
     return bool(value)
 
 

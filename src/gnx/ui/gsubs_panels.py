@@ -106,7 +106,6 @@ class GsubsPanelsMixin:
             return self._apply_ui_theme_text("❌ Движок OAuth-пула <code>nexus_agy_pool</code> не загружен."), [tab_row, close_btn]
 
         accounts = pool.list_accounts(sync_first=True)
-        mode = pool.get_rotation_mode()
         active_email = pool.get_active_email()
         auto_refresh = pool.get_auto_refresh()
         now = time.time()

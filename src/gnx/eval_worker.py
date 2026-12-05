@@ -629,7 +629,11 @@ def make_client(rpc):
         async def download_media(self, message, file=None, *, thumb=None, progress_callback=None):
             media = getattr(message, "media", message)
             if media is None:
-                return None
+                rich = getattr(message, "rich_message", None)
+                items = [*(getattr(rich, "photos", None) or []), *(getattr(rich, "documents", None) or [])]
+                if not items:
+                    return None
+                media = items[0]
             path = await rpc.call("download", media=media, thumb=thumb if isinstance(thumb, int) else None)
             if not path:
                 return None

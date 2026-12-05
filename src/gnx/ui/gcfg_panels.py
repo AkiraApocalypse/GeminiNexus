@@ -13,17 +13,21 @@ from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx.providers import orchestrator as gnx_orchestrator
 from gnx.ui import theme_engine as gnx_theme_engine
-from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, PRIVACY_CLI_PROVIDERS
+from ..base import (
+    DB_AUTO_MODEL_OPTIN_KEY,
+    GEMINI_THINKING_CHOICES,
+    MODEL_PROFILE_CHOICES,
+    PRIVACY_CLI_PROVIDERS,
+    _parse_switch,
+)
 
 
 class GcfgPanelsMixin:
     def _gcfg_parse_bool(self, raw: str) -> bool:
-        value = str(raw or "").strip().lower()
-        if value in {"1", "true", "on", "yes", "y", "enable"}:
-            return True
-        if value in {"0", "false", "off", "no", "n", "disable"}:
-            return False
-        raise ValueError("bool")
+        value = _parse_switch(raw)
+        if value is None:
+            raise ValueError("bool")
+        return value
 
     def _gcfg_provider_fields(self, provider: str) -> dict:
         provider = self._normalize_provider_name(provider)
@@ -361,11 +365,11 @@ class GcfgPanelsMixin:
                 "<b>\u2699\ufe0f gcfg</b> <i>\u0423\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u0438\u0433\u043e\u043c Gemini-\u043c\u043e\u0434\u0443\u043b\u044f.</i>",
                 self._help_block(
                     "1. \u0411\u044b\u0441\u0442\u0440\u044b\u0439 \u0441\u0442\u0430\u0440\u0442",
-                    "<code>.gcfg</code> \u2014 \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0433\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e.",
-                    "<code>.gcfg help</code> \u2014 \u043a\u0440\u0430\u0442\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0430 \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c.",
-                    "<code>.gcfg global</code> \u2014 \u043e\u0431\u0449\u0438\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.",
-                    "<code>.gcfg google</code> \u2014 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043a\u043e\u043d\u043a\u0440\u0435\u0442\u043d\u043e\u0433\u043e provайдера.",
-                    "<code>.gcfg image</code> \u2014 image-layer \u0438 image providers.",
+                    "<code>.gcfg</code> - \u043e\u0442\u043a\u0440\u044b\u0442\u044c \u0433\u043b\u0430\u0432\u043d\u043e\u0435 \u043c\u0435\u043d\u044e.",
+                    "<code>.gcfg help</code> - \u043a\u0440\u0430\u0442\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0430 \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c.",
+                    "<code>.gcfg global</code> - \u043e\u0431\u0449\u0438\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.",
+                    "<code>.gcfg google</code> - \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043a\u043e\u043d\u043a\u0440\u0435\u0442\u043d\u043e\u0433\u043e provайдера.",
+                    "<code>.gcfg image</code> - image-layer \u0438 image providers.",
                 ),
                 self._help_block(
                     "2. \u041a\u0430\u043a \u043c\u0435\u043d\u044f\u0442\u044c \u043f\u043e\u043b\u044f",
@@ -1179,7 +1183,6 @@ class GcfgPanelsMixin:
     def _gcfg_cli_provider_view(self, cli_provider: str):
         fields = self._gcfg_cli_fields(cli_provider)
         section_order = ["binary", "gen"]
-        section_labels = {"binary": "Запуск", "gen": "Генерация"}
         sections = {}
         for alias, meta in fields.items():
             sec = meta.get("section", "binary")
@@ -1899,12 +1902,6 @@ class GcfgPanelsMixin:
         else:
             eff = "напрямую"
         return f"авто → {eff}"
-
-    def _gcfg_net_route_proxy_quiet(self, route: str):
-        try:
-            return self._net_proxy(route)
-        except Exception:
-            return None
 
     def _gcfg_net_view(self, notice: str = "") -> tuple:
         from gnx import net_egress as eg

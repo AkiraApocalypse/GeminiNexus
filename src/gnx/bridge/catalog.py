@@ -68,20 +68,6 @@ def _find_bridge_tools_json_path() -> str | None:
 
 
 def _load_bridge_catalog_data() -> tuple[dict, dict, dict, dict]:
-    path = _find_bridge_tools_json_path()
-    if path:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            params = data.get("parameter_schemas", {})
-            action_schemas = data.get("action_schemas", {})
-            metadata = data.get("action_metadata", {})
-            aliases = data.get("action_aliases", {})
-            if metadata:
-                return params, action_schemas, metadata, aliases
-        except Exception as exc:
-            logger.warning("Could not load bridge catalog from %s: %s", path, exc)
-
     try:
         from gnx.bridge import _catalog_snapshot
 
@@ -97,6 +83,20 @@ def _load_bridge_catalog_data() -> tuple[dict, dict, dict, dict]:
         pass
     except Exception as exc:
         logger.warning("Could not load embedded bridge catalog snapshot: %s", exc)
+
+    path = _find_bridge_tools_json_path()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            params = data.get("parameter_schemas", {})
+            action_schemas = data.get("action_schemas", {})
+            metadata = data.get("action_metadata", {})
+            aliases = data.get("action_aliases", {})
+            if metadata:
+                return params, action_schemas, metadata, aliases
+        except Exception as exc:
+            logger.warning("Could not load bridge catalog from %s: %s", path, exc)
 
     fallback_params = {
         "target": {"type": ["string", "integer"], "description": "Chat/recipient: current_chat, me, reply_user, @username or peer ID."},

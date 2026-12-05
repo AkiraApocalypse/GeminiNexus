@@ -197,9 +197,10 @@ class CommandsStopAnswerMixin:
         if entry is not None and status_msg is not None:
             entry["status_msg"] = status_msg
 
-    @staticmethod
-    def _gans_has_media(msg) -> bool:
-        return bool(msg is not None and (getattr(msg, "media", None) or getattr(msg, "sticker", None)))
+    @classmethod
+    def _gans_has_media(cls, msg) -> bool:
+        return bool(msg is not None and (getattr(msg, "media", None) or getattr(msg, "sticker", None)
+                                         or cls._rich_has_media(msg)))
 
     async def _gans_album(self, msg) -> list:
         gid = getattr(msg, "grouped_id", None)
@@ -242,8 +243,10 @@ class CommandsStopAnswerMixin:
                 os.close(dfd)
 
     async def _gans_save_files(self, media_messages, chat_id) -> list:
-        out = []
-        candidates = [(m, self._gans_file_kind(m)) for m in media_messages]
+        out, attachments = [], []
+        for item in media_messages:
+            attachments.extend((await self._message_attachments(item))[:self._RICH_MEDIA_MAX])
+        candidates = [(m, self._gans_file_kind(m)) for m in attachments]
         candidates = [(m, k) for m, k in candidates if k]
         if not candidates:
             return out
@@ -251,7 +254,8 @@ class CommandsStopAnswerMixin:
         workspace = await utils.run_sync(self._get_chat_workspace, chat_id, "gemini")
         directory = os.path.join(workspace, "gans-media")
         await utils.run_sync(self._gans_prune_files, directory, workspace)
-        for msg, kind in candidates:
+        used_names = set()
+        for number, (msg, kind) in enumerate(candidates, 1):
             file_info = getattr(msg, "file", None)
             size = int(getattr(file_info, "size", None) or getattr(getattr(msg, "document", None), "size", 0) or 0)
             if size > max_bytes:
@@ -261,6 +265,9 @@ class CommandsStopAnswerMixin:
             if ext and not name.lower().endswith(ext.lower()):
                 name += ext
             fname = f"{int(time.time())}_{getattr(msg, 'id', 0)}_{name}"
+            if fname in used_names:
+                fname = f"{number}_{fname}"
+            used_names.add(fname)
             try:
                 saved, saved_size = await self._download_into_workspace(msg, directory, fname, workspace)
             except Exception as exc:
@@ -294,6 +301,9 @@ class CommandsStopAnswerMixin:
             elif mime.startswith("video/"):
                 images.extend(await self._gans_keyframes(blob.data))
         note_lines.extend(str(w) for w in warnings or ())
+        if len(images) > self._GANS_MAX_IMAGES:
+            note_lines.insert(0, f"[Показаны первые {self._GANS_MAX_IMAGES} картинок, ещё "
+                                 f"{len(images) - self._GANS_MAX_IMAGES} не показаны]")
         media_source = message if self._gans_has_media(message) else (reply if self._gans_has_media(reply) else None)
         files = []
         if media_source is not None:

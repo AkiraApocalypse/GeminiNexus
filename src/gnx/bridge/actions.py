@@ -630,13 +630,17 @@ class BridgeActionsMixin:
                 chat_id = int(get_peer_id(peer))
             date = getattr(message, "date", None)
             mid = getattr(message, "id", None)
-            info = getattr(message, "file", None)
-            file_data = None
-            if info is not None:
-                file_data = {
+            views = self._rich_media_views(message)
+            shown = views[0] if views else message
+            cut = self._rich_has_media(message) and bool(getattr(message.rich_message, "part", False))
+
+            def describe(info):
+                return None if info is None else {
                     "name": getattr(info, "name", None), "size": getattr(info, "size", None),
                     "mime_type": getattr(info, "mime_type", None), "extension": getattr(info, "ext", None),
                 }
+
+            file_data = describe(getattr(shown, "file", None))
             link = None
             if chat_id is not None and chat_id <= -1000000000000 and mid:
                 link = f"https://t.me/c/{-chat_id - 1000000000000}/{mid}"
@@ -653,13 +657,15 @@ class BridgeActionsMixin:
                 "sender_link": sender_link,
                 "date": date.isoformat() if isinstance(date, datetime) else None,
                 "text": str(item.get("text") or getattr(message, "raw_text", None) or getattr(message, "message", None) or "")[:4000],
-                "file": file_data, "has_media": bool(getattr(message, "media", None)),
-                "downloadable": bool(getattr(message, "document", None) or getattr(message, "photo", None)),
+                "file": file_data, "has_media": bool(getattr(message, "media", None)) or self._rich_has_media(message),
+                "downloadable": cut or bool(getattr(shown, "document", None) or getattr(shown, "photo", None)),
                 "grouped_id": getattr(message, "grouped_id", None),
                 "reply_to_message_id": getattr(message, "reply_to_msg_id", None),
                 "protected_content": bool(getattr(message, "noforwards", False) or getattr(peer, "noforwards", False)),
                 "link": link,
             })
+            if views:
+                records[-1]["rich_attachments"] = [describe(view.file) for view in views[:self._RICH_MEDIA_MAX]]
         return records
 
     def _bridge_tool_catalog(self, query: str = "", offset: int = 0, limit: int = 30) -> dict:

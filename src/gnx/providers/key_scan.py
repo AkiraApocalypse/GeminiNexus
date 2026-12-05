@@ -387,7 +387,7 @@ class ProvidersKeyScanMixin:
             provider_arg = args.split(maxsplit=1)[1] if len(args.split(maxsplit=1)) > 1 else "all"
             return await self._run_key_check_command(message, provider_arg)
         if args.startswith("-add"):
-            reply = await message.get_reply_message()
+            reply = await self._rich_file_reply(await message.get_reply_message())
             if not reply or not reply.file:
                 return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.gskey -add</code></b>")
             if reply.file.size > 2 * 1024 * 1024:

@@ -6,7 +6,7 @@ from heroku import loader, utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, logger
+from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, logger
 
 
 class CommandsSettingsMixin:
@@ -390,10 +390,10 @@ class CommandsSettingsMixin:
                 self.strings["gtools_usage"],
             ]
             return await self._ui_answer(message, "\n".join(rows))
-        if len(args) != 2 or args[0] not in key_map or args[1] not in {"on", "off", "true", "false", "1", "0"}:
+        enabled = _parse_switch(args[1]) if len(args) == 2 else None
+        if enabled is None or args[0] not in key_map:
             return await self._ui_answer(message, self.strings["gtools_usage"])
         cfg_key = key_map[args[0]]
-        enabled = args[1] in {"on", "true", "1"}
         self.config[cfg_key] = enabled
         await self._ui_answer(
             message,

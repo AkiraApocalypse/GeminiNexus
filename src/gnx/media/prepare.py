@@ -90,7 +90,8 @@ class MediaPrepareMixin:
                         final_parts.append(types.Part(inline_data=types.Blob(mime_type="image/png", data=data)))
             except Exception as e:
                 warnings.append(f"⚠️ Ошибка создания скриншота для {url}: {e}")
-        media_source = message if message.media or message.sticker else reply
+        own_media = await self._message_attachments(message)
+        media_source = message if own_media or message.sticker else reply
         media_messages = []
         async def _fetch_album(m_source):
             try:
@@ -106,8 +107,15 @@ class MediaPrepareMixin:
 
         if media_source and getattr(media_source, "grouped_id", None):
             media_messages = await _fetch_album(media_source)
-        elif media_source and (media_source.media or media_source.sticker):
+        elif media_source:
             media_messages = [media_source]
+        attachments = []
+        for m_obj in media_messages:
+            found = await self._message_attachments(m_obj) or ([m_obj] if m_obj.sticker else [])
+            if len(found) > self._RICH_MEDIA_MAX:
+                warnings.append(f"⚠️ В сообщении {len(found)} вложений, взяты первые {self._RICH_MEDIA_MAX}.")
+            attachments.extend(found[:self._RICH_MEDIA_MAX])
+        media_messages = attachments
         has_media = bool(media_messages)
         async def get_bytes(m_obj):
             bio = io.BytesIO()
@@ -116,9 +124,11 @@ class MediaPrepareMixin:
 
         processed_ids = set()
         for m_src in media_messages:
-            if m_src.id in processed_ids:
+            file_obj = getattr(m_src, "photo", None) or getattr(m_src, "document", None)
+            seen_key = (m_src.id, getattr(file_obj, "id", None))
+            if seen_key in processed_ids:
                 continue
-            processed_ids.add(m_src.id)
+            processed_ids.add(seen_key)
             if m_src.sticker and hasattr(m_src.sticker, 'mime_type') and m_src.sticker.mime_type=='application/x-tgsticker':
                 alt_text=next((attr.alt for attr in m_src.sticker.attributes if isinstance(attr, DocumentAttributeSticker)), "?")
                 strip = None

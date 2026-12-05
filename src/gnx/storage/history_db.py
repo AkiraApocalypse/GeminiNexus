@@ -205,22 +205,6 @@ class HistoryDB:
             )
             self._conn.commit()
 
-    def delete_chat(self, namespace: str, chat_key: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM conversations WHERE namespace = ? AND chat_key = ?",
-                (str(namespace), str(chat_key)),
-            )
-            self._conn.commit()
-
-    def clear_namespace(self, namespace: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM conversations WHERE namespace = ?",
-                (str(namespace),),
-            )
-            self._conn.commit()
-
     def sync_chats(
         self,
         namespace: str,

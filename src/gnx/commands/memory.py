@@ -177,7 +177,7 @@ class CommandsMemoryMixin:
                  await message.delete()
 
     async def gmemimport(self, message: Message, raw_args: str = None):
-        reply = await message.get_reply_message()
+        reply = await self._rich_file_reply(await message.get_reply_message())
         if not reply or not reply.document:
             return await self._ui_answer(message, "Ответьте на json-файл с памятью.")
         args = (raw_args if raw_args is not None else utils.get_args_raw(message)).lower().strip()

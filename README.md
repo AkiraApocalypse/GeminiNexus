@@ -34,7 +34,7 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
 | Нужно | Зачем |
 |---|---|
 | Heroku | сам юзербот |
-| Python **3.11+** (на 3.10 работает, но Google больше не обновляет под него свои библиотеки) | проверено на 3.10–3.14: Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 |
+| Python **3.11+** (на 3.10 работает, но Google больше не обновляет под него свои библиотеки) | проверено на 3.10-3.14: Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 |
 | `ffmpeg` (желательно) | голосовые, видео, кадры из видео |
 | `pip install rlottie-python` (по желанию) | модель видит анимированные стикеры и премиум-эмодзи картинкой |
 
@@ -241,7 +241,7 @@ GeminiNexus is a module for the Heroku userbot. It answers your questions with A
 | Requirement | Why |
 |---|---|
 | Heroku | the userbot itself |
-| Python **3.11+** (3.10 works, but Google no longer updates its libraries for it) | tested on 3.10–3.14: Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 |
+| Python **3.11+** (3.10 works, but Google no longer updates its libraries for it) | tested on 3.10-3.14: Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 |
 | `ffmpeg` (recommended) | voice, video, video frames |
 | `pip install rlottie-python` (optional) | the model sees animated stickers and premium emoji as pictures |
 

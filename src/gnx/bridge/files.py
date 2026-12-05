@@ -253,14 +253,15 @@ class BridgeFilesMixin:
             or ""
         )
         is_noise = self._looks_like_codex_bridge_noise_message(text)
-        if not is_noise:
-            filename, mime_type = self._get_document_media_meta(message)
+        document_message = self._rich_file_view((await self._rich_full_messages([message]))[0])
+        if not is_noise and not self._bridge_secret_document_name(document_message):
+            filename, mime_type = self._get_document_media_meta(document_message)
             if self._get_file_extension(filename) == "py" or mime_type in {
                 "application/x-python",
                 "text/x-python",
             }:
                 try:
-                    data = await self.client.download_media(message, bytes)
+                    data = await self.client.download_media(document_message, bytes)
                 except Exception as exc:
                     errors.append(str(exc))
                     data = None
@@ -484,8 +485,10 @@ class BridgeFilesMixin:
         if not reply_to_source:
             raise RuntimeError("reply media is not available")
         message = await self.client.get_messages(current_chat_id, ids=reply_to_source)
-        if not message or not getattr(message, "media", None):
+        found = await self._message_attachments(message) if message else []
+        if not found:
             raise RuntimeError("reply message does not contain media")
+        message = next((item for item in found if getattr(item, "photo", None)), found[0])
         data = await self.client.download_media(message, bytes)
         if not data:
             raise RuntimeError("reply media could not be downloaded")

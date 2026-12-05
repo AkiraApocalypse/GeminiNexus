@@ -10,7 +10,7 @@ from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx import paths as gnx_paths
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import _scrub_secrets, _spawn
+from ..base import _parse_switch, _scrub_secrets, _spawn
 
 
 class CommandsSubscriptionsMixin:
@@ -181,7 +181,7 @@ class CommandsSubscriptionsMixin:
         if sub == "add":
             raw_payload = rest
             if not raw_payload and message.is_reply:
-                reply = await message.get_reply_message()
+                reply = await self._rich_file_reply(await message.get_reply_message())
                 if reply and getattr(reply, "file", None):
                     data_bytes = await reply.download_media(bytes)
                     raw_payload = data_bytes.decode("utf-8", errors="replace") if data_bytes else ""
@@ -247,9 +247,9 @@ class CommandsSubscriptionsMixin:
 
             if sub in {"auto", "autorefresh"}:
                 val_s = rest.lower()
-                if val_s in {"on", "1", "true", "yes", "вкл"}:
+                if _parse_switch(val_s) is True:
                     new_val = agy_pool.set_auto_refresh(True)
-                elif val_s in {"off", "0", "false", "no", "выкл"}:
+                elif _parse_switch(val_s) is False:
                     new_val = agy_pool.set_auto_refresh(False)
                 elif not val_s:
                     new_val = agy_pool.set_auto_refresh()
