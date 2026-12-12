@@ -3,7 +3,9 @@
 import re
 import os
 import time
+import base64
 import asyncio
+import shutil
 import tempfile
 import contextlib
 from datetime import datetime, timezone
@@ -12,6 +14,7 @@ from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
 from herokutl.utils import get_display_name, get_peer_id
 from gnx import safe_fs as gnx_safe_fs
+from gnx.base import _PictureB64, logger
 from gnx.bridge.catalog import BridgeActionError, BridgeResult, CODEX_TG_MESSAGE_SEARCH_MAX_MATCHES
 
 
@@ -303,7 +306,8 @@ class BridgeTgMessagesMixin:
                 remembered[:CODEX_TG_MESSAGE_SEARCH_MAX_MATCHES],
                 state_prefix="last_bridge_search",
             )
-        return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
+        return self._bridge_result_with_messages(self._merge_codex_bridge_result(user_summary, "\n".join(lines)),
+                                                 remembered)
 
     async def _tg_act_pinned_messages_list(self, ctx) -> str:
         action = ctx.action
@@ -379,7 +383,8 @@ class BridgeTgMessagesMixin:
         lines = [f"<b>Pinned messages - {peer_title}:</b> <code>{len(matches)}</code>"]
         for index, item in enumerate(matches[:limit], 1):
             lines.append(await self._format_codex_bridge_message_read_line(item, index))
-        return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
+        return self._bridge_result_with_messages(self._merge_codex_bridge_result(user_summary, "\n".join(lines)),
+                                                 matches[:limit])
 
     async def _tg_act_message_search(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
@@ -838,6 +843,12 @@ class BridgeTgMessagesMixin:
                 "message_translate:failed"
             )
         if bool(action.get("reply_with_translation")):
+            if any(self._bridge_text_is_secret(translated_text) for _item, translated_text in translated_items):
+                raise BridgeActionError(
+                    "SECRET_TEXT",
+                    "Refused: the translation carries a secret of this userbot (API key, token, session). It never "
+                    "leaves through the bridge. Nothing was sent.",
+                )
             for item, translated_text in translated_items:
                 await self.client.send_message(
                     item["peer"],
@@ -1098,7 +1109,7 @@ class BridgeTgMessagesMixin:
 
         def progress(received, total):
             if received > max_bytes or (total and total > max_bytes):
-                raise BridgeActionError("FILE_TOO_LARGE", "File exceeds codex_tg_max_file_mb")
+                raise BridgeActionError("FILE_TOO_LARGE", "File exceeds the bridge_max_file_mb option")
 
         def note_error(mid, exc):
             errors.append({"chat_id": chat_id, "message_id": mid,
@@ -1171,5 +1182,117 @@ class BridgeTgMessagesMixin:
         text = f"<b>Скачано файлов:</b> {len(files)}"
         for item in files:
             text += f"\n• <code>{utils.escape_html(item['path'])}</code> · {item['size']} bytes"
+        pictures, notes = await self._bridge_media_pictures(files, workspace)
+        if pictures:
+            data["images"] = pictures
+        if notes:
+            text += "\n" + "\n".join(utils.escape_html(line) for line in notes)
         return BridgeResult(text, data=data, ok=not errors,
                             status="partial" if files and errors else None, effect="local_write")
+
+    _MEDIA_PICTURES_MAX = 6
+    _MEDIA_PICTURE_BYTES = 3 * 1024 * 1024
+    _MEDIA_PICTURES_TOTAL_BYTES = 5 * 1024 * 1024
+    _MEDIA_VIDEO_BYTES = 64 * 1024 * 1024
+    _MEDIA_VIDEO_FRAMES = 3
+    _IMAGE_BRANDS = (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis")
+
+    @classmethod
+    def _media_kind(cls, head: bytes) -> str:
+        if head[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return "image/webp"
+        if head[4:8] == b"ftyp":
+            size = int.from_bytes(head[:4], "big")
+            if len(head) < 12 or not 16 <= size <= 1024:
+                return ""
+            return "" if head[8:12] in cls._IMAGE_BRANDS else "video"
+        if head[:4] == b"\x1a\x45\xdf\xa3":
+            return "video"
+        return ""
+
+    @staticmethod
+    def _write_private_file(path: str, raw: bytes) -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+
+    @staticmethod
+    def _video_container(head: bytes) -> str:
+        return "mov" if head[4:8] == b"ftyp" else "matroska"
+
+    async def _bridge_media_pictures(self, files, workspace) -> tuple:
+        pictures, notes, skipped = [], [], 0
+        if not gnx_safe_fs:
+            return pictures, notes
+        limit = self._MEDIA_PICTURES_MAX
+
+        spent = 0
+
+        def add(mime, raw, alt) -> bool:
+            nonlocal spent
+            if spent + len(raw) > self._MEDIA_PICTURES_TOTAL_BYTES:
+                return False
+            spent += len(raw)
+            pictures.append({"mime_type": mime, "data": _PictureB64(base64.b64encode(raw).decode("ascii")),
+                             "alt": alt, "emoji_id": ""})
+            return True
+
+        for item in files or ():
+            name = str(item.get("filename") or "")
+            path = str(item.get("absolute_path") or "")
+            if len(pictures) >= limit:
+                skipped += 1
+                continue
+            head = await utils.run_sync(gnx_safe_fs.head_bytes, path, workspace, 16)
+            kind = self._media_kind(head) if head else ""
+            if not kind:
+                continue
+            raw = await utils.run_sync(
+                gnx_safe_fs.read_bytes, path, workspace,
+                max_bytes=self._MEDIA_PICTURE_BYTES if kind.startswith("image/") else self._MEDIA_VIDEO_BYTES)
+            if raw is None:
+                notes.append(f"{name}: too big to attach as a picture, open the file instead.")
+                continue
+            if kind.startswith("image/"):
+                if not add(kind, raw, name):
+                    skipped += 1
+            elif kind == "video":
+                frames_dir = tempfile.mkdtemp(prefix="gnx-frames-")
+                copy = os.path.join(frames_dir, "video.mp4")
+                frames = []
+                try:
+                    await utils.run_sync(self._write_private_file, copy, raw)
+                    raw = None
+                    try:
+                        frames = await self._extract_video_keyframes(
+                            copy, count=self._MEDIA_VIDEO_FRAMES, out_dir=frames_dir,
+                            container=self._video_container(head)) or []
+                    except Exception:
+                        logger.debug("bridge: key frames of %s failed", name, exc_info=True)
+                    shown = 0
+                    for frame in frames:
+                        if len(pictures) >= limit:
+                            break
+                        with open(frame, "rb") as fh:
+                            if not add("image/jpeg", fh.read(self._MEDIA_PICTURE_BYTES), f"{name} (frame {shown + 1})"):
+                                skipped += 1
+                                break
+                        shown += 1
+                    if shown:
+                        notes.append(f"{name}: a video, {shown} key frame(s) attached; the whole file is at {item.get('path')}.")
+                except OSError:
+                    logger.debug("bridge: the private copy of %s could not be written", name, exc_info=True)
+                finally:
+                    shutil.rmtree(frames_dir, ignore_errors=True)
+        if pictures:
+            notes.insert(0, "Attached as pictures to this result, in order: "
+                         + ", ".join(p["alt"] for p in pictures)
+                         + ". Look at them here, no need to open the files.")
+        if skipped:
+            notes.append(f"{skipped} more file(s) not shown as pictures (at most {limit} pictures and "
+                         f"{self._MEDIA_PICTURES_TOTAL_BYTES // (1024 * 1024)} MB at once); they are saved, open them by path.")
+        return pictures, notes

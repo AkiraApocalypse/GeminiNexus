@@ -99,7 +99,7 @@ class UiTextMixin:
         return gnx_net_egress.hide_proxy_address(text, raws + [extra])
 
     def _handle_error(self, e: Exception) -> str:
-        return self._hide_proxy_address(self._error_text(e))
+        return self._own_prefix(self._hide_proxy_address(self._error_text(e)), plain=True)
 
     def _error_text(self, e: Exception) -> str:
         logger.exception("Gemini execution error")
@@ -153,9 +153,24 @@ class UiTextMixin:
             return self.strings["no_api_key"]
         return self.strings["generic_error"].format(utils.escape_html(msg))
 
+    @staticmethod
+    def _strip_blocks(text: str, opener: str, closer: str) -> str:
+        parts, pos = [], 0
+        while True:
+            start = text.find(opener, pos)
+            if start < 0:
+                break
+            end = text.find(closer, start + len(opener))
+            if end < 0:
+                break
+            parts.append(text[pos:start])
+            pos = end + len(closer)
+        parts.append(text[pos:])
+        return "".join(parts)
+
     def _markdown_to_html(self, text: str) -> str:
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-        text = re.sub(r"<thought>.*?</thought>", "", text, flags=re.DOTALL)
+        text = self._strip_blocks(text, "<think>", "</think>")
+        text = self._strip_blocks(text, "<thought>", "</thought>")
         text = re.sub(r"(?i)<br\s*/?>", "\n", text)
         def heading_replacer(match): level=len(match.group(1)); title=match.group(2).strip(); indent="   " * (level - 1); return f"{indent}<b>{title}</b>"
         text=re.sub(r"^(#+)\s+(.*)", heading_replacer, text, flags=re.MULTILINE)

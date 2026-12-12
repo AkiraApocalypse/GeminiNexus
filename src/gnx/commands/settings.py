@@ -88,7 +88,7 @@ class CommandsSettingsMixin:
             status_msg = await self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)
             if status_msg:
                 with contextlib.suppress(Exception):
-                    await status_msg.edit(initial_text + f"\n\n⚠️ {utils.escape_html(' | '.join(warnings))}")
+                    await status_msg.edit(self._own_prefix(initial_text + f"\n\n⚠️ {utils.escape_html(' | '.join(warnings))}"))
         else:
             status_task = asyncio.create_task(
                 self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)

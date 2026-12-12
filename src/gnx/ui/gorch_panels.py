@@ -57,7 +57,7 @@ class GorchPanelsMixin:
         ic_master = self._ui_icon("crown", "👑")
         ic_team = self._ui_icon("tools", "🧩")
 
-        status_line = "✓ <b>Активен в .g</b>" if is_primary else "Не выбран (разовый запуск: <code>.gorch текст</code>)"
+        status_line = f"✓ <b>Активен в {self._hint('g')}</b>" if is_primary else "Не выбран (разовый запуск: <code>.gorch текст</code>)"
         lines = [
             f"{ic_brain} <b>Конструктор Оркестратора моделей</b>",
             f"Провайдер в <code>.g</code>: {status_line}",
@@ -82,7 +82,7 @@ class GorchPanelsMixin:
 
         btns = [
             [{
-                "text": "✓ Вкл. в .g (выключить)" if is_primary else "Сделать активным для .g",
+                "text": f"✓ Вкл. в {self._hint('g', html=False)} (выключить)" if is_primary else f"Сделать активным для {self._hint('g', html=False)}",
                 "callback": self._gorch_toggle_active_cb,
             }],
         ]
@@ -119,7 +119,7 @@ class GorchPanelsMixin:
             {"text": "⚙️ Раунды/Таймаут", "callback": self._gorch_settings_cb},
         ])
         btns.append([
-            {"text": "⬅️ Назад в .gcfg", "callback": self._gcfg_home_cb},
+            {"text": f"⬅️ Назад в {self._hint('gcfg', html=False)}", "callback": self._gcfg_home_cb},
             {"text": "❌ Закрыть", "callback": self._gorch_close_cb},
         ])
         return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
@@ -448,10 +448,10 @@ class GorchPanelsMixin:
         current = self._normalize_provider_name()
         if current == "orchestrator":
             prov = self._gorch_restore_previous_provider()
-            note = f"Переключено обратно на {self._provider_label(prov)} (Оркестратор доступен через .gorch)"
+            note = f"Переключено обратно на {self._provider_label(prov)} (Оркестратор доступен через {self._hint('gorch', html=False)})"
         else:
             self._gorch_enable_for_g()
-            note = "Оркестратор включён для .g!"
+            note = f"Оркестратор включён для {self._hint('g', html=False)}!"
         text, btns = self._gorch_home_view()
         await self._panel_edit(call, text, btns)
         with contextlib.suppress(Exception):

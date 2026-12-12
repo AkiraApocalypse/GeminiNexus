@@ -30,6 +30,9 @@ class UiDispatchMixin:
         orch_trace_uid: str = None,
         orch_contrib_count: int = 0,
         pin_tool_log: bool = False,
+        private: bool = False,
+        window_used: int = None,
+        window_fixed: bool = False,
     ):
         await self._refresh_dynamic_placeholders()
         text_to_send = self._compose_response_html(
@@ -65,23 +68,54 @@ class UiDispatchMixin:
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
         target = status_msg or call
         if self.config.get("rich_messages"):
-            rich_md = self._compose_rich_markdown(
-                provider=provider,
-                model=target_model,
-                request_text=request_text_for_display,
-                result_text=result_text,
-                mem_indicator=mem_indicator,
-                elapsed=_elapsed,
-                input_tokens=_tokens_in,
-                output_tokens=_tokens_out,
-                attempt=attempt,
-                search_icon=search_icon,
-                tool_trace=tool_trace,
-                extra_html=low_line,
-                buttons=buttons,
-            )
-            if rich_md and await self._send_rich_final(target, rich_md):
-                self._rich_register_unit_buttons(target, buttons)
+            rich_buttons = buttons
+            inline_rows = []
+            if buttons is not None and not private:
+                inline_rows = self._compact_button_rows(chat_id) + (
+                    [] if window_fixed else self._window_button_rows(chat_id, base_message_id, window_used))
+
+            def compose_rich(inline, keyboard, place="blocks"):
+                return self._compose_rich_markdown(
+                    provider=provider,
+                    model=target_model,
+                    request_text=request_text_for_display,
+                    result_text=result_text,
+                    mem_indicator=mem_indicator,
+                    elapsed=_elapsed,
+                    input_tokens=_tokens_in,
+                    output_tokens=_tokens_out,
+                    attempt=attempt,
+                    search_icon=search_icon,
+                    tool_trace=tool_trace,
+                    extra_html=low_line,
+                    buttons=keyboard,
+                    inline_buttons=inline,
+                    inline_place=place,
+                )
+
+            refused = self.__dict__.setdefault("_rich_refused_places", set())
+            places = [p for p in ("title", "blocks") if p not in refused] + ["end"] if inline_rows else ["end"]
+            sent, failed = False, []
+            rich_md = ""
+            for place in places:
+                if place == "end":
+                    shown_rows, shown_inline = list(rich_buttons or []) + inline_rows, []
+                    if not inline_rows:
+                        shown_rows = rich_buttons
+                else:
+                    shown_rows, shown_inline = rich_buttons, inline_rows
+                rich_md = compose_rich(shown_inline, shown_rows, place)
+                if not rich_md:
+                    continue
+                if await self._send_rich_final(target, rich_md):
+                    sent = True
+                    rich_buttons, inline_rows = shown_rows, shown_inline
+                    break
+                failed.append(place)
+            if sent and failed:
+                refused.update(p for p in failed if p != "end")
+            if sent:
+                self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
                 return
@@ -250,6 +284,7 @@ class UiDispatchMixin:
                     "pin_tool": bool(pin_tool_log),
                     "orch_uid": orch_trace_uid or "",
                     "orch_count": int(orch_contrib_count or 0),
+                    "private": bool(private),
                 },
             )
             if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):

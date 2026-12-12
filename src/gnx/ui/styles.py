@@ -14,6 +14,26 @@ from gnx import timezone_utils as gnx_tz_utils
 from gnx.ui import renderer as gnx_renderer, theme_engine as gnx_theme_engine
 from ..base import RichPanelText, logger
 
+_HINT_PATTERNS: dict = {}
+
+
+def _command_hint_re(cls, markup: bool):
+    pattern = _HINT_PATTERNS.get((cls, markup))
+    if pattern is None:
+        names = {"cfg", "config"}
+        for attr in dir(cls):
+            func = getattr(cls, attr, None)
+            if getattr(func, "is_command", False):
+                names.add(attr[:-3] if attr.endswith("cmd") else attr)
+                names.update(getattr(func, "aliases", None) or [])
+                if getattr(func, "alias", None):
+                    names.add(func.alias)
+        union = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+        before, after = (r"(?<=<code>)", r"(?=[^\n]*</code>)") if markup else (r"(?<![\w./\\-])", "")
+        pattern = _HINT_PATTERNS[(cls, markup)] = re.compile(
+            before + r"\.(?=(?:%s)(?![\w/\\-]|\.\w))" % union + after)
+    return pattern
+
 
 class UiStylesMixin:
     _UI_EDIT_UNSET = object()
@@ -84,7 +104,24 @@ class UiStylesMixin:
             return gnx_theme_engine.ui_ascii_panel(title, sections, footer=footer)
         return "\n".join(str(s) for s in sections if s)
 
+    def _hint(self, command: str, html: bool = True) -> str:
+        get = getattr(self, "get_prefix", None)
+        prefix = str(get() or ".") if callable(get) else "."
+        return (utils.escape_html(prefix) if html else prefix) + command
+
+    def _own_prefix(self, text, plain: bool = False):
+        if not isinstance(text, str):
+            return text
+        prefix = self._hint("")
+        if prefix == ".":
+            return text
+        shown = _command_hint_re(type(self), not plain).sub(lambda m: prefix, text)
+        if isinstance(text, RichPanelText):
+            return RichPanelText(shown, [self._own_prefix(part, plain) for part in text.sections])
+        return shown
+
     def _apply_ui_theme_text(self, text: str, *, promote_leading: bool = False) -> str:
+        text = self._own_prefix(text)
         if gnx_theme_engine:
             return gnx_theme_engine.apply_ui_theme_text(
                 text,
@@ -258,6 +295,7 @@ class UiStylesMixin:
             return False
 
     async def _panel_edit(self, entity, text, reply_markup=None):
+        text = self._own_prefix(text)
         if self._rich_enabled() and isinstance(text, str) and text.strip():
             if await self._panel_try_rich(entity, text, reply_markup):
                 return True
@@ -269,6 +307,8 @@ class UiStylesMixin:
         return None
 
     async def _panel_form(self, **kwargs):
+        if "text" in kwargs:
+            kwargs["text"] = self._own_prefix(kwargs["text"])
         if set(kwargs) <= {"text", "message", "reply_markup"}:
             form = await self._panel_open_rich(kwargs.get("message"), kwargs.get("text"), kwargs.get("reply_markup"))
             if form:
@@ -351,7 +391,7 @@ class UiStylesMixin:
             except Exception:
                 return str(date_value)
 
-    def _format_memory_indicator(self, pairs_count: int, is_global: bool = False, full_mem: bool = False, is_premium: bool = None, auto_win: int = None, memory_slice: tuple = None, notes_count: int = 0) -> str:
+    def _format_memory_indicator(self, pairs_count: int, is_global: bool = False, full_mem: bool = False, is_premium: bool = None, auto_win: int = None, memory_slice: tuple = None, notes_count: int = 0, manual_win: int = None) -> str:
         max_hist = self.config.get("max_history_length", 800)
         win_on = bool(self.config.get("sliding_window"))
         win_size = int(self.config.get("sliding_window_size") or 5)
@@ -364,6 +404,8 @@ class UiStylesMixin:
                 m_parts.append("full")
             elif auto_win is not None:
                 m_parts.append(f"w{win_size}·auto:{auto_win}" if win_on else f"auto:{auto_win}")
+            elif manual_win is not None:
+                m_parts.append(f"w{win_size}·man:{manual_win}" if win_on else f"man:{manual_win}")
             elif win_on:
                 m_parts.append(f"w{win_size}")
             if notes_count > 0:
@@ -403,6 +445,11 @@ class UiStylesMixin:
                 inner += f" · {lock_icon} {win_size} (авто: {auto_win})"
             else:
                 inner += f" · {lock_icon} авто: {auto_win}"
+        elif manual_win is not None:
+            if win_on:
+                inner += f" · {lock_icon} {win_size} (вручную: {manual_win})"
+            else:
+                inner += f" · {lock_icon} вручную: {manual_win}"
         elif win_on:
             inner += f" · {lock_icon} {win_size}"
 
@@ -449,7 +496,7 @@ class UiStylesMixin:
     async def _open_fast_panel(self, message: Message, text: str, reply_markup: list, timeout: float = 8.5):
         themed_text = self._apply_ui_theme_text(text, promote_leading=True)
         if getattr(text, "sections", None):
-            themed_text = RichPanelText(themed_text, text.sections)
+            themed_text = RichPanelText(themed_text, self._own_prefix(text).sections)
         themed_markup = self._theme_buttons(reply_markup)
         form = await self._panel_open_rich(message, themed_text, themed_markup)
         if form:

@@ -21,7 +21,8 @@ from gnx.bridge.catalog import (
     BridgeActionError,
     BridgeResult,
 )
-from ..base import _PictureB64, _gnx_secret_reason_with, _scrub_secrets, _set_secret_source, logger
+from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _scrub_secrets, _set_secret_source,
+                    logger)
 
 
 class BridgeGuardsMixin:
@@ -124,24 +125,29 @@ class BridgeGuardsMixin:
     def _bridge_known_secrets(self) -> list:
         out = set()
 
-        def take(value):
+        def take(value, from_option=False):
             if isinstance(value, (list, tuple, set)):
                 for item in value:
-                    take(item)
+                    take(item, from_option)
                 return
             if not isinstance(value, str):
                 return
-            for part in re.split(r"[\s,;|]+", value):
-                part = part.strip().strip("'\"")
+            parts = [part.strip().strip("'\"") for part in re.split(r"[\s,;|]+", value)]
+            parts = [part for part in parts if part]
+            for part in parts:
                 if (len(part) >= 12 and not part.lower().startswith(("http://", "https://"))
                         and not re.fullmatch(r"[a-z][a-z_.\-]*", part)):
+                    word = part.strip("()[]«».,:!?#")
+                    if (from_option and len(parts) > 1 and word.replace("-", "").isalpha()
+                            and (not word.isascii() or word.istitle())):
+                        continue
                     out.add(part)
 
         with contextlib.suppress(Exception):
             for name in list(self.config.keys()):
                 if self._KNOWN_SECRET_OPTION_RE.search(str(name)):
                     with contextlib.suppress(Exception):
-                        take(self.config[name])
+                        take(self.config[name], from_option=True)
         with contextlib.suppress(Exception):
             own = self._own_proxy_raw()
             if own:
@@ -202,7 +208,7 @@ class BridgeGuardsMixin:
     def _bridge_file_guard(self, action_name: str, action: dict) -> bool:
         action = action or {}
         if action_name == "telegram_eval":
-            return True
+            return not self._eval_sandbox_ready()
         self._bridge_command_guard(action_name, action)
         files = self._bridge_local_file_values(action)
         for value in files:
@@ -419,7 +425,7 @@ class BridgeGuardsMixin:
                 )
             text = str(getattr(message, "message", None) or getattr(message, "text", None) or "")
             plain = self._rich_plain_text(message)
-            if known and any(k in text or k in plain for k in known):
+            if (known and any(k in text or k in plain for k in known)) or _has_secret_shape(text) or _has_secret_shape(plain):
                 raise BridgeActionError(
                     "SECRET_TEXT",
                     "Refused: this message carries a secret of this userbot (API key, token). It never leaves through "
@@ -436,19 +442,37 @@ class BridgeGuardsMixin:
             )
         self._bridge_check_resend(messages)
 
+    _BRIDGE_EGRESS_READS = frozenset({
+        "telegram_web_search", "telegram_web_fetch", "web.search", "web.fetch", "utility.web_search",
+        "utility.web_fetch", "telegram_inline_query", "telegram_ask_user",
+    })
+    _BRIDGE_SENDING_FIELDS = ("reply_text", "send", "send_to", "deliver_to", "deliver_target", "forward_to",
+                              "reply_with_translation")
+
+    def _bridge_text_is_secret(self, value, known=None) -> bool:
+        known = self._bridge_known_secrets() if known is None else known
+        if known:
+            if isinstance(value, (bytes, bytearray)):
+                if any(k.encode() in value for k in known):
+                    return True
+            elif isinstance(value, str) and any(k in value for k in known):
+                return True
+        return _has_secret_shape(value)
+
     def _bridge_outgoing_secret_guard(self, action_name: str, action: dict) -> None:
-        if (self._bridge_action_specs().get(action_name) or {}).get("effect", "write") == "read":
+        name = self._normalize_codex_tg_action_name(action_name)
+        effect = (self._bridge_action_specs().get(name) or {}).get("effect", "write")
+        sends_text = any((action or {}).get(key) for key in self._BRIDGE_SENDING_FIELDS)
+        if effect == "read" and name not in self._BRIDGE_EGRESS_READS and not sends_text:
             return
         known = self._bridge_known_secrets()
-        if not known:
-            return
         found = []
 
         def walk(value, depth=0):
             if found or depth > 8:
                 return
-            if isinstance(value, str):
-                if any(k in value for k in known):
+            if isinstance(value, (str, bytes, bytearray)):
+                if self._bridge_text_is_secret(value, known):
                     found.append(True)
             elif isinstance(value, dict):
                 for k2, v2 in value.items():
@@ -540,6 +564,8 @@ class BridgeGuardsMixin:
 
     def _requires_agent_tool_confirmation(self, action_name: str, action: dict) -> bool:
         if self._is_yolo_active():
+            return False
+        if self._normalize_codex_tg_action_name(action_name) == "telegram_eval" and self._eval_sandbox_ready():
             return False
         level = self._agent_tool_confirmation_level(self._normalize_codex_tg_action_name(action_name), action or {})
         if not level:

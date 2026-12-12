@@ -13,7 +13,7 @@ from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
 from herokutl.tl.types import DocumentAttributeFilename
 from herokutl.utils import get_display_name, get_peer_id
-from gnx.bridge.catalog import BRIDGE_MEMORY_ITEMS, BRIDGE_MEMORY_MAX_CHARS
+from gnx.bridge.catalog import BRIDGE_MEMORY_ITEMS, BRIDGE_MEMORY_MAX_CHARS, _BRIDGE_REQUEST
 from ..base import logger
 
 
@@ -593,6 +593,10 @@ class BridgeHelpersMixin:
         action = self._normalize_codex_tg_action_name(observation.get("action") or "")
         if not action or action in self._BRIDGE_MEMORY_SKIP_ACTIONS:
             return
+        request = _BRIDGE_REQUEST.get()
+        for key in (chat_id, getattr(request, "origin_chat_id", 0) or None):
+            if key is not None and not self._is_memory_enabled(str(key)):
+                return
         digest = self._bridge_memory_digest(observation)
         if not digest:
             return

@@ -245,7 +245,7 @@ class CommandsDiagnosticsMixin:
             runner = getattr(self, "_xray_runner", None)
             up = runner is not None and runner.alive and runner.link == proxy_raw
             lines.append(f"• <b>proxy:</b> <code>{utils.escape_html(gnx_xray.describe(proxy_raw))}</code> - "
-                         f"xray {'запущен' if up else 'не запущен'} (.gcfg → 🌐 Сеть)")
+                         f"xray {'запущен' if up else 'не запущен'} ({self._hint('gcfg')} → 🌐 Сеть)")
         elif proxy_raw:
             _, warning = self._normalize_proxy_url(proxy_raw)
             if warning:

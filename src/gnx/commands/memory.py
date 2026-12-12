@@ -92,7 +92,7 @@ class CommandsMemoryMixin:
                 entity=await self.client.get_entity(chat_id)
                 name=get_display_name(entity)
             except Exception: name=f"Unknown ({chat_id})"
-            out.append(self.strings["memory_chat_line"].format(name, chat_id))
+            out.append(self.strings["memory_chat_line"].format(utils.escape_html(name), chat_id))
         if not out:
             await self._ui_answer(message, self.strings["no_memory_found"]); return
         await self._ui_answer(message, "\n".join([self.strings["memory_chats_title"].format(len(out)), *out]))
@@ -239,7 +239,11 @@ class CommandsMemoryMixin:
         chat_id=utils.get_chat_id(message)
         self.memory_disabled_chats.add(str(chat_id))
         self._save_memory_disabled_chats()
-        await self._ui_answer(message, "Память в этом чате отключена.")
+        await self._ui_answer(
+            message,
+            "Память в этом чате отключена: новое не записывается, а модель не видит ни прежнюю историю, "
+            "ни заметки, ни темы. Сохранённое не удалено, <code>.gmem on</code> вернёт всё как было.",
+        )
 
     async def gmemon(self, message: Message, raw_args: str = None):
         chat_id=utils.get_chat_id(message)
@@ -271,8 +275,7 @@ class CommandsMemoryMixin:
             if "global_context" in self.conversations:
                 del self.conversations["global_context"]
                 self._save_history_sync(gauto=False, chat_key="global_context")
-                if hasattr(self, "_agy_conversations"):
-                    self._agy_conversations.pop("global_context", None)
+                self._forget_agy_sessions(["global_context"])
                 await self._ui_answer(message, self.strings["gres_global_cleared"])
             else:
                 await self._ui_answer(message, self.strings["gres_no_global"])
@@ -295,8 +298,7 @@ class CommandsMemoryMixin:
                  return await self._ui_answer(message, self.strings["no_memory_to_fully_clear"])
             for k in keys_to_delete:
                 del self.conversations[k]
-            if hasattr(self, "_agy_conversations"):
-                self._agy_conversations.clear()
+            self._forget_agy_sessions()
             self._save_history_sync(gauto=False)
             self._clear_pager_cache()
             await self._ui_answer(message, self.strings["memory_fully_cleared"].format(len(keys_to_delete)))

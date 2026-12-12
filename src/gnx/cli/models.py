@@ -231,6 +231,10 @@ class CliModelsMixin:
             return self._sanitize_agy_model(cand, eff)
         return per or fallback_model or self.config["model_name"]
 
+    def _cli_target_sys(self, provider: str, sys_p) -> str:
+        base = sys_p if sys_p else self._per_cli_system_prompt(provider)
+        return base if provider in {"agy", "antigravity"} else self._with_secrets_directive(base)
+
     def _per_cli_system_prompt(self, provider: str) -> str:
         keys = {
             "agy": "agy_system_prompt",

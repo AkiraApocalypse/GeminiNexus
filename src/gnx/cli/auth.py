@@ -71,6 +71,16 @@ class CliAuthMixin:
             return local
         return ""
 
+    def _cli_program(self, provider: str) -> str:
+        configured = str(self.config.get(self.CLI_BOOTSTRAP_SPECS[provider]["path_cfg"], "") or "").strip()
+        search = gnx_paths.build_cli_path_env(os.environ.get("PATH")) if gnx_paths else None
+        name = configured or self.CLI_BOOTSTRAP_SPECS[provider]["binary_name"]
+        found = shutil.which(name, path=search) or self._get_cli_binary(provider)
+        if found:
+            return found
+        raise RuntimeError(f"{self._provider_label(provider)} не установлен на сервере. Установить: "
+                           f"{self._hint('gcfg', html=False)}, страница этого движка.")
+
     def _agy_uses_api_keys(self) -> bool:
         return str(self.config.get("agy_auth") or "subscription").strip().lower() == "api_key"
 
@@ -136,10 +146,10 @@ class CliAuthMixin:
                         "callback": self._cli_auth_set_cb,
                         "args": (p, m, origin),
                     }
-                    for m, label in (("subscription", "👤 Подписка"), ("api_key", "🔑 API-ключ"))
+                    for m, label in (("subscription", "💸 Подписка"), ("api_key", "🔑 API-ключ"))
                 ]]
             row.append({
-                "text": f"{names[p]}: {'🔑 API' if mode == 'api_key' else '👤 подписка'}",
+                "text": (f"🔑 {names[p]}: API" if mode == "api_key" else f"💸 {names[p]}: подписка"),
                 "callback": self._cli_auth_set_cb,
                 "args": (p, "api_key" if mode != "api_key" else "subscription", origin),
             })

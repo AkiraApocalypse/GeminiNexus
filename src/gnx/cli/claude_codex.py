@@ -7,11 +7,11 @@ import time
 import asyncio
 import json
 import contextlib
-import signal
 from typing import Optional
 from gnx import paths as gnx_paths
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _scrub_secrets, logger
+from ..base import (ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _kill_process_tree, _scrub_secrets,
+                    logger)
 
 
 class CliClaudeCodexMixin:
@@ -433,8 +433,7 @@ class CliClaudeCodexMixin:
                     ev = sess_obj.get("cancel_event")
                     if ev:
                         await ev.wait()
-                        with contextlib.suppress(Exception):
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        _kill_process_tree(proc)
                 cancel_task = asyncio.create_task(_watch_cancel())
 
             try:
@@ -450,8 +449,7 @@ class CliClaudeCodexMixin:
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
                 if proc and proc.returncode is None:
-                    with contextlib.suppress(Exception):
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    _kill_process_tree(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
 

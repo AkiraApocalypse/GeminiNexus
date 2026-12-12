@@ -1,6 +1,7 @@
 """Rich-сообщения."""
 
 import re
+import html
 import time
 import random
 import contextlib
@@ -149,7 +150,7 @@ class UiRichMixin:
     def _rich_enabled(self) -> bool:
         return bool(self.config.get("rich_messages"))
 
-    def _rich_buttons_html(self, rows) -> str:
+    def _rich_buttons_html(self, rows, align: str = "", bare: bool = False) -> str:
         from html import escape as _attr
 
         rows = [list(row) for row in (rows or []) if row]
@@ -175,6 +176,7 @@ class UiRichMixin:
                 if is_emoji is None or is_emoji(char):
                     emoji_chars.setdefault(str(doc_id), char)
         out = []
+        flat = []
         for row in rows:
             cells = []
             for btn in row:
@@ -200,8 +202,12 @@ class UiRichMixin:
                 if style in {"primary", "danger", "success"}:
                     attrs += f' style="{style}"'
                 cells.append(f"<tg-button {attrs}>{label}</tg-button>")
+            flat.extend(cells)
             if cells:
-                out.append("<tg-button-row>" + "".join(cells) + "</tg-button-row>")
+                row_open = f'<tg-button-row align="{align}">' if align in {"left", "center", "right"} else "<tg-button-row>"
+                out.append(row_open + "".join(cells) + "</tg-button-row>")
+        if bare:
+            return " ".join(flat)
         return "\n\n".join(out)
 
     def _rich_register_unit_buttons(self, target, rows) -> None:
@@ -238,6 +244,8 @@ class UiRichMixin:
                 what = "пары реплик в памяти чата / лимит"
             elif "FULL" in plain.upper():
                 what = "вся история без скользящего окна"
+            elif "вручную" in plain or "man:" in plain:
+                what = "скользящее окно, выбранное кнопкой «Окно поменьше»"
             elif "авто" in plain or "auto" in plain:
                 what = "скользящее окно (подобрано автоматически)"
             elif re.search(r"\d+\s*-\s*\d+", plain):
@@ -276,10 +284,37 @@ class UiRichMixin:
             parts.append(buttons)
         return "\n\n".join(parts)
 
+    _MODEL_BUTTON_TAG = re.compile(r"""(<tg-button\b(?:[^<>"']|"[^"]{0,1500}"|'[^']{0,1500}'){0,1500}>)|<tg-button""", re.I)
+    _MODEL_BUTTON_ATTR = re.compile(r"""(?<![^\s"'<>/=])(?P<name>[^\s"'<>/=]+)(?P<eq>\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s>]+)""")
+
+    @classmethod
+    def _rich_tame_model_buttons(cls, body: str) -> str:
+        if "<tg-button" not in body.lower():
+            return body
+
+        def attribute(match):
+            if html.unescape(match.group("name")).strip().lower() == "data":
+                return f'{match.group("name")}{match.group("eq")}"gemini:noop"'
+            return match.group(0)
+
+        def tame(match):
+            if match.group(1) is None:
+                return "&lt;" + match.group(0)[1:]
+            return cls._MODEL_BUTTON_ATTR.sub(attribute, match.group(1))
+
+        return cls._MODEL_BUTTON_TAG.sub(tame, body)
+
+    _EMOJI_INNER_FORBIDDEN = re.compile(r"""[A-Za-z<>"'=&/\\]""")
+
+    @classmethod
+    def _rich_emoji_inner(cls, text: str) -> str:
+        text = text or ""
+        return "\u200b" if not text or cls._EMOJI_INNER_FORBIDDEN.search(text) else text
+
     def _compose_rich_markdown(self, *, provider, model, request_text, result_text, mem_indicator, elapsed,
                                input_tokens, output_tokens, attempt, search_icon="", tool_trace=None,
-                               extra_html="", buttons=None, live=False, ask=None) -> str:
-        body = str(result_text or "").replace("\r\n", "\n").strip()
+                               extra_html="", buttons=None, live=False, ask=None, inline_buttons=None, inline_place="blocks") -> str:
+        body = self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip())
         if not body and not live:
             return ""
         tools_used = self._tool_trace_count(tool_trace) if tool_trace else 0
@@ -308,7 +343,10 @@ class UiRichMixin:
             title += " " + self._rich_icon("5332688668102525212", "⌛")
         if not live and int(attempt or 1) > 1:
             title += f" | попытка {int(attempt)}"
-        parts = [f"<p>{title}</p>"]
+        title_button = ""
+        if inline_buttons and not live and inline_place == "title":
+            title_button = self._rich_buttons_html(inline_buttons, bare=True)
+        parts = [f"<p>{title} {title_button}</p>" if title_button else f"<p>{title}</p>"]
         if body:
             body = self._rich_safe_emoji(body, live=live)
             if live and body.count("```") % 2:
@@ -350,6 +388,10 @@ class UiRichMixin:
                 block = self._rich_details(f"{icon} {summary}", lines[1:] or lines)
                 if block:
                     parts.append(block)
+        inline_html = (self._rich_buttons_html(inline_buttons, align="left")
+                       if inline_buttons and not live and inline_place != "title" else "")
+        if inline_html:
+            parts.append(inline_html)
         buttons_html = self._rich_buttons_html(buttons) if buttons else ""
         if buttons_html:
             parts.append(buttons_html)
@@ -370,14 +412,14 @@ class UiRichMixin:
         text = str(body or "")
         if live:
             text = re.sub(r"<[A-Za-z/][^<>]*$", "", text)
-            text = re.sub(r'<tg-emoji\b[^>]*>([^<]*)$', r"\1", text)
+            text = re.sub(r'<tg-emoji\b[^<>]*>([^<]*)$', lambda m: cls._rich_emoji_inner(m.group(1)), text)
         return cls._RICH_EMOJI_TAG_RE.sub(
-            lambda m: m.group(0) if re.fullmatch(r"\d{5,20}", m.group(1).strip()) else m.group(2), text
+            lambda m: m.group(0) if re.fullmatch(r"\d{5,20}", m.group(1).strip()) else cls._rich_emoji_inner(m.group(2)), text
         )
 
     @classmethod
     def _rich_without_premium_emoji(cls, markdown: str) -> str:
-        return cls._RICH_EMOJI_TAG_RE.sub(lambda m: m.group(2), str(markdown or ""))
+        return cls._RICH_EMOJI_TAG_RE.sub(lambda m: cls._rich_emoji_inner(m.group(2)), str(markdown or ""))
 
     async def _rich_repair_emoji(self, markdown: str):
         cache = self.__dict__.setdefault("_rich_emoji_alts", {})
@@ -401,7 +443,7 @@ class UiRichMixin:
             logger.info("rich: unknown premium emoji sent as plain: %s", ", ".join(unknown)[:200])
         repaired = self._RICH_EMOJI_TAG_RE.sub(
             lambda m: f'<tg-emoji emoji-id="{m.group(1).strip()}">{cache[m.group(1).strip()]}</tg-emoji>'
-            if cache.get(m.group(1).strip()) else m.group(2),
+            if cache.get(m.group(1).strip()) else self._rich_emoji_inner(m.group(2)),
             markdown,
         )
         return repaired if repaired != markdown else None

@@ -18,6 +18,13 @@ from ..base import (
 
 
 class CommandsAutoMixin:
+    @staticmethod
+    def _chance_percent(value) -> int:
+        try:
+            return int(round(float(value) * 100))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def _gauto_help_text(self) -> str:
         return "\n\n".join(
             [
@@ -65,7 +72,7 @@ class CommandsAutoMixin:
         if not args_raw:
             chance_cfg = str(self.config.get("chat_reply_chances") or "").strip()
             if not chance_cfg:
-                global_pct = int(round(float(self.config.get("impersonation_reply_chance") or 0.2) * 100))
+                global_pct = self._chance_percent(self.config.get("impersonation_reply_chance") or 0.2)
                 return await self._ui_answer(
                     message,
                     f"\U0001f3b2 <b>gauto chance</b>\n"
@@ -244,7 +251,7 @@ class CommandsAutoMixin:
                     "\n⚠️ Основной провайдер - подписка, а API-ключей нет: автоответ молчит. Добавьте API-ключ (Gemini/OpenAI/…)."
                 )
             if target_chat_id == chat_id:
-                await self._ui_answer(message, self.strings["auto_mode_on"].format(int(self.config["impersonation_reply_chance"] * 100)) + gauto_note)
+                await self._ui_answer(message, self.strings["auto_mode_on"].format(self._chance_percent(self.config["impersonation_reply_chance"])) + gauto_note)
             else:
                 await self._ui_answer(message, self.strings["gauto_state_updated"].format(f"<code>{target_chat_id}</code>", self.strings["gauto_enabled"]))
         elif action == "off":
@@ -328,7 +335,7 @@ class CommandsAutoMixin:
             if abs(cid) == abs(chat_id):
                 reply_chance = chance
                 break
-        if random.random() > reply_chance:
+        if not random.random() <= reply_chance:
             return
         if not self._gauto_take_daily_slot(chat_id):
             return

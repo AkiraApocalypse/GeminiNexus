@@ -41,7 +41,10 @@ class MemoryHistoryMixin:
             except Exception as exc:
                 logger.warning("Gemini: ошибка загрузки pager_cache из SQLite, откат на DB: %s", exc)
         raw = self.db.get(self.strings["name"], DB_PAGER_CACHE_KEY, {})
-        return raw if isinstance(raw, dict) else {}
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _public_pager_entries(self) -> dict:
+        return {k: v for k, v in self.pager_cache.items() if not (isinstance(v, dict) and v.get("private"))}
 
     def _save_pager_entry(self, uid: str, entry: dict) -> None:
         self.pager_cache[uid] = entry
@@ -50,13 +53,15 @@ class MemoryHistoryMixin:
             if oldest_uid is None:
                 break
             self.pager_cache.pop(oldest_uid, None)
+        if entry.get("private"):
+            return
         if self._history_db:
             try:
                 self._history_db.upsert_pager_entry(uid, entry, max_entries=500)
                 return
             except Exception as exc:
                 logger.warning("Gemini: ошибка записи pager_cache (%s) в SQLite: %s", uid, exc)
-        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self.pager_cache)
+        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self._public_pager_entries())
 
     def _delete_pager_entries(self, uids) -> None:
         removed = []
@@ -72,7 +77,7 @@ class MemoryHistoryMixin:
                 return
             except Exception as exc:
                 logger.warning("Gemini: ошибка удаления pager_cache из SQLite: %s", exc)
-        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self.pager_cache)
+        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self._public_pager_entries())
 
     def _clear_pager_cache(self) -> None:
         self.pager_cache.clear()
@@ -82,7 +87,7 @@ class MemoryHistoryMixin:
                 return
             except Exception as exc:
                 logger.warning("Gemini: ошибка очистки pager_cache в SQLite: %s", exc)
-        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self.pager_cache)
+        self.db.set(self.strings["name"], DB_PAGER_CACHE_KEY, self._public_pager_entries())
 
     def _snapshot_history_sync_args(self, ns: str, conversations: dict):
         is_full = bool(self._history_dirty_full.get(ns))
@@ -97,6 +102,13 @@ class MemoryHistoryMixin:
         snap = {k: list(conversations[k]) for k in dirty_keys if k in conversations}
         return snap, dirty_keys
 
+    def _history_remark_dirty(self, ns: str, keys) -> None:
+        self._history_dirty[ns] = True
+        if keys is None:
+            self._history_dirty_full[ns] = True
+        else:
+            self._history_dirty_keys.setdefault(ns, set()).update(keys)
+
     def _history_store(self, ns: str):
         return None if ns in getattr(self, "_history_read_failed", ()) else self._history_db
 
@@ -110,13 +122,21 @@ class MemoryHistoryMixin:
         store = self._history_store(ns)
         if store:
             snap, dirty_keys = self._snapshot_history_sync_args(ns, conversations_to_save)
-            store.sync_chats(ns, snap, dirty_keys=dirty_keys)
+            try:
+                store.sync_chats(ns, snap, dirty_keys=dirty_keys)
+            except BaseException:
+                self._history_remark_dirty(ns, dirty_keys)
+                raise
             return
         self._history_dirty[ns] = False
         self._history_dirty_full[ns] = False
         if ns in self._history_dirty_keys:
             self._history_dirty_keys[ns].clear()
-        self.db.set(self.strings["name"], db_key, conversations_to_save)
+        try:
+            self.db.set(self.strings["name"], db_key, conversations_to_save)
+        except BaseException:
+            self._history_remark_dirty(ns, None)
+            raise
 
     async def _flush_history_namespace_async(self, gauto: bool = False):
         ns = "gauto" if gauto else "main"
@@ -130,41 +150,144 @@ class MemoryHistoryMixin:
         store = self._history_store(ns)
         if store:
             snap, dirty_keys = self._snapshot_history_sync_args(ns, conversations_to_save)
-            await asyncio.to_thread(store.sync_chats, ns, snap, dirty_keys)
+            try:
+                await asyncio.to_thread(store.sync_chats, ns, snap, dirty_keys)
+            except BaseException:
+                self._history_remark_dirty(ns, dirty_keys)
+                raise
             return
         self._history_dirty[ns] = False
         self._history_dirty_full[ns] = False
         if ns in self._history_dirty_keys:
             self._history_dirty_keys[ns].clear()
-        await asyncio.to_thread(
-            self.db.set,
-            self.strings["name"],
-            db_key,
-            conversations_to_save,
-        )
+        try:
+            await asyncio.to_thread(
+                self.db.set,
+                self.strings["name"],
+                db_key,
+                conversations_to_save,
+            )
+        except BaseException:
+            self._history_remark_dirty(ns, None)
+            raise
 
     async def _history_writer_loop(self):
+        failing = set()
         try:
             while True:
                 await asyncio.sleep(2.0)
                 for is_gauto in (False, True):
                     try:
                         await self._flush_history_namespace_async(is_gauto)
+                        failing.discard(is_gauto)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("Gemini: ошибка фонового сохранения истории (gauto=%s): %s", is_gauto, exc)
+                        if is_gauto not in failing:
+                            logger.warning("Gemini: ошибка фонового сохранения истории (gauto=%s), попробую снова: %s", is_gauto, exc)
+                        failing.add(is_gauto)
                 if getattr(self, "_session_stats_dirty", False):
                     self._save_session_stats()
         except asyncio.CancelledError:
             return
 
 
-    def _trim_last_requests(self, max_items: int = 200):
-        if len(self.last_requests) <= max_items:
-            return
-        for key in list(self.last_requests.keys())[:-max_items]:
+    _LAST_REQUESTS_MAX_BYTES = 64 * 1024 * 1024
+
+    @staticmethod
+    def _request_media_size(entry) -> int:
+        parts = entry[0] if isinstance(entry, (tuple, list)) and entry else None
+        total = 0
+        for part in parts if isinstance(parts, (list, tuple)) else ():
+            blob = part.get("inline_data") if isinstance(part, dict) else getattr(part, "inline_data", None)
+            data = blob.get("data") if isinstance(blob, dict) else getattr(blob, "data", None)
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                total += len(data)
+        return total
+
+    def _trim_last_requests(self, max_items: int = 200, max_bytes: int = 0):
+        max_bytes = max_bytes or self._LAST_REQUESTS_MAX_BYTES
+        if len(self.last_requests) > max_items:
+            for key in list(self.last_requests.keys())[:-max_items]:
+                self.last_requests.pop(key, None)
+        marks = getattr(self, "_ephemeral_requests", None)
+        if marks:
+            marks.intersection_update(self.last_requests)
+        sizes = {key: self._request_media_size(entry) for key, entry in self.last_requests.items()}
+        total = sum(sizes.values())
+        for key in list(self.last_requests.keys())[:-1]:
+            if total <= max_bytes:
+                break
+            total -= sizes.get(key, 0)
             self.last_requests.pop(key, None)
+
+    def _remember_request(self, chat_id, message_id, parts, display, ephemeral: bool = False) -> None:
+        key = f"{chat_id}:{message_id}"
+        self.last_requests[key] = (parts, display)
+        marks = self.__dict__.setdefault("_ephemeral_requests", set())
+        if ephemeral:
+            marks.add(key)
+        else:
+            marks.discard(key)
+        self._trim_last_requests()
+
+    def _request_was_one_off(self, chat_id, message_id) -> bool:
+        return f"{chat_id}:{message_id}" in getattr(self, "_ephemeral_requests", ())
+
+    def _request_history(self, history_key: str, chat_id, gauto: bool = False) -> list:
+        if not self._is_memory_enabled(str(chat_id)):
+            return []
+        return self._get_structured_history(history_key, gauto=gauto)
+
+    def _memory_counts(self, history_key: str, chat_id) -> tuple:
+        if not self._is_memory_enabled(str(chat_id)):
+            return 0, 0
+        return len(self._get_structured_history(history_key, gauto=False)) // 2, len(self._get_ai_notes(history_key))
+
+    @staticmethod
+    def _stored_chat(source_chat) -> dict:
+        try:
+            return {"chat_id": int(source_chat)} if source_chat is not None else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _question_index(self, history, message_id, chat_id=None):
+        loose = None
+        for i in range(len(history) - 1, -1, -1):
+            item = history[i]
+            if not self._is_that_question(item, message_id, chat_id):
+                continue
+            try:
+                stored = item.get("chat_id")
+                exact = chat_id is None or (stored if stored is not None else item.get("user_id")) == int(chat_id)
+            except (TypeError, ValueError):
+                exact = True
+            if exact:
+                return i
+            if loose is None:
+                loose = i
+        return loose
+
+    def _is_that_question(self, item, message_id, chat_id=None) -> bool:
+        if not (isinstance(item, dict) and item.get("role") == "user" and item.get("message_id") == message_id):
+            return False
+        if chat_id is None:
+            return True
+        try:
+            stored = item.get("chat_id")
+            if stored is not None:
+                return int(stored) == int(chat_id)
+            owner = item.get("user_id")
+            return owner in (None, int(chat_id), getattr(getattr(self, "me", None), "id", None))
+        except (TypeError, ValueError):
+            return True
+
+    def _history_before_question(self, hist: list, message_id, chat_id=None) -> list:
+        hist = list(hist or [])
+        if message_id is None:
+            return hist[:-2]
+        found = self._question_index(hist, message_id, chat_id)
+        return hist if found is None else hist[:found]
 
     def _is_retryable_generation_error(self, error):
         if isinstance(error, (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError)):
@@ -259,18 +382,30 @@ class MemoryHistoryMixin:
             for item in tool_trace
         )
 
-    def _get_window_ladder(self, raw_hist_len_pairs: int, force_full_memory: bool = False) -> list:
+    _WINDOW_STEPS = (15, 10, 5, 3)
+
+    def _get_window_ladder(self, raw_hist_len_pairs: int, force_full_memory: bool = False, window_cap: int = None) -> list:
         win_on = bool(self.config.get("sliding_window"))
         base_size = int(self.config.get("sliding_window_size") or 5) if win_on and not force_full_memory else None
+        if window_cap:
+            cap = max(1, int(window_cap))
+            base_size = cap if base_size is None else min(base_size, cap)
         if not self.config.get("auto_sliding_window", True):
             return [base_size]
-        ladder_steps = [15, 10, 5, 3]
+        ladder_steps = list(self._WINDOW_STEPS)
         current_turns = base_size if base_size is not None else raw_hist_len_pairs
         ladder = [base_size]
         for step in ladder_steps:
             if step < current_turns and step not in ladder:
                 ladder.append(step)
         return ladder
+
+    def _next_smaller_window(self, used: int, available_pairs: int):
+        limit = min(int(used or 0), int(available_pairs or 0))
+        for step in self._WINDOW_STEPS:
+            if step < limit:
+                return step
+        return None
 
     def _slice_history_by_turns(self, raw_hist: list, win_size: int = None) -> list:
         if not raw_hist:
@@ -331,8 +466,6 @@ class MemoryHistoryMixin:
         return raw_conversations
 
     def _save_history_sync(self, gauto: bool = False, chat_key: Optional[str] = None, force_flush: bool = False):
-        if getattr(self, "_db_broken", False):
-            return
         ns = "gauto" if gauto else "main"
         if chat_key is not None:
             self._history_dirty_keys.setdefault(ns, set()).add(str(chat_key))
@@ -349,8 +482,10 @@ class MemoryHistoryMixin:
 
         try:
             self._flush_history_namespace_sync(gauto)
+            self._db_broken = False
         except Exception as e:
-            logger.error(f"Ошибка сохранения истории Gemini (gauto={gauto}): {e}")
+            if not getattr(self, "_db_broken", False):
+                logger.error(f"Ошибка сохранения истории Gemini (gauto={gauto}): {e}")
             self._db_broken = True
 
     def _gauto_take_daily_slot(self, chat_id) -> bool:
@@ -511,7 +646,8 @@ class MemoryHistoryMixin:
             self._save_history_sync(gauto, chat_key=str(chat_id))
         return hist
 
-    def _update_history(self, chat_id: int, user_parts: list, model_response: str, regeneration: bool = False, message: Message = None, gauto: bool = False):
+    def _update_history(self, chat_id: int, user_parts: list, model_response: str, regeneration: bool = False, message: Message = None, gauto: bool = False,
+                        message_id=None, source_chat=None):
         if not self._is_memory_enabled(str(chat_id)):
             return
         if not model_response or self._is_safety_refusal(model_response):
@@ -527,13 +663,16 @@ class MemoryHistoryMixin:
                     user_id = peer_id
             except (TypeError, ValueError):
                 pass
-        message_id = getattr(message, "id", None)
+        elif source_chat:
+            with contextlib.suppress(TypeError, ValueError):
+                user_id = int(source_chat)
+        if message_id is None:
+            message_id = getattr(message, "id", None)
         user_text = " ".join([p.text for p in user_parts if hasattr(p, "text") and p.text]) or "[ответ на медиа]"
         if regeneration:
             asked = -1
             if message_id is not None:
-                asked = next((i for i in range(len(history) - 1, -1, -1)
-                              if history[i].get("role") == "user" and history[i].get("message_id") == message_id), None)
+                asked = self._question_index(history, message_id, source_chat)
             if asked is not None:
                 answers = [i for i in range(asked + 1, len(history)) if history[i].get("role") == "model"]
                 if answers:
@@ -541,7 +680,8 @@ class MemoryHistoryMixin:
                         {"content": model_response, "date": now})
         else:
             history.extend([
-                {"role": "user", "type": "text", "content": user_text, "date": now, "user_id": user_id, "message_id": message_id},
+                {"role": "user", "type": "text", "content": user_text, "date": now, "user_id": user_id, "message_id": message_id,
+                 **self._stored_chat(source_chat)},
                 {"role": "model", "type": "text", "content": model_response, "date": now},
             ])
         max_len = self.config["max_history_length"]
@@ -551,8 +691,6 @@ class MemoryHistoryMixin:
         conversations[str(chat_id)] = history
         self._save_history_sync(gauto, chat_key=str(chat_id))
         sess_key = "global_context" if self.config.get("global_memory") else str(chat_id)
-        sess_id = self._get_agy_session_id(sess_key)
-        self._write_agy_history_file(sess_id, history)
         if getattr(self, "themes_engine", None) and self.config.get("vector_memory", True) and self.config.get("auto_themes", True) and not gauto and not regeneration:
             self._theme_new_pairs(sess_key, history)
 

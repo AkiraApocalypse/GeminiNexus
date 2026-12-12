@@ -88,13 +88,24 @@ class BridgeAskUserMixin:
         timeout_min = max(1, int(self._bridge_confirm_timeout() // 60))
         footer = f"<i>Без ответа - отказ через {timeout_min} мин.</i>"
         if action_name == "telegram_eval":
-            lines += [
-                "",
-                "🛡 <b>Код выполнится в песочнице</b>: отдельный процесс без сессии, ключей и файлов бота, "
-                "без сети и shell. Вход в аккаунт, коды входа, платежи (звёзды, подарки, TON) и отложенные команды закрыты.",
-                "⚠️ <b>Но он действует от твоего аккаунта</b>: может писать, читать, удалять сообщения и менять "
-                "чаты. Посмотри код и разреши, если он делает то, о чём ты просил.",
-            ]
+            write = str(action.get("_eval_write") or "").strip()
+            if write:
+                lines += [
+                    f"<b>Хочет изменить:</b> {esc(write[:500])}",
+                    "",
+                    "🛡 <b>Код идёт в песочнице</b>: отдельный процесс без сессии, ключей и файлов бота, без сети и shell. "
+                    "Вход в аккаунт, платежи (звёзды, подарки, TON), критичные действия и отложенные команды закрыты.",
+                    "⚠️ <b>Читать он уже начал без вопросов, это первая запись.</b> Если разрешишь, до конца этого "
+                    "запуска код сможет менять Telegram от твоего аккаунта без новых вопросов. Посмотри код и реши.",
+                ]
+            else:
+                lines += [
+                    "",
+                    "🛡 <b>Код выполнится в песочнице</b>: отдельный процесс без сессии, ключей и файлов бота, "
+                    "без сети и shell. Вход в аккаунт, коды входа, платежи (звёзды, подарки, TON) и отложенные команды закрыты.",
+                    "⚠️ <b>Но он действует от твоего аккаунта</b>: может писать, читать, удалять сообщения и менять "
+                    "чаты. Посмотри код и разреши, если он делает то, о чём ты просил.",
+                ]
             code = str(public.get("code") or "")
             if len(code) > 1800:
                 review = io.BytesIO(code.encode("utf-8"))
@@ -138,27 +149,33 @@ class BridgeAskUserMixin:
         return "\n".join(lines + ["", footer])
 
     async def _confirm_agent_tool_action(self, status_entity, action_name: str, action: dict) -> bool:
-        if status_entity is None:
+        request = _BRIDGE_REQUEST.get()
+        where = (getattr(request, "origin_chat_id", 0) or 0) or status_entity
+        if where is None:
             return False
         token = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._agent_tool_confirmation_waiters[token] = future
-        request = _BRIDGE_REQUEST.get()
         timeout = self._bridge_confirm_timeout()
         form = None
+        reply_to = ((getattr(request, "origin_message_id", 0) or 0)
+                    or (getattr(request, "source_message_id", 0) or 0)) or None
         try:
             text = self._apply_ui_theme_text(await self._bridge_confirm_text(action_name, action), promote_leading=True)
-            form = await self.inline.form(
-                text,
-                message=status_entity,
-                reply_markup=self._theme_buttons([[
-                    {"text": self.strings["bridge_confirm_run"], "callback": self._agent_tool_confirm_callback, "args": (token, True)},
-                    {"text": self.strings["bridge_confirm_cancel"], "callback": self._agent_tool_confirm_callback, "args": (token, False)},
-                ]]),
-                ttl=int(timeout) + 60,
-                force_me=True,
-                reply_to=(request.source_message_id or None) if request else None,
-            )
+            markup = self._theme_buttons([[
+                {"text": self.strings["bridge_confirm_run"], "callback": self._agent_tool_confirm_callback, "args": (token, True)},
+                {"text": self.strings["bridge_confirm_cancel"], "callback": self._agent_tool_confirm_callback, "args": (token, False)},
+            ]])
+            try:
+                form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
+                                              force_me=True, reply_to=reply_to)
+            except Exception:
+                if reply_to is None:
+                    raise
+                form = None
+            if not form and reply_to is not None:
+                form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
+                                              force_me=True, reply_to=None)
             if not form:
                 return False
             return bool(await asyncio.wait_for(future, timeout=timeout))
@@ -201,9 +218,9 @@ class BridgeAskUserMixin:
         if not options:
             allow_text = True
         multiple = bool(action.get("multiple") or action.get("multi_select") or action.get("multiselect")) and len(options) > 1
-        status, answer = await self._ask_owner(
-            getattr(ctx, "current_chat_id", None), question[:1500], options, allow_text, multiple=multiple
-        )
+        request = _BRIDGE_REQUEST.get()
+        where = (getattr(request, "origin_chat_id", 0) or 0) or getattr(ctx, "current_chat_id", None)
+        status, answer = await self._ask_owner(where, question[:1500], options, allow_text, multiple=multiple)
         minutes = int(self._bridge_ask_timeout() // 60)
         notes = {
             "answered": None,
@@ -261,7 +278,6 @@ class BridgeAskUserMixin:
             "future": future, "options": list(options), "multiple": bool(multiple), "selected": set(),
             "chat_id": chat_id, "created": time.monotonic(),
         }
-        self._ask_user_waiters[token] = waiter
         request = _BRIDGE_REQUEST.get()
         timeout = self._bridge_ask_timeout()
         peer_alive = _IPC_PEER_ALIVE.get()
@@ -269,6 +285,8 @@ class BridgeAskUserMixin:
         waiter["allow_text"] = bool(allow_text)
         rows = self._ask_user_rows(token, waiter)
         live_state = self._rich_live_state_for(chat_id) if self._rich_enabled() else None
+        if live_state is not None and live_state.get("ask"):
+            live_state = None
         minutes = max(1, int(round(timeout / 60)))
         head = (
             "❓ <b>Модель спрашивает</b>\n"
@@ -283,6 +301,18 @@ class BridgeAskUserMixin:
         )
         form = None
         status, answer = "timeout", None
+
+        async def open_form():
+            return await self.inline.form(
+                self._apply_ui_theme_text(head, promote_leading=True),
+                message=chat_id,
+                reply_markup=self._theme_buttons(self._ask_user_rows(token, waiter)),
+                ttl=int(timeout) + 60,
+                force_me=True,
+                reply_to=(request.source_message_id or None) if request else None,
+            )
+
+        self._ask_user_waiters[token] = waiter
         try:
             if live_state is not None:
                 live_state["ask"] = {
@@ -296,26 +326,32 @@ class BridgeAskUserMixin:
                     live_state.get("status_msg") or live_state.get("_call"), live_state["ask"]["rows"]
                 )
                 if live_state.get("rich_failed") or live_state.get("stopped"):
-                    live_state.pop("ask", None)
+                    if (live_state.get("ask") or {}).get("token") == token:
+                        live_state.pop("ask", None)
                     waiter.pop("live_state", None)
                     live_state = None
             if live_state is None:
-                form = await self.inline.form(
-                    self._apply_ui_theme_text(head, promote_leading=True),
-                    message=chat_id,
-                    reply_markup=self._theme_buttons(rows),
-                    ttl=int(timeout) + 60,
-                    force_me=True,
-                    reply_to=(request.source_message_id or None) if request else None,
-                )
+                form = await open_form()
                 if not form:
                     return "unavailable", None
+                logger.info("bridge: ask_user shown in a message of its own")
+            else:
+                logger.info("bridge: ask_user shown in the live message")
             deadline = time.monotonic() + timeout
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     status = "timeout"
                     break
+                if live_state is not None and form is None and live_state.get("rich_failed") and not live_state.get("stopped"):
+                    if (live_state.get("ask") or {}).get("token") == token:
+                        live_state.pop("ask", None)
+                    waiter.pop("live_state", None)
+                    live_state = None
+                    form = await open_form()
+                    if not form:
+                        return "unavailable", None
+                    logger.info("bridge: ask_user moved to a message of its own (the live message refused it)")
                 done, _ = await asyncio.wait({future}, timeout=min(2.0, left))
                 if done:
                     status, answer = future.result()
@@ -339,7 +375,8 @@ class BridgeAskUserMixin:
             self._ask_user_waiters.pop(token, None)
             ls = waiter.pop("live_state", None)
             if ls is not None:
-                ls.pop("ask", None)
+                if (ls.get("ask") or {}).get("token") == token:
+                    ls.pop("ask", None)
                 runner = ls.get("_runner")
                 if callable(runner) and not ls.get("stopped"):
                     with contextlib.suppress(Exception):
@@ -427,7 +464,7 @@ class BridgeAskUserMixin:
             ls = entry.get("live_state")
             if ls is not None and isinstance(ls.get("ask"), dict):
                 ls["ask"]["rows"] = self._theme_buttons(self._ask_user_rows(token, entry))
-                self._rich_register_unit_buttons(ls.get("status_msg"), ls["ask"]["rows"])
+                self._rich_register_unit_buttons(ls.get("status_msg") or ls.get("_call"), ls["ask"]["rows"])
                 with contextlib.suppress(Exception):
                     await ls["_runner"](force=True)
                 return

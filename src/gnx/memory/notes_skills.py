@@ -5,7 +5,8 @@ import time
 import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
-from ..base import AI_SKILLS_FILE, DB_AI_NOTES_KEY, DB_AI_SKILLS_KEY, DEFAULT_AI_SKILLS, logger
+from ..base import (AI_SKILLS_FILE, DB_AI_NOTES_KEY, DB_AI_SKILLS_KEY, DEFAULT_AI_SKILLS,
+                    SECRETS_DIRECTIVE_RU, logger)
 
 
 class MemoryNotesSkillsMixin:
@@ -94,31 +95,32 @@ class MemoryNotesSkillsMixin:
             self._save_ai_notes()
         return cnt
 
-    def _extract_and_apply_ai_notes(self, chat_key: str, text: str) -> tuple:
+    def _extract_and_apply_ai_notes(self, chat_key: str, text: str, apply: bool = True) -> tuple:
         if not text or not self.config.get("ai_notes", True):
             return text, []
         events = []
         add_patterns = [
-            r'\[(?:NOTE|ЗАМЕТКА):\s*([^\]\n]+)\]',
-            r'【(?:NOTE|ЗАМЕТКА):\s*([^】\n]+)】',
+            r'\[(?:NOTE|ЗАМЕТКА):\s{0,50}([^\]\n]{1,1000})\]',
+            r'【(?:NOTE|ЗАМЕТКА):\s{0,50}([^】\n]{1,1000})】',
         ]
         del_patterns = [
-            r'\[(?:DEL_NOTE|DELETE_NOTE|DELNOTE|УДАЛИТЬ_ЗАМЕТКУ):\s*(\d+)\]',
-            r'【(?:DEL_NOTE|DELETE_NOTE|DELNOTE|УДАЛИТЬ_ЗАМЕТКУ):\s*(\d+)】',
+            r'\[(?:DEL_NOTE|DELETE_NOTE|DELNOTE|УДАЛИТЬ_ЗАМЕТКУ):\s{0,50}(\d{1,9})\]',
+            r'【(?:DEL_NOTE|DELETE_NOTE|DELNOTE|УДАЛИТЬ_ЗАМЕТКУ):\s{0,50}(\d{1,9})】',
         ]
-        for pat in add_patterns:
-            for m in re.finditer(pat, text, re.IGNORECASE):
-                note_text = m.group(1).strip()
-                if note_text:
-                    saved = self._add_ai_note(chat_key, note_text)
-                    if saved:
-                        events.append(("add", saved["text"]))
-        for pat in del_patterns:
-            for m in re.finditer(pat, text, re.IGNORECASE):
-                note_num = m.group(1).strip()
-                if note_num:
-                    if self._delete_ai_note(chat_key, note_num):
-                        events.append(("del", note_num))
+        if apply:
+            for pat in add_patterns:
+                for m in re.finditer(pat, text, re.IGNORECASE):
+                    note_text = m.group(1).strip()
+                    if note_text:
+                        saved = self._add_ai_note(chat_key, note_text)
+                        if saved:
+                            events.append(("add", saved["text"]))
+            for pat in del_patterns:
+                for m in re.finditer(pat, text, re.IGNORECASE):
+                    note_num = m.group(1).strip()
+                    if note_num:
+                        if self._delete_ai_note(chat_key, note_num):
+                            events.append(("del", note_num))
         cleaned = text
         for pat in add_patterns + del_patterns:
             cleaned = re.sub(pat, '', cleaned, flags=re.IGNORECASE)
@@ -354,7 +356,13 @@ class MemoryNotesSkillsMixin:
         self._save_ai_skills()
         return cnt
 
-    def _enrich_system_instruction(self, base_instruct: str, history_key: str) -> str:
+    @staticmethod
+    def _with_secrets_directive(text) -> str:
+        text = (text.strip() if isinstance(text, str) else "") or ""
+        text = text.replace(SECRETS_DIRECTIVE_RU, "").strip()
+        return f"{text}\n\n{SECRETS_DIRECTIVE_RU}" if text else SECRETS_DIRECTIVE_RU
+
+    def _enrich_system_instruction(self, base_instruct: str, history_key: str, memory: bool = True) -> str:
         sys_instruct = (base_instruct.strip() if isinstance(base_instruct, str) else "") or ""
 
         if self.knowledge_base:
@@ -362,18 +370,18 @@ class MemoryNotesSkillsMixin:
             kb_addition = f"\n\n[KB_FACTS]:\n{kb_facts}"
             sys_instruct = (sys_instruct + kb_addition) if sys_instruct else kb_addition.strip()
 
-        if self.config.get("inject_notes", True):
+        if memory and self.config.get("inject_notes", True):
             notes = self._get_ai_notes(history_key)
             if notes:
                 notes_lines = "\n".join(f"{i+1}. {n['text']}" for i, n in enumerate(notes))
                 notes_block = f"\n\n[PINNED_NOTES] (учитывай молча, не зачитывай без просьбы):\n{notes_lines}"
                 sys_instruct = (sys_instruct + notes_block) if sys_instruct else notes_block.strip()
 
-        if self.config.get("ai_notes", True):
+        if memory and self.config.get("ai_notes", True):
             notes_guide = "\n\n[NOTES_DIRECTIVE]: Важные факты вне окна сохраняй тегом [NOTE: текст], устаревшие удаляй [DEL_NOTE: №] в конце ответа (теги скрыты от пользователя)."
             sys_instruct = (sys_instruct + notes_guide) if sys_instruct else notes_guide.strip()
 
-        if getattr(self, "themes_engine", None) and self.config.get("vector_memory", True):
+        if memory and getattr(self, "themes_engine", None) and self.config.get("vector_memory", True):
             vec_guide = (
                 "\n\n[ARCHIVE_MEMORY]: Для поиска старых диалогов вне окна (.gthemes) вызывай "
                 "{\"action\": \"session.memory.search\", \"query\": \"...\", \"limit\": 5} "
@@ -392,7 +400,7 @@ class MemoryNotesSkillsMixin:
             skills_block = f"\n\n[SKILLS ({AI_SKILLS_FILE}) - применяй по контексту; полный текст через session.skill.get]:\n{skills_lines}"
             sys_instruct = (sys_instruct + skills_block) if sys_instruct else skills_block.strip()
 
-        return sys_instruct or None
+        return self._with_secrets_directive(sys_instruct)
 
     def _gnotes_view(self, chat_key: str) -> tuple:
         notes = self._get_ai_notes(chat_key)

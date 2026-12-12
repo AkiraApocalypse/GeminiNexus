@@ -102,7 +102,7 @@ class CommandsSubscriptionsMixin:
                 deleted = True
         if not deleted:
             with contextlib.suppress(Exception):
-                await call.edit(fallback_html, reply_markup=None)
+                await call.edit(self._own_prefix(fallback_html), reply_markup=None)
 
     @staticmethod
     def _normalize_gsubs_tab(raw: object) -> str:
@@ -123,7 +123,7 @@ class CommandsSubscriptionsMixin:
             err_line = [f"   <i>{utils.escape_html(err_short)}</i>"]
         if not acc.logged_in:
             if acc.auth_kind == "apikey":
-                return err_line or ["   <i>ключ недействителен - замените через .gsubs add</i>"]
+                return err_line or [f"   <i>ключ недействителен - замените через {self._hint('gsubs add')}</i>"]
             return ["   <i>не авторизован - войдите заново</i>", *err_line]
         rows, age = pool.usage_rows(acc) if hasattr(pool, "usage_rows") else ([], "")
         if not rows:

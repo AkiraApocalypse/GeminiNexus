@@ -23,7 +23,7 @@
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 0, 3)
+__version__ = (1, 1, 0)
 
 # meta banner: https://files.catbox.moe/wiad8s.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -172,6 +172,8 @@ try:
     from gnx.ui import gcfg_panels as gnx_gcfg_panels
     from gnx.ui import gsubs_panels as gnx_gsubs_panels
     from gnx.ui import gorch_panels as gnx_gorch_panels
+    from gnx.ui import advanced_panels as gnx_advanced_panels
+    from gnx.ui import guide_panels as gnx_guide_panels
     from gnx.bridge.catalog import (
         DB_GEMINI_BRIDGE_MEMORY_KEY,
         DB_GEMINI_BRIDGE_STATE_KEY,
@@ -231,6 +233,8 @@ from gnx.base import (
     _scrub_secrets,
     _set_secret_source,
     _spawn,
+    _cancel_background_tasks,
+    MODULE_TITLE,
     get_commands,
     logger,
 )
@@ -270,6 +274,8 @@ class GeminiNexus(
     gnx_gcfg_panels.GcfgPanelsMixin,
     gnx_gsubs_panels.GsubsPanelsMixin,
     gnx_gorch_panels.GorchPanelsMixin,
+    gnx_advanced_panels.AdvancedSettingsMixin,
+    gnx_guide_panels.GuideMixin,
     gnx_part_bridge_actions.BridgeActionsMixin,
     gnx_part_bridge_analysis.BridgeAnalysisMixin,
     gnx_part_bridge_arguments.BridgeArgumentsMixin,
@@ -493,7 +499,7 @@ class GeminiNexus(
         "gres_global_cleared": "🧹 <b>ОБЩАЯ память (Global Memory) была полностью удалена.</b>",
         "gres_no_global": "ℹ️ <b>ОБЩАЯ память (Global Memory) и так пуста.</b>",
         "gclear_usage": "ℹ️ <b>Использование:</b> <code>.gmem clear [global/auto]</code>",
-        "cfg_image_model_doc": "Модель Gemini для генерации (например: gemini-3.1-flash-image-preview).",
+        "cfg_image_model_doc": "Модель Gemini для генерации (например: gemini-3.1-flash-image).",
         "cfg_request_timeout_doc": "Таймаут CLI-запроса в секундах.",
         "cfg_qwen_cli_path_doc": "Путь к Qwen CLI бинарнику (qwen).",
         "cfg_qwen_cli_model_doc": "Модель для Qwen CLI.",
@@ -572,7 +578,7 @@ class GeminiNexus(
         "cfg_inline_pagination_doc": "長い回答をインラインボタン（ページ送り）で表示する。",
         "cfg_auto_model_doc": "プロバイダー、メディア、タスク内容に合わせてモデルを自動選択する。",
         "cfg_model_profile_doc": "モデル選択プロファイル: auto/balanced/fast/reasoning/coding/vision/manual。",
-        "cfg_image_model_doc": "画像生成用モデル (例: gemini-3.1-flash-image-preview)。",
+        "cfg_image_model_doc": "画像生成用モデル (例: gemini-3.1-flash-image)。",
         "cfg_report_as_file_doc": "キーのレポート(.gskey)をテキストではなくファイルとして送信する。",
         "no_api_key": (
             '❗️ <b>APIキーが設定されていません。</b>\n'
@@ -807,13 +813,12 @@ class GeminiNexus(
             "fallback_models": (
                 "gemini-3.1-pro-preview",
                 "gemini-3-flash-preview",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
                 "gemini-3.1-flash-lite-preview",
-                "gemini-3-flash-image-preview",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
                 "gemini-2.5-flash-lite",
-                "gemini-3.1-flash-image-preview",
-                "gemini-3-pro-image-preview",
+                "gemini-3.1-flash-image",
+                "gemini-3-pro-image",
                 "gemini-2.5-flash-image",
                 "gemini-3.1-flash-live-preview",
             ),
@@ -1423,7 +1428,7 @@ class GeminiNexus(
             ),
             _ConfigCategory(
                 "images",
-                loader.ConfigValue("image_model_name", "gemini-3.1-flash-image-preview", self.strings["cfg_image_model_doc"]),
+                loader.ConfigValue("image_model_name", "gemini-3.1-flash-image", self.strings["cfg_image_model_doc"]),
                 loader.ConfigValue(
                     "image_auth_method",
                     "google",
@@ -1537,7 +1542,7 @@ class GeminiNexus(
                 loader.ConfigValue(
                     "bridge_eval", False,
                     "Разрешить модели eval (Python внутри бота) в мосте. По умолчанию выкл: eval работает с правами бота. "
-                    "Даже включённый - только по кнопке и в песочнице (без сессии, ключей, shell).",
+                    "Даже включённый - в песочнице (без сессии, ключей, shell): читает сразу, первое изменение в Telegram - по кнопке.",
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full.", validator=loader.validators.Choice(["lookup", "send", "manage", "full"])),
@@ -1705,6 +1710,8 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             self._migrate_removed_gemini_cli()
         with contextlib.suppress(Exception):
+            self._migrate_retired_image_model()
+        with contextlib.suppress(Exception):
             self._normalize_stored_newlines()
         with contextlib.suppress(Exception):
             self._drop_redundant_config_save_markers()
@@ -1754,6 +1761,10 @@ class GeminiNexus(
         self.config["agy_auth"] = "api_key"
         logger.info("Gemini: провайдер Gemini CLI удалён - включён agy по API-ключам (те же ключи).")
         return True
+
+    def _migrate_retired_image_model(self) -> None:
+        if self.config["image_model_name"] == "gemini-3.1-flash-image-preview":
+            self.config["image_model_name"] = "gemini-3.1-flash-image"
 
     def _drop_redundant_config_save_markers(self) -> int:
         options = getattr(getattr(self, "config", None), "_config", None)
@@ -2099,6 +2110,8 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             _spawn(self._start_mcp_ipc_server())
         with contextlib.suppress(Exception):
+            _spawn(self._sweep_agy_copies_later())
+        with contextlib.suppress(Exception):
             self._legacy_db_cleanup_task = asyncio.create_task(self._cleanup_legacy_gemini_db_later())
         with contextlib.suppress(Exception):
             self._heap_trim_task = asyncio.create_task(self._heap_trim_loop())
@@ -2115,7 +2128,7 @@ class GeminiNexus(
         light = self._memory_light()
         mode = str(self.config.get("memory_mode", "auto") or "auto").lower()
         lines = [
-            f"{self._ui_icon('wave', '👋')} <b>GeminiNexus установлен</b>",
+            f"{self._ui_icon('wave', '👋')} <b>{MODULE_TITLE} установлен</b>",
             "",
             "<b>Начало:</b> напиши <code>.g привет</code> - если модель ещё не подключена, покажу кнопки: "
             "бесплатный ключ Gemini (aistudio.google.com/apikey) или подписка agy / Claude / Codex.",
@@ -2130,7 +2143,7 @@ class GeminiNexus(
                 "• CLI-агент (agy, Claude, Codex) - около +400 МБ на запрос;",
                 "• видео или гиф, отданные CLI-агенту, - до +1 ГБ;",
                 "• распознавание речи (whisper, если установлен) - до +800 МБ;",
-                "• несколько .g одновременно - всё складывается.",
+                f"• несколько {self._hint('g')} одновременно - всё складывается.",
                 "",
                 "<b>Рекомендую «Лёгкий»:</b> без распознавания речи, видео для CLI только кадрами, "
                 "CLI не запускается, если свободной памяти нет. На слабом сервере лучше API-провайдер (ключ), а не CLI.",
@@ -2146,8 +2159,8 @@ class GeminiNexus(
             mark = "✓ " if mode == value else ""
             return {"text": mark + label, "callback": self._welcome_mode_cb, "args": (value,)}
 
-        btns = [[btn("Лёгкий", "light"), btn("Обычный", "normal"), btn("Авто", "auto")]]
-        return "\n".join(lines), btns
+        btns = [[btn("Лёгкий", "light"), btn("Обычный", "normal"), btn("Авто", "auto")], self._setup_entry_row()]
+        return self._own_prefix("\n".join(lines)), btns
 
     async def _send_welcome_once(self) -> bool:
         name = self.strings["name"]
@@ -2158,7 +2171,7 @@ class GeminiNexus(
             return False
         self.db.set(name, self._WELCOME_TRIES_KEY, tries + 1)
         text, btns = self._welcome_view()
-        markup = self.inline.generate_markup(btns)
+        markup = self.inline.generate_markup(self._theme_buttons(btns))
         try:
             await self.inline.bot.send_message(
                 self.client.tg_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup,
@@ -2167,6 +2180,7 @@ class GeminiNexus(
             if "tg-emoji" not in text or "emoji" not in str(exc).lower():
                 raise
             plain = re.sub(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.S)
+            markup = self.inline.generate_markup(btns)
             await self.inline.bot.send_message(
                 self.client.tg_id, plain, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup,
             )
@@ -2178,8 +2192,11 @@ class GeminiNexus(
             return
         self.config["memory_mode"] = mode
         text, btns = self._welcome_view("✓ Сохранено.")
-        with contextlib.suppress(Exception):
-            await call.edit(text, reply_markup=btns)
+        try:
+            await call.edit(text, reply_markup=self._theme_buttons(btns))
+        except Exception:
+            with contextlib.suppress(Exception):
+                await call.edit(text, reply_markup=btns)
 
     async def on_unload(self):
         if _SECRET_SOURCE == [self._secret_values_cached]:
@@ -2202,6 +2219,8 @@ class GeminiNexus(
             with contextlib.suppress(Exception):
                 if not bg_task.done():
                     bg_task.cancel()
+        with contextlib.suppress(Exception):
+            _cancel_background_tasks()
         with contextlib.suppress(Exception):
             if self._aiohttp_pool and not self._aiohttp_pool.closed:
                 await self._aiohttp_pool.close()
@@ -2296,7 +2315,7 @@ class GeminiNexus(
         clojure clj lisp scheme ocaml fsharp vb vba asm nasm wasm terraform tf hcl groovy gradle julia matlab
         """.split())
 
-    _RICH_EMOJI_TAG_RE = re.compile(r'<tg-emoji\s+emoji-id="([^"]*)"\s*>(.*?)</tg-emoji>', re.S)
+    _RICH_EMOJI_TAG_RE = re.compile(r'<tg-emoji\s+emoji-id="([^"]{0,64})"\s*>(.{0,64}?)</tg-emoji>', re.S)
 
     _SUBSW_TABS = {"agy": "a", "claude_code": "c", "codex": "x"}
     _SUBSW_LIMIT_MARKERS = ("лимит", "на паузе", "квот", "quota", "rate limit", "rate_limit", "usage limit", "429", "resource_exhausted")
@@ -2344,7 +2363,7 @@ class GeminiNexus(
         header = (
             "<blockquote>"
             f'<a href="{banner_url}">&#8203;</a>'
-            f'<tg-emoji emoji-id="5134452506935427991">🪐</tg-emoji> <b>GeminiNexus</b> <code>v{ver}</code>\n'
+            f'<tg-emoji emoji-id="5134452506935427991">🪐</tg-emoji> <b>{MODULE_TITLE}</b> <code>v{ver}</code>\n'
             "<i>ИИ в Telegram: чат с памятью, API и CLI-агенты, медиа.</i>\n"
             "<b>Авторы:</b> SenkoSan &amp; AkiraApocalypse · "
             '<a href="https://t.me/SenkoGuardianModules">@SenkoGuardianModules</a> · '
@@ -2476,7 +2495,7 @@ class GeminiNexus(
         return " · ".join(parts)
 
     _BRIDGE_SECRET_NAME_RE = re.compile(
-        r"(\.session(-journal)?$|^database\.db|^config-\d+\.json$|^\.env|\.(pem|key|p12|pfx|kdbx|keystore)$"
+        r"(\.session(-journal)?$|^database\.db|^config-\d+\.json$|^\.env(?!\.(?:example|sample|template|dist)$)|\.(pem|key|p12|pfx|kdbx|keystore)$"
         r"|^id_(rsa|ed25519|ecdsa|dsa)|^\.?credentials(\.json)?$|^auth\.json$|antigravity-oauth-token"
         r"|^\.claude\.json$|^gemini_legacy_db_backup|cookies?(\.txt|\.json|\.sqlite)?$|^keybox.*\.xml$"
         r"|^\.netrc$|^\.pgpass$|^\.git-credentials$|^oauth_creds\.json$"
@@ -2493,11 +2512,6 @@ class GeminiNexus(
         "audio", "voice", "attachment", "attachments", "thumb", "image", "images", "file_path", "local_path",
         "filepath", "target_path",
     )
-    _BRIDGE_EVAL_FILE_MARKERS = (
-        "send_file", "upload_file", "send_document", "send_media", "sendfile", "file=", "open(", "read_bytes",
-        "read_text", "shutil.copy", "os.listdir", "glob(", "subprocess", "os.system",
-    )
-
     _KNOWN_SECRET_OPTION_RE = re.compile(r"(key|token|secret|hash|passw|cookie|auth)", re.I)
 
     _BRIDGE_LAYOUT_TRANSLATION = str.maketrans(

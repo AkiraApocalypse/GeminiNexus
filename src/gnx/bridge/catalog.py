@@ -1096,6 +1096,8 @@ class BridgeRequest:
     chat_title: str = ""
     chat_type: str = ""
     topic_id: int = 0
+    origin_chat_id: int = 0
+    origin_message_id: int = 0
 
 
 _BRIDGE_REQUEST = contextvars.ContextVar("gemini_bridge_request", default=None)

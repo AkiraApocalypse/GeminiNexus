@@ -32,7 +32,7 @@ def validate_and_normalize_trigger(raw: str) -> str:
     if is_regex:
         try:
             re.compile(body, re.IGNORECASE)
-        except re.error as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             raise ValueError(f"Некорректное регулярное выражение: {exc}") from exc
         norm = f"re:{body}"
     else:
@@ -157,7 +157,7 @@ def matches_custom_trigger(
             try:
                 if re.search(body, stripped, re.IGNORECASE):
                     return idx, raw_clean
-            except re.error:
+            except (re.error, OverflowError, RecursionError):
                 continue
         else:
             if body.lower() in low:

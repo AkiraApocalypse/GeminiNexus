@@ -7,6 +7,61 @@ from heroku.inline.types import InlineCall
 
 
 class UiCallbacksMixin:
+    async def _regenerate_from_button(self, call, chat_id: int, msg_id: int, attempt: int = 1, window_cap: int = None):
+        pressed = self.__dict__.setdefault("_regen_pressed", set())
+        mark = (chat_id, msg_id)
+        if mark in pressed:
+            await call.answer("Этот ответ уже перегенерируется.")
+            return
+        pressed.add(mark)
+        try:
+            await self._regenerate_from_button_run(call, chat_id, msg_id, attempt, window_cap)
+        finally:
+            pressed.discard(mark)
+
+    async def _regenerate_from_button_run(self, call, chat_id: int, msg_id: int, attempt: int, window_cap):
+        key = f"{chat_id}:{msg_id}"
+        last_request_tuple = self.last_requests.get(key)
+        last_parts = None
+        display_prompt = None
+        one_off = self._request_was_one_off(chat_id, msg_id)
+        if last_request_tuple:
+            last_parts, display_prompt = last_request_tuple
+        else:
+            try:
+                msg_obj = await self.client.get_messages(chat_id, ids=msg_id)
+                if msg_obj:
+                    display_prompt = utils.get_args_raw(msg_obj) or ""
+                    last_parts, _ = await self._prepare_parts(msg_obj)
+                    one_off = bool(re.match(r"^\S{1,3}gask\b", str(getattr(msg_obj, "raw_text", None) or "")))
+            except Exception:
+                pass
+        if not last_parts:
+            await call.answer(self.strings["no_last_request"], show_alert=True)
+            return
+        use_url_context = bool(re.search(r'https?://\S+', display_prompt or ""))
+        clock = '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji>'
+        if window_cap:
+            waiting = f"{clock} <b>Регенерация с окном {window_cap} пар...</b>"
+        elif attempt > 1:
+            waiting = f"{clock} <b>Регенерация (Попытка {attempt})...</b>"
+        else:
+            waiting = f"{clock} <b>Регенерация...</b>"
+        await call.edit(waiting, reply_markup=None)
+        extra = {"window_cap": window_cap} if window_cap else {}
+        await self._send_to_gemini(
+            message=msg_id,
+            parts=last_parts,
+            regeneration=True,
+            call=call,
+            chat_id_override=chat_id,
+            use_url_context=use_url_context,
+            display_prompt=display_prompt,
+            attempt=attempt,
+            ephemeral=one_off,
+            **extra,
+        )
+
     @loader.callback_handler()
     async def gemini_callback_handler(self, call: InlineCall):
         "Обработчик нажатий, который работает после перезагрузки"
@@ -55,7 +110,7 @@ class UiCallbacksMixin:
             return
         if action.startswith("glimits_"):
             with contextlib.suppress(Exception):
-                await call.answer("Команда .glimits убрана - используйте .gsubs agy", show_alert=True)
+                await call.answer(f"Команда {self._hint('glimits', html=False)} убрана - используйте {self._hint('gsubs agy', html=False)}", show_alert=True)
             return
         if action.startswith("gsubs_"):
             await self._gsubs_callback_dispatch(call, action, parts)
@@ -173,41 +228,36 @@ class UiCallbacksMixin:
             page = int(parts[3])
             await self._render_page(uid, page, call)
             return
+        if action == "compact":
+            try:
+                compact_chat = int(parts[2])
+            except (IndexError, ValueError):
+                await call.answer()
+                return
+            await self._compact_from_button(call, compact_chat, len(parts) > 3 and parts[3] == "g")
+            return
         if action in ("regen", "regen_att"):
             chat_id = int(parts[2])
             msg_id = int(parts[3])
             attempt = 1
             if action == "regen_att" and len(parts) > 4:
                 attempt = int(parts[4])
-            key = f"{chat_id}:{msg_id}"
-            last_request_tuple = self.last_requests.get(key)
-            last_parts = None
-            display_prompt = None
-            if last_request_tuple:
-                last_parts, display_prompt = last_request_tuple
-            else:
-                try:
-                    msg_obj = await self.client.get_messages(chat_id, ids=msg_id)
-                    if msg_obj:
-                        display_prompt = utils.get_args_raw(msg_obj) or ""
-                        last_parts, _ = await self._prepare_parts(msg_obj)
-                except Exception:
-                    pass
-            if not last_parts:
-                await call.answer(self.strings["no_last_request"], show_alert=True)
+            await self._regenerate_from_button(call, chat_id, msg_id, attempt)
+            return
+        if action == "win":
+            try:
+                chat_id, msg_id, size = int(parts[2]), int(parts[3]), int(parts[4])
+            except (IndexError, ValueError):
+                await call.answer()
                 return
-            use_url_context = bool(re.search(r'https?://\S+', display_prompt or ""))
-            await call.edit(f'<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Регенерация (Попытка {attempt})...</b>' if attempt > 1 else f'<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Регенерация...</b>', reply_markup=None)
-            await self._send_to_gemini(
-                message=msg_id,
-                parts=last_parts,
-                regeneration=True,
-                call=call,
-                chat_id_override=chat_id,
-                use_url_context=use_url_context,
-                display_prompt=display_prompt,
-                attempt=attempt
-            )
+            if size not in self._WINDOW_STEPS:
+                await call.answer()
+                return
+            if (not self.config.get("sliding_window") or not self._is_memory_enabled(str(chat_id))
+                    or size >= int(self.config.get("sliding_window_size") or 5)):
+                await call.answer("Кнопка устарела: настройки памяти этого чата изменились.", show_alert=True)
+                return
+            await self._regenerate_from_button(call, chat_id, msg_id, 1, window_cap=size)
             return
         if action == "retry":
             chat_id = int(parts[2])
@@ -230,7 +280,8 @@ class UiCallbacksMixin:
                 use_url_context=use_url_context,
                 display_prompt=display_prompt,
                 attempt=attempt,
-                is_retry=True
+                is_retry=True,
+                ephemeral=self._request_was_one_off(chat_id, msg_id),
             )
             return
         if action == "shreq":

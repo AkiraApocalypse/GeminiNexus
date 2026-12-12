@@ -7,13 +7,14 @@ import contextlib
 import os
 import re
 import shutil
-from urllib.parse import urlparse
+import sys
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx.providers import orchestrator as gnx_orchestrator
 from gnx.ui import theme_engine as gnx_theme_engine
 from ..base import (
+    NO_ISOLATION_SYSTEMS,
     DB_AUTO_MODEL_OPTIN_KEY,
     GEMINI_THINKING_CHOICES,
     MODEL_PROFILE_CHOICES,
@@ -149,7 +150,7 @@ class GcfgPanelsMixin:
             "agent_log": {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log"},
             "cmdlog": {"label": "Команды агента", "type": "bool", "config_key": "show_agent_commands"},
             "memory": {"label": "Общая память", "type": "bool", "config_key": "global_memory"},
-            "vector": {"label": "Векторная память (.gthemes)", "type": "bool", "config_key": "vector_memory"},
+            "vector": {"label": f"Векторная память ({self._hint('gthemes', html=False)})", "type": "bool", "config_key": "vector_memory"},
             "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming"},
             "rich": {"label": "Rich-ответы", "type": "bool", "config_key": "rich_messages"},
             "ai_notes": {"label": "Заметки ИИ", "type": "bool", "config_key": "ai_notes"},
@@ -157,8 +158,8 @@ class GcfgPanelsMixin:
             "ai_notes_max": {"label": "Лимит заметок ИИ", "type": "int", "config_key": "ai_notes_max"},
             "ui_theme": {"label": "Тема (UI)", "type": "choice", "config_key": "ui_theme", "choices": ["premium", "minimal", "emoji", "ascii", "hybrid"]},
             "premium_emojis": {"label": "Премиум-эмодзи", "type": "bool", "config_key": "premium_emojis"},
-            "header_template": {"label": "Шапка (.g)", "type": "str", "config_key": "response_header_template"},
-            "divider": {"label": "Разделитель (.g)", "type": "str", "config_key": "response_divider"},
+            "header_template": {"label": f"Шапка ({self._hint('g', html=False)})", "type": "str", "config_key": "response_header_template"},
+            "divider": {"label": f"Разделитель ({self._hint('g', html=False)})", "type": "str", "config_key": "response_divider"},
             "image_model": {"label": "Модель картинок", "type": "str", "config_key": "image_model_name"},
             "proxy": {"label": "Прокси", "type": "str", "config_key": "proxy"},
             "keyproxy": {"label": "Прокси проверки ключей", "type": "str", "config_key": "keycheck_proxy"},
@@ -266,9 +267,9 @@ class GcfgPanelsMixin:
             tails = ", ".join(f"…{utils.escape_html(k[-4:])}" for k in keys[:3]) + (" …" if len(keys) > 3 else "")
             return f"<code>{len(keys)} шт.</code> ({tails})"
         cfg_key = str(meta.get("config_key") or "")
-        if cfg_key in {"proxy", "keycheck_proxy"} and value:
+        if cfg_key in {"proxy", "keycheck_proxy", "ag_unlocker_proxy", "Custom_base_url", "base_urls"} and value:
             shown = re.sub(r"//[^/@\s]*@", "//***@", str(value))
-            shown = re.sub(r"(?i)\b(user|username|pass|password|secret|id)=[^&\s]*", r"\1=***", shown)
+            shown = re.sub(r"(?i)(?<![A-Za-z0-9])(user|username|pass|password|secret|id|key|token|sig|signature)=[^&;\s]*", r"\1=***", shown)
             return f"<code>{utils.escape_html(shown[:120])}</code>"
         if "system_instruction" in cfg_key or "system_prompt" in cfg_key:
             return f"<i>задан ({len(str(value))} симв.)</i>" if value else "<i>не задан</i>"
@@ -439,12 +440,16 @@ class GcfgPanelsMixin:
             {"text": "🌐 Сеть", "callback": self._gcfg_net_home_cb},
         ]
         close_btn = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
+        adv_btn = {"text": "🛠 Расширенные настройки", "callback": self._adv_home_cb}
         btns.append(section_btns)
+        setup_row = self._setup_entry_row()
+        btns.append(setup_row)
+        btns.append([adv_btn])
         btns.append([close_btn])
         text = self._apply_ui_theme_text(body, promote_leading=True)
         if self._rich_enabled():
             text = self._rich_panel_text(text, self._gcfg_home_rich_sections(
-                current_provider, txt_label, img_label, provider_btns, section_btns, close_btn))
+                current_provider, txt_label, img_label, provider_btns, [*section_btns, adv_btn], close_btn, setup_row))
         return text, self._theme_buttons(btns)
 
     def _rich_provider_icon(self, provider: str) -> str:
@@ -481,7 +486,8 @@ class GcfgPanelsMixin:
         line = re.sub(r"^<tg-emoji\b[^>]*>[^<]*</tg-emoji>\s*", "", line)
         return re.sub(r"^[^\w<«\"(]{1,3}\s+", "", line)
 
-    def _gcfg_home_rich_sections(self, current_provider, txt_label, img_label, provider_btns, section_btns, close_btn):
+    def _gcfg_home_rich_sections(self, current_provider, txt_label, img_label, provider_btns, section_btns, close_btn,
+                                  setup_row):
         esc = utils.escape_html
         is_cli = current_provider in self.CLI_PROVIDERS
         txt_name = self._cli_label(current_provider) if is_cli else self._provider_label(current_provider)
@@ -501,7 +507,7 @@ class GcfgPanelsMixin:
             [prov[i:i + 3] for i in range(0, len(prov), 3)],
             f"<h4>{self._ui_icon('toolbox', '🧰')} Разделы</h4>",
             [section_btns[:3], section_btns[3:]],
-            [[close_btn]],
+            [setup_row, [close_btn]],
         ]
 
     def _gcfg_image_home_view(self):
@@ -528,6 +534,20 @@ class GcfgPanelsMixin:
             btns.append(row)
         btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_home_cb}])
         return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+
+    def _gcfg_eval_when_asked(self) -> str:
+        if self._eval_sandbox_ready():
+            return "читает сразу, а первое изменение в Telegram - по твоей кнопке"
+        return "в ядре нет Landlock, поэтому код сначала показывается тебе, и работает только по твоей кнопке"
+
+    def _gcfg_eval_note(self, provider: str, works: str, off: str) -> str:
+        needed = self._bridge_eval_blockers(provider)
+        if not needed:
+            return works
+        missing = utils.escape_html(", ".join(needed))
+        if not self.config.get("bridge_eval", False):
+            return f"{off} Чтобы заработал, нужно {missing}."
+        return f"<b>eval в мосте</b> включён, но не работает: нужно {missing}."
 
     def _gcfg_provider_view(self, provider: str):
         provider = self._normalize_provider_name(provider)
@@ -573,7 +593,7 @@ class GcfgPanelsMixin:
                 f"Главная модель: <code>{utils.escape_html(str(master.get('provider', 'agy')))}/{utils.escape_html(str(master.get('model', 'auto')))}</code>",
                 f"Слоты: <code>{enabled_slots}/{total_slots} вкл.</code>",
                 "",
-                "<i>Используйте .gorch для настройки слотов, ролей и пресетов.</i>",
+                f"<i>Используйте {self._hint('gorch')} для настройки слотов, ролей и пресетов.</i>",
             ])
             top_row = []
             if current != "orchestrator":
@@ -583,7 +603,7 @@ class GcfgPanelsMixin:
             top_row.append({"text": "⬅️ Назад", "callback": self._gcfg_home_cb})
             return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons([
                 top_row,
-                [{"text": "🎭 Открыть конструктор (.gorch)", "callback": self._gorch_home_cb}],
+                [{"text": f"🎭 Открыть конструктор ({self._hint('gorch', html=False)})", "callback": self._gorch_home_cb}],
                 [{"text": "❌ Закрыть", "callback": self._gcfg_close_cb}],
             ])
         toggles = []
@@ -599,15 +619,15 @@ class GcfgPanelsMixin:
                 or "🧩 Любой OpenAI-совместимый сервер (Ollama, LM Studio, vLLM, прокси). Ключ нужен, только если его требует сервер."
             )
         if provider not in self.CLI_PROVIDERS and provider != "orchestrator":
-            eval_on = bool(self.config.get("bridge_eval", False))
             lines.append(
                 "🛡 <b>Доступ к серверу:</b> нет - модель работает у провайдера, без shell и файлов. Отправка файлов "
                 "с сервера - только по твоей кнопке, секреты (сессия, ключи) не уходят никогда. "
-                + ("<b>eval в мосте включён</b>: код выполняется по кнопке в отдельном процессе - без сессии, "
-                   "ключей и файлов сервера, без сети и shell. Telegram - через бота: вход, безопасность аккаунта, "
-                   "платежи, коды входа (777000) и отложенные команды закрыты."
-                   if eval_on else
-                   "eval (код на сервере) <b>выключен</b> - включается переключателем «eval в мосте».")
+                + self._gcfg_eval_note(
+                    provider,
+                    "<b>eval в мосте включён</b>: код выполняется в отдельном процессе - без сессии, "
+                    "ключей и файлов сервера, без сети и shell; " + self._gcfg_eval_when_asked() + ". Telegram - через бота: "
+                    "вход, безопасность аккаунта, платежи, коды входа (777000) и отложенные команды закрыты.",
+                    "eval (код на сервере) <b>выключен</b>.")
             )
         extra_lines = lines[2:]
         for sec in section_order:
@@ -855,8 +875,8 @@ class GcfgPanelsMixin:
             f"• Векторная память: <code>{'вкл' if vec_on else 'выкл'}</code> (движок и модель - <code>.gthemes cfg</code>)",
         ])
         sec_ui = [
-            f"• Тема (UI): <code>{theme_mode}</code> · Шапка (.g): {tpl_display}",
-            f"• Разделитель (.g): {div_display}",
+            f"• Тема (UI): <code>{theme_mode}</code> · Шапка ({self._hint('g')}): {tpl_display}",
+            f"• Разделитель ({self._hint('g')}): {div_display}",
             f"• Лог агента: <code>{'вкл' if log_on else 'выкл'}</code> · Лог команд: <code>{'вкл' if cmd_on else 'выкл'}</code>",
             f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code> · Стриминг: <code>{'вкл' if stream_on else 'выкл'}</code>",
             f"• Rich-ответы: <code>{'вкл' if rich_on else 'выкл'}</code> (таблицы, формулы, свёрнутый Agent Log)",
@@ -866,12 +886,12 @@ class GcfgPanelsMixin:
         if self._is_ascii_layout():
             body_text = (
                 self._ui_ascii_panel("G L O B A L  •  C O N F I G", [sec_main, sec_ui])
-                + "\n\n<i>Окно .g:</i> <code>.gcfg global header ...</code> · <code>.gcfg global divider ...</code>"
+                + f"\n\n<i>Окно {self._hint('g')}:</i> <code>.gcfg global header ...</code> · <code>.gcfg global divider ...</code>"
             )
         else:
             lines = sec_main + [
-                f"• Тема (UI): <code>{theme_mode}</code> · Шапка (.g): {tpl_display}",
-                f"• Разделитель (.g): {div_display}",
+                f"• Тема (UI): <code>{theme_mode}</code> · Шапка ({self._hint('g')}): {tpl_display}",
+                f"• Разделитель ({self._hint('g')}): {div_display}",
                 f"• Лог агента: <code>{'вкл' if log_on else 'выкл'}</code>",
                 f"• Лог команд: <code>{'вкл' if cmd_on else 'выкл'}</code>",
                 f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code>",
@@ -880,7 +900,7 @@ class GcfgPanelsMixin:
                 f"{self._ui_icon('pc', '💻')} Режим памяти: <code>{utils.escape_html(ram_lbl)}</code>",
                 f"• {tr_line}",
                 "",
-                "<i>Окно .g:</i> <code>.gcfg global header ...</code> · <code>.gcfg global divider ...</code>",
+                f"<i>Окно {self._hint('g')}:</i> <code>.gcfg global header ...</code> · <code>.gcfg global divider ...</code>",
                 "Кнопки ниже переключают параметры:",
             ]
             body_text = "\n".join(lines)
@@ -945,12 +965,12 @@ class GcfgPanelsMixin:
                 f"<h4>{self._ui_icon('paint', '🎨')} Вид</h4>",
                 f"<p>Тема - <b>{utils.escape_html(theme_lbl)}</b><br>"
                 f"Rich-ответы - {onoff(rich_on)}<br>"
-                f"Шапка .g - {tpl_display} · разделитель - {div_display}</p>",
+                f"Шапка {self._hint('g')} - {tpl_display} · разделитель - {div_display}</p>",
                 [[b["_gcfg_global_cycle_theme_cb"], b["rich_messages"]]],
                 f"<h4>{self._ui_icon('stats', '📊')} Логи и вывод</h4>",
                 f"<p>Agent Log - {onoff(log_on)}<br>Лог команд - {onoff(cmd_on)}<br>Стриминг - {onoff(stream_on)}</p>",
                 [[b["show_agent_log"], b["show_agent_commands"], b["streaming"]]],
-                "<details><summary>Как поменять шапку и разделитель .g</summary>\n\n"
+                f"<details><summary>Как поменять шапку и разделитель {self._hint('g')}</summary>\n\n"
                 "<p><code>.gcfg global header ...</code><br><code>.gcfg global divider ...</code></p>\n\n</details>",
                 [[b["_gcfg_home_cb"], b["_gcfg_close_cb"]]],
             ])
@@ -965,8 +985,7 @@ class GcfgPanelsMixin:
         new_val = not current
         self.config[cfg_key] = new_val
         if cfg_key == "sliding_window" and new_val:
-            if hasattr(self, "_agy_conversations"):
-                self._agy_conversations.clear()
+            self._forget_agy_sessions()
         if cfg_key == "premium_emojis":
             if new_val:
                 self.config["ui_theme"] = "hybrid" if self._is_ascii_layout() else "premium"
@@ -1088,6 +1107,9 @@ class GcfgPanelsMixin:
             ll = None
         if not self.config.get("cli_isolation", True):
             status = "Изоляция файлов: <b>выкл</b> - агенты могут открыть сессию и ключи бота."
+        elif sys.platform in NO_ISOLATION_SYSTEMS:
+            status = ("Изоляция файлов: <b>невозможна на этой системе</b> - CLI-агенты не запустятся, пока она не "
+                      "выключена.")
         elif not ll or ll.supported_abi() < 1:
             status = "Изоляция файлов: <b>недоступна</b> - в ядре нет Landlock (нужно Linux 5.13+)."
         else:
@@ -1100,6 +1122,9 @@ class GcfgPanelsMixin:
         if not self.config.get("cli_isolation", True):
             return ("⚠️ <b>Песочница agy:</b> выкл - agy работает как root и может <i>прочитать</i> сессию и ключи бота "
                     "(отправить файл с сервера - только после твоей кнопки, секреты - никогда).")
+        if sys.platform in NO_ISOLATION_SYSTEMS:
+            return ("⚠️ <b>Песочница agy:</b> на этой системе невозможна - agy не запустится, пока изоляция не "
+                    "выключена.")
         try:
             from gnx import cli_sandbox as sb
         except Exception:
@@ -1257,11 +1282,11 @@ class GcfgPanelsMixin:
         else:
             lines.append(f"🔒 {iso_status}")
         if "bridge_eval" in fields:
-            lines.append(
-                "🐍 <b>eval в мосте:</b> вкл - код только по твоей кнопке, в отдельной песочнице без сессии, ключей и сети."
-                if self.config.get("bridge_eval", False) else
-                "🐍 <b>eval в мосте:</b> выкл - включается переключателем ниже (он общий для всех провайдеров)."
-            )
+            lines.append("🐍 " + self._gcfg_eval_note(
+                cli_provider,
+                "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
+                + self._gcfg_eval_when_asked() + ".",
+                "<b>eval в мосте:</b> <b>выключен</b> (переключатель ниже общий для всех провайдеров)."))
         reasoning_meta = fields.get("reasoning")
         if reasoning_meta:
             eff_val = str(self.config.get(reasoning_meta["config_key"], "default") or "default")
@@ -1998,7 +2023,7 @@ class GcfgPanelsMixin:
         b["own_clear"] = {"text": "🗑 Убрать свой", "callback": self._gcfg_net_proxy_clear_cb}
         b["r_agy"] = {"text": f"🛸 agy: {self._NET_ROUTE_LABELS[routes['agy']]}", "callback": self._gcfg_net_route_cb, "args": ("agy",)}
         b["r_api"] = {"text": f"🔌 API: {self._NET_ROUTE_LABELS[routes['api']]}", "callback": self._gcfg_net_route_cb, "args": ("api",)}
-        b["r_acc"] = {"text": f"👤 Аккаунты: {self._NET_ROUTE_LABELS[routes['accounts']]}", "callback": self._gcfg_net_route_cb, "args": ("accounts",)}
+        b["r_acc"] = {"text": f"💸 Аккаунты: {self._NET_ROUTE_LABELS[routes['accounts']]}", "callback": self._gcfg_net_route_cb, "args": ("accounts",)}
         b["guard"] = {"text": f"🛡 Защита страны: {'вкл' if guard_on else 'выкл'}", "callback": self._gcfg_net_guard_cb}
         b["check"] = {"text": "🧪 Проверить", "callback": self._gcfg_net_check_cb}
         b["xray"] = {"text": "📦 Скачать xray", "callback": self._gcfg_net_xray_cb}

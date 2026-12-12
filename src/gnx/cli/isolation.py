@@ -13,7 +13,7 @@ import nexus_agy_pool
 from heroku import utils
 from urllib.parse import urlparse
 from gnx import cli_sandbox as gnx_cli_sandbox, landlock as gnx_landlock, memguard as gnx_memguard, paths as gnx_paths
-from ..base import _glibc_malloc_trim, _process_rss_mb, _spawn, logger
+from ..base import NO_ISOLATION_SYSTEMS, _glibc_malloc_trim, _process_rss_mb, _spawn, logger
 
 
 class CliIsolationMixin:
@@ -34,7 +34,15 @@ class CliIsolationMixin:
         except Exception:
             return False
 
+    def _refuse_unprotected_cli(self) -> None:
+        if self.config.get("cli_isolation", True) and sys.platform in NO_ISOLATION_SYSTEMS:
+            raise RuntimeError(
+                "Изоляция файлов на этой системе невозможна (она есть только в Linux): CLI-агент мог бы прочитать "
+                "сессию Telegram и ключи, поэтому не запускается. Выбери API-провайдера или, на свой риск, выключи "
+                "«🔒 Изоляция» в .gcfg.")
+
     def _cli_isolation_wrap(self, cmd: list, env: dict, provider: str = "") -> tuple:
+        self._refuse_unprotected_cli()
         if not self.config.get("cli_isolation", True) or not gnx_landlock:
             return cmd, env
         if gnx_landlock.supported_abi() < 1:
@@ -148,6 +156,7 @@ class CliIsolationMixin:
                 "rw_roots": rw_roots}
 
     async def _agy_sandbox_wrap(self, cmd: list, env: dict, workdir: str, chat_id=None, file_paths=None) -> tuple:
+        self._refuse_unprotected_cli()
         if not self.config.get("cli_isolation", True) or not gnx_cli_sandbox:
             return cmd, env, workdir
         py = sys.executable or "python3"
@@ -174,6 +183,7 @@ class CliIsolationMixin:
         return run_cmd, run_env, plan["workdir"]
 
     def _agy_sandbox_wrap_sync(self, cmd: list, env: dict, workdir=None) -> tuple:
+        self._refuse_unprotected_cli()
         if not self.config.get("cli_isolation", True) or not gnx_cli_sandbox:
             return cmd, env, workdir
         py = sys.executable or "python3"
@@ -190,7 +200,10 @@ class CliIsolationMixin:
             raise RuntimeError(f"песочница agy не собралась ({exc})") from exc
         return run_cmd, run_env, plan["workdir"]
 
-    def _eval_isolation_wrap(self, cmd: list, env: dict) -> tuple:
+    def _eval_sandbox_ready(self) -> bool:
+        return bool(gnx_landlock and gnx_landlock.supported_abi() >= 1)
+
+    def _eval_isolation_wrap(self, cmd: list, env: dict, workspace: str = "") -> tuple:
         if not gnx_landlock or gnx_landlock.supported_abi() < 1:
             if not getattr(self, "_eval_landlock_warned", False):
                 self._eval_landlock_warned = True
@@ -207,7 +220,8 @@ class CliIsolationMixin:
         allow = [p for p in allow if not any(
             os.path.realpath(p) == os.path.realpath(d) or os.path.realpath(d).startswith(os.path.realpath(p) + os.sep)
             for d in deny)]
-        return gnx_landlock.wrap(list(cmd), env, deny, allow, python=sys.executable or "python3", isolate=True)
+        return gnx_landlock.wrap(list(cmd), env, deny, allow, python=sys.executable or "python3", isolate=True,
+                                 strict=True, write_roots=[p for p in (workspace, "/dev/null") if p])
 
     def _eval_deny_roots(self) -> list:
         home = os.path.expanduser("~")

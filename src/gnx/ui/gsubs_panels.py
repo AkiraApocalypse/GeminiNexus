@@ -111,7 +111,7 @@ class GsubsPanelsMixin:
         now = time.time()
         mode_short = "ТОЛЬКО ВЫБРАННЫЙ"
         auto_short = "ON" if auto_refresh else "OFF"
-        hint_html = "<i>.gsubs agy sync · check [№] · auto [on|off] · use № · add</i>"
+        hint_html = f"<i>{self._hint('gsubs')} agy sync · check [№] · auto [on|off] · use № · add</i>"
 
         if is_min:
             lines = [
@@ -574,7 +574,7 @@ class GsubsPanelsMixin:
             body = self._ui_ascii_panel(panel_title, sections, footer=panel_footer)
             if notice:
                 body += f"\n\n{self._ui_icon('info', '[i]')} {notice}"
-            body += f"\n\n<i>.gsubs {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            body += f"\n\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
         else:
             if acc_entries:
                 lines.append("")
@@ -584,7 +584,7 @@ class GsubsPanelsMixin:
             if notice:
                 lines.append(f"\n{'·' if is_min else self._ui_icon('info', 'ℹ️')} {notice}")
             lines.append(
-                f"\n<i>.gsubs {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+                f"\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             )
             body = "\n".join(lines)
 
@@ -650,7 +650,7 @@ class GsubsPanelsMixin:
             meta = " · ".join(meta_bits)
             if cfg_new:
                 meta += f"<br><i>В конфиге ещё {cfg_new} ключ(ей) не в пуле - «Из конфига».</i>"
-            hint = f"<i>.gsubs {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            hint = f"<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             empty = utils.escape_html(server_hint) if server_hint and not accounts else (
                 f"Пул пуст. Добавьте токен/ключ: <code>.gsubs {tab} add</code>.")
             text = self._rich_panel_text(text, self._gsubs_rich_sections(
@@ -711,7 +711,7 @@ class GsubsPanelsMixin:
             await self._ui_edit(call, 
                 f"🗑 <b>Удалить аккаунт #{utils.escape_html(idx_s)}</b> <code>{utils.escape_html(label)}</code> из пула?\n\n"
                 "<i>Токен/ключ будет удалён из пула. Если это текущий вход на сервере, автоматическая синхронизация "
-                "больше не будет его добавлять (вернуть: «📥 С сервера» или .gsubs add).</i>",
+                f"больше не будет его добавлять (вернуть: «📥 С сервера» или {self._hint('gsubs add')}).</i>",
                 reply_markup=[
                     [
                         {"text": "✅ Да, удалить", "data": f"gemini:gsubs_del:{tab}:{idx_s}:{h}"},

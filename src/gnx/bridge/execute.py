@@ -61,6 +61,12 @@ class BridgeExecuteMixin:
             effect=str(res.get("effect") or tool.get("effect") or "read"),
         )
 
+    def _bridge_not_allowed(self, action_name: str) -> BridgeActionError:
+        needed = self._bridge_eval_blockers() if action_name == "telegram_eval" else []
+        hint = f". Что нужно владельцу: {', '.join(needed)}" if needed else ""
+        return BridgeActionError("ACTION_UNAVAILABLE",
+                                 f"{action_name} is not allowed in the current bridge mode{hint}")
+
     async def _execute_codex_telegram_action(
         self,
         current_chat_id: int,
@@ -87,18 +93,19 @@ class BridgeExecuteMixin:
                         for k, v in action.items()
                         if k not in {"action", "_user_request_text", "_confirmed"}
                     }
+                    self._bridge_outgoing_secret_guard(f"custom.{lookup}", custom_args)
                     await self._bridge_check_custom_tool(f"custom.{lookup}", custom_args, current_chat_id, status_entity)
                     return self._bridge_scrub_result(await self._execute_custom_mcp_tool(custom_tool, custom_args, current_chat_id))
         action_name = self._normalize_codex_tg_action_name(raw_act or "telegram_send")
         if not self._is_codex_tg_action_allowed(action_name):
-            raise BridgeActionError("ACTION_UNAVAILABLE", f"{action_name} is not allowed in the current bridge mode")
+            raise self._bridge_not_allowed(action_name)
         current_request = str(user_request_text if user_request_text is not None else action.get("_user_request_text", ""))
         action["_user_request_text"] = current_request
         ctx = await self._build_codex_tg_ctx(current_chat_id, action, reply_to_source)
         action, action_name = ctx.action, ctx.action_name
         ctx.status_entity = status_entity
         if not self._is_codex_tg_action_allowed(action_name):
-            raise BridgeActionError("ACTION_UNAVAILABLE", f"{action_name} is not allowed in the current bridge mode")
+            raise self._bridge_not_allowed(action_name)
         action["_user_request_text"] = current_request
         self._bridge_validate_action(action_name, action)
         await self._bridge_check_chats(ctx, action_name, action)

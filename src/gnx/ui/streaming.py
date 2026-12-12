@@ -81,6 +81,8 @@ class UiStreamingMixin:
                                 status_task=st_task, chat_id=state.get("chat_id")
                             )
                             state["status_msg"] = resolved
+                            if not (resolved or call) and state.get("ask"):
+                                state["rich_failed"] = True
                             if not state.get("stopped") and state.get("pending") and (resolved or call):
                                 await _do_render(force=True)
                         state["_wait_task"] = asyncio.create_task(_render_when_ready())
@@ -91,6 +93,8 @@ class UiStreamingMixin:
                 state["status_msg"] = status_msg
                 target = status_msg or call
             if not target:
+                if state.get("ask"):
+                    state["rich_failed"] = True
                 return
             now = time.time()
             diff = now - state.get("ts", 0.0)
@@ -128,9 +132,13 @@ class UiStreamingMixin:
                     if rich_live:
                         if state.get("stopped") or rich_live == state.get("last_body"):
                             return
+                        if isinstance(state.get("ask"), dict) and state["ask"].get("rows"):
+                            self._rich_register_unit_buttons(target, state["ask"]["rows"])
                         if await self._send_rich_final(target, rich_live):
                             state["last_body"] = rich_live
                             return
+                        state["rich_failed"] = True
+                    elif state.get("ask"):
                         state["rich_failed"] = True
                 live_body = self._compose_response_html(
                     provider=provider,

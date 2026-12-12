@@ -322,8 +322,12 @@ class BridgeLoopsMixin:
             raise BridgeActionError("CHAT_BLOCKED", "Account-wide search is off while bridge_blocked_chats is set")
         if blocked and unresolved:
             raise BridgeActionError("CHAT_UNRESOLVED", "Cannot verify the target chat against bridge_blocked_chats")
-        allowed = self._bridge_chat_set(self.config["bridge_allowed_chats"])
-        if not allowed or self._agent_tool_confirmation_level(action_name, action) not in {"medium", "high"}:
+        allowed, bad_allowed = self._bridge_parse_chat_list(self.config["bridge_allowed_chats"])
+        if self._agent_tool_confirmation_level(action_name, action) not in {"medium", "high"}:
+            return
+        if bad_allowed:
+            raise BridgeActionError("CHAT_LIST_INVALID", f"bridge_allowed_chats has entries that are not chat ids: {bad_allowed[:3]}")
+        if not allowed:
             return
         if unresolved or account_wide or not (targets or current_keys) <= allowed:
             raise BridgeActionError("CHAT_NOT_ALLOWED", "medium/high actions are limited to bridge_allowed_chats")

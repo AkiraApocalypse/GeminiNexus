@@ -114,6 +114,7 @@ class ProvidersOrchestratorRuntimeMixin:
                 await cb()
 
     async def _orch_invoke_impl(self, provider, model, prompt, system_prompt, sink) -> str:
+        system_prompt = self._with_secrets_directive(system_prompt)
         prov = self._normalize_provider_name(provider)
         if prov == "orchestrator":
             prov = "google"
@@ -455,6 +456,7 @@ class ProvidersOrchestratorRuntimeMixin:
         ephemeral: bool,
         force_full_memory: bool,
         memory_slice,
+        window_cap: int = None,
     ):
         is_global = bool(self.config["global_memory"]) and not impersonation_mode
         history_key = "global_context" if is_global else str(chat_id)
@@ -468,8 +470,7 @@ class ProvidersOrchestratorRuntimeMixin:
         else:
             current_turn_parts = parts
             request_text_for_display = self._extract_request_text_for_display(parts, display_prompt) or "[медиа-запрос]"
-            self.last_requests[f"{chat_id}:{base_message_id}"] = (current_turn_parts, request_text_for_display)
-            self._trim_last_requests()
+            self._remember_request(chat_id, base_message_id, current_turn_parts, request_text_for_display, ephemeral)
         if chat_id is not None and base_message_id is not None:
             orch_keys = getattr(self, "_orch_request_keys", None)
             if orch_keys is None:
@@ -479,14 +480,15 @@ class ProvidersOrchestratorRuntimeMixin:
             if len(orch_keys) > 200:
                 orch_keys.clear()
 
-        hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
-        notes_cnt = len(self._get_ai_notes(history_key))
+        memory_on = self._is_memory_enabled(str(chat_id))
+        hist_len_pairs, notes_cnt = self._memory_counts(history_key, chat_id)
         mem_indicator = self._format_memory_indicator(
             hist_len_pairs,
             is_global=is_global,
             full_mem=force_full_memory,
             memory_slice=memory_slice,
             notes_count=notes_cnt,
+            manual_win=window_cap,
         )
         cfg = self._get_orchestrator_config()
         model_label = self._orchestrator_effective_model_label()
@@ -539,18 +541,18 @@ class ProvidersOrchestratorRuntimeMixin:
             if impersonation_mode:
                 my_name = get_display_name(self.me)
                 chat_history_text = await self._get_recent_chat_text(chat_id)
-                sys_instruct = self.config["impersonation_prompt"].format(
+                sys_instruct = self._with_secrets_directive(self.config["impersonation_prompt"].format(
                     my_name=my_name, chat_history=chat_history_text
-                )
+                ))
             else:
-                sys_instruct = self._enrich_system_instruction(sys_instruct, history_key)
-                theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display)
+                sys_instruct = self._enrich_system_instruction(sys_instruct, history_key, memory=memory_on)
+                theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display, memory=memory_on)
                 if theme_ctx:
                     sys_instruct = (sys_instruct + f"\n\n{theme_ctx}") if sys_instruct else theme_ctx
 
-            raw_hist = self._get_structured_history(history_key, gauto=impersonation_mode)
-            if regeneration and raw_hist:
-                raw_hist = raw_hist[:-2]
+            raw_hist = self._request_history(history_key, chat_id, gauto=impersonation_mode)
+            if regeneration:
+                raw_hist = self._history_before_question(raw_hist, base_message_id, chat_id)
             if memory_slice:
                 raw_hist, memory_slice = self._slice_history_by_range(raw_hist, memory_slice[0], memory_slice[1])
                 force_full_memory = True
@@ -561,6 +563,8 @@ class ProvidersOrchestratorRuntimeMixin:
                     memory_slice=memory_slice,
                     notes_count=notes_cnt,
                 )
+            if window_cap:
+                raw_hist = self._slice_history_by_turns(raw_hist, window_cap)
 
             live_state["mem_indicator"] = mem_indicator
             runner = self._get_orchestrator_runner()
@@ -596,7 +600,8 @@ class ProvidersOrchestratorRuntimeMixin:
             elapsed = round(time.time() - t_start, 1)
             if not impersonation_mode:
                 self._record_session_stats_turn(elapsed, tokens_in, tokens_out)
-            result_text, _ = self._extract_and_apply_ai_notes(history_key, result_text)
+            result_text, _ = self._extract_and_apply_ai_notes(
+                history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
             if self._is_memory_enabled(str(chat_id)) and not ephemeral:
                 self._update_history(
                     history_key,
@@ -605,17 +610,20 @@ class ProvidersOrchestratorRuntimeMixin:
                     regeneration,
                     msg_obj,
                     gauto=impersonation_mode,
+                    message_id=base_message_id,
+                    source_chat=chat_id,
                 )
             if impersonation_mode:
                 return result_text
 
-            hist_len = len(self._get_structured_history(history_key)) // 2
+            hist_len = self._memory_counts(history_key, chat_id)[0]
             mem_indicator = self._format_memory_indicator(
                 hist_len,
                 is_global=is_global,
                 full_mem=force_full_memory,
                 memory_slice=memory_slice,
-                notes_count=len(self._get_ai_notes(history_key)),
+                notes_count=self._memory_counts(history_key, chat_id)[1],
+                manual_win=window_cap,
             )
             orch_uid = self._orch_store_trace(orch_res)
             await self._dispatch_final_response(
@@ -636,6 +644,8 @@ class ProvidersOrchestratorRuntimeMixin:
                 pin_tool_log=True,
                 orch_trace_uid=orch_uid,
                 orch_contrib_count=len(orch_res.contributions),
+                private=ephemeral or not self._is_memory_enabled(str(chat_id)),
+                window_used=window_cap,
             )
             return ""
         except Exception as e:

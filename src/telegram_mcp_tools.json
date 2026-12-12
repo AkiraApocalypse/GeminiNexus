@@ -855,7 +855,7 @@
      ]
     }
    ],
-   "result": "data.files: chat_id,message_id,path,absolute_path,filename,size,mime_type; errors list failed IDs. Partial downloads are removed. Limit: codex_tg_max_file_mb per file, 20 files per call."
+   "result": "data.files: chat_id,message_id,path,absolute_path,filename,size,mime_type; errors list failed IDs. Partial downloads are removed. Limit: bridge_max_file_mb per file, 20 files per call."
   },
   "telegram_message_forward": {
    "description": "Forward messages server-side from source_target to target. Use observed IDs, or legacy query/batch selection. Returns actual destination message receipts.",

@@ -1,12 +1,14 @@
 """Мост: настройки доступа и разбор вызовов действий."""
 
 import re
+import sys
 import asyncio
 import json
 import contextlib
 from datetime import datetime, timezone
 from heroku import utils
 from gnx.bridge import text_protocol as gnx_bridge_text
+from ..base import PRIVACY_CLI_PROVIDERS
 from gnx.bridge.catalog import (
     AGENT_HARMONY_TOOL_RE,
     AGENT_TOOL_CALL_JSON_RE,
@@ -70,6 +72,28 @@ class BridgeProtocolMixin:
             or "send"
         )
 
+    def _bridge_eval_blockers(self, provider: str = None) -> list:
+        name = self._normalize_provider_name(provider) if provider else ""
+        if name in PRIVACY_CLI_PROVIDERS:
+            return ["на этом движке eval закрыт всегда"]
+        option = f"{self._hint('cfg', html=False)} GeminiNexus"
+        missing = []
+        if not self.config.get("bridge_enabled", False):
+            missing.append(f"включить мост ({option} bridge_enabled)")
+        if name == "custom" and not self.config.get("Custom_bridge", False):
+            missing.append(f"разрешить мост своему серверу ({option} Custom_bridge)")
+        elif (name and name not in {"custom", "orchestrator"} and name not in self.CLI_PROVIDERS
+                and not self.config.get("api_bridge", True)):
+            missing.append(f"включить мост для API ({option} api_bridge)")
+        if not self.config.get("bridge_eval", False):
+            missing.append("включить «eval в мосте»")
+        if sys.platform in ("win32", "cygwin"):
+            missing.append("Linux или WSL: на чистой Windows eval не работает")
+        mode = self._get_codex_tg_bridge_mode()
+        if mode not in {"full", "skip_full"}:
+            missing.append(f"режим моста full (сейчас {mode}: {option} bridge_mode)")
+        return missing
+
     def _get_codex_tg_allowed_actions(self, mode: str = None) -> set:
         current_mode = mode or self._get_codex_tg_bridge_mode()
         full_modes = {"full", "skip_full"}
@@ -91,7 +115,7 @@ class BridgeProtocolMixin:
             if getattr(self, "custom_mcp", None) is not None
             else set()
         )
-        if not self.config.get("bridge_eval", False):
+        if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
         return {
             name
@@ -616,6 +640,7 @@ class BridgeProtocolMixin:
         if self._is_codex_tg_action_allowed("telegram_eval"):
             prompt += (
                 " For custom Telegram tasks use tg_eval (session.command.eval, args: code, timeout=1..300; check utility.tool_help('tg_eval') first); "
-                "respect confirmations and do not repeat completed writes."
+                "respect confirmations and do not repeat completed writes. Reads inside tg_eval run at once; the first write "
+                "asks the owner for a button, and if it is declined do not retry it - report what you found."
             )
         return prompt

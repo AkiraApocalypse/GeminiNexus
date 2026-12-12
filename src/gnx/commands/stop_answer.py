@@ -6,11 +6,10 @@ import asyncio
 import uuid
 import tempfile
 import contextlib
-import signal
 from heroku import loader, utils
 from herokutl.tl.types import Message
 from gnx import safe_fs as gnx_safe_fs
-from ..base import AskAnswer, _STOP_ENTRY, _spawn, logger
+from ..base import AskAnswer, _STOP_ENTRY, _kill_process_tree, _spawn, logger
 
 
 class CommandsStopAnswerMixin:
@@ -138,11 +137,7 @@ class CommandsStopAnswerMixin:
         if proc:
             with contextlib.suppress(Exception):
                 if hasattr(proc, "pid") and proc.pid:
-                    try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except Exception:
-                        proc.kill()
+                    _kill_process_tree(proc)
                 else:
                     proc.kill()
 

@@ -21,6 +21,7 @@ from gnx.bridge.catalog import (
     DB_GEMINI_BRIDGE_STATE_KEY,
     _BRIDGE_REQUEST,
 )
+from gnx.bridge.results import mcp_full_texts
 from ..base import (
     ProxyConnector,
     _IPC_PEER_ALIVE,
@@ -358,6 +359,8 @@ class BridgeIpcMixin:
                     same_active_chat = self._bridge_chat_key(chat_id) == self._bridge_chat_key(active_chat)
             orig_req = (mcp_ctx or {}).get("request") if (same_active_chat or not raw_target) else None
 
+            origin_chat = int(active_chat or 0) if isinstance(active_chat, int) else 0
+            origin_msg = int(getattr((mcp_ctx or {}).get("request"), "source_message_id", 0) or 0)
             if orig_req is not None:
                 action_payload.setdefault("_topic_id", int(getattr(orig_req, "topic_id", 0) or 0))
                 action_payload.setdefault("_source_message_id", int(getattr(orig_req, "source_message_id", 0) or 0))
@@ -373,6 +376,8 @@ class BridgeIpcMixin:
                     chat_title=str(getattr(orig_req, "chat_title", "") or "MCP Request"),
                     chat_type=str(getattr(orig_req, "chat_type", "") or "mcp"),
                     topic_id=int(getattr(orig_req, "topic_id", 0) or 0),
+                    origin_chat_id=origin_chat,
+                    origin_message_id=origin_msg,
                 ))
                 reply_src = int((orig_req.reply_context or {}).get("message_id") or orig_req.source_message_id or 0) or None
             else:
@@ -383,6 +388,8 @@ class BridgeIpcMixin:
                     chat_title="MCP Request",
                     chat_type="mcp",
                     topic_id=0,
+                    origin_chat_id=origin_chat,
+                    origin_message_id=origin_msg,
                 ))
                 reply_src = None
             try:
@@ -411,7 +418,7 @@ class BridgeIpcMixin:
                             await step_cb(list(mcp_ctx["trace_sink"]))
                 return {
                     "ok": bool(is_ok),
-                    "text": res_text,
+                    "text": res_text + (mcp_full_texts(res_text, res_data) if is_ok else ""),
                     "error": None if is_ok else (res_text or "Action failed"),
                     "data": res_data,
                     "effect": getattr(res, "effect", "read"),
@@ -493,6 +500,13 @@ class BridgeIpcMixin:
             if not ok:
                 with contextlib.suppress(Exception):
                     gnx_safe_fs.remove(path, root)
+
+    @staticmethod
+    def _eval_media_size(media) -> int:
+        m = getattr(media, "media", None) or media
+        doc = getattr(m, "document", None) or m
+        size = getattr(doc, "size", None)
+        return int(size) if isinstance(size, int) and not isinstance(size, bool) else 0
 
     def _eval_download_name(self, media) -> str:
         m = getattr(media, "media", None) or media

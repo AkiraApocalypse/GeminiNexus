@@ -98,11 +98,32 @@ def write_text(path: str, text: str, root: str, *, mode: int = 0o600, encoding: 
 
 
 def read_bytes(path: str, root: str, *, max_bytes: int = 4 * 1024 * 1024) -> Optional[bytes]:
+    fh = _open_plain(path, root)
+    if fh is None:
+        return None
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        return fh.read(max_bytes + 1)[:max_bytes]
+
+
+def head_bytes(path: str, root: str, size: int = 16) -> Optional[bytes]:
+    fh = _open_plain(path, root)
+    if fh is None:
+        return None
+    with fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        return fh.read(max(0, int(size)))
+
+
+def _open_plain(path: str, root: str):
     dir_path, name = os.path.split(os.path.abspath(path))
-    name = _check_name(name)
     try:
+        name = _check_name(name)
         dfd = open_dir(dir_path, root, create=False)
-    except (FileNotFoundError, UnsafePath):
+    except (OSError, UnsafePath):
         return None
     try:
         fd = os.open(name, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
@@ -110,11 +131,10 @@ def read_bytes(path: str, root: str, *, max_bytes: int = 4 * 1024 * 1024) -> Opt
         return None
     finally:
         os.close(dfd)
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-            return None
-        return fh.read(max_bytes + 1)[:max_bytes]
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
 
 
 def read_text(path: str, root: str, *, max_bytes: int = 4 * 1024 * 1024, encoding: str = "utf-8") -> Optional[str]:

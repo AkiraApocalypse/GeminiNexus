@@ -17,11 +17,14 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
   Perplexity, Qwen, Cohere, Hugging Face, свой сервер через Custom). Подписки через CLI: Antigravity (`agy`),
   Claude Code, Codex, а также OpenCode, GitHub Copilot CLI, Qwen CLI.
 - **Медиа.** Фото, альбомы, стикеры (анимированные - раскадровкой), голосовые, видео, PDF, DOCX, ZIP.
-- **Мост в Telegram** (выключен по умолчанию, включается в `.gcfg`). Модель может искать, читать и отправлять
+- **Мост в Telegram** (выключен по умолчанию, включается в `.gcfg` → «Настроить за 3 шага»). Модель может искать, читать и отправлять
   сообщения, но только по вашей команде; рискованные действия - после кнопки подтверждения. Если запрос неоднозначен
   или данных мало, модель уточняет кнопками и ждёт ответа.
 - **Оркестратор.** Несколько моделей работают вместе: совет, конвейер или делегирование.
 - **Память.** История диалогов, скользящее окно, заметки ИИ, база знаний, темы.
+  В Rich-ответе, сразу под свёрнутыми блоками памяти и Agent Log, - маленькая кнопка на случай, если авто-окно не
+  спасло: «🖱️ Окно 15» (окно включено: тот же вопрос ещё раз с окном на ступень меньше, 25 → 15 → 10 → 5 → 3 пар) или
+  «🗜 Сжать память» (окно выключено: старые реплики в одну сводку, то же, что `.gcompact`).
 - **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md). Изменения по версиям:
   [CHANGELOG.md](CHANGELOG.md).
 
@@ -46,7 +49,8 @@ Python-зависимости Heroku поставит сам при загруз
 2. Напишите `.g привет`. Если модель ещё не подключена, появятся кнопки:
    - **бесплатный ключ Gemini** - [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → Create API key → вставить кнопкой;
    - **подписка** - Antigravity / Claude Code / Codex через `.gsubs`.
-3. Все настройки - `.gcfg`.
+3. В `.gcfg` есть «🚀 Настроить за 3 шага» (доступ к Telegram, память, часовой пояс) и «📖 Инструкция».
+4. Всё остальное - `.gcfg` → «🛠 Расширенные настройки»: каждая опция с объяснением.
 
 ### Основные команды
 
@@ -97,13 +101,19 @@ Python-зависимости Heroku поставит сам при загруз
   локальная модель эмбеддингов скачивается с Hugging Face, xray - с GitHub (только когда вы это включаете).
 - Мост в Telegram работает только из ваших команд. Для Custom-провайдера (чужой сервер) мост выключен по умолчанию.
 - **Файлы с сервера** - только после кнопки подтверждения, даже в YOLO; в форме видно, что, куда и чем грозит.
-- **eval моста выключен по умолчанию** (`.gcfg` → «eval в мосте»). Включённый - только по кнопке и **в отдельном
-  процессе**: в нём нет сессии Telegram, ключей и объектов бота; ядро Linux (Landlock) не пускает его в папку Heroku,
+- **eval моста выключен по умолчанию** (`.gcfg` → «eval в мосте»). Включённый - **в отдельном
+  процессе**, читает сразу, а первое изменение в Telegram (отправить, изменить, удалить, нажать кнопку, открыть ссылку)
+  идёт по кнопке с кодом, даже в YOLO; без Landlock в ядре кнопка до запуска, как раньше. В нём нет сессии Telegram, ключей и объектов бота; ядро Linux (Landlock) не пускает его в папку Heroku,
   `~/.ssh` и входы CLI, запрещает сеть и сигналы боту; shell и нативный код закрыты. Telegram он использует через бота,
   а бот отказывает во входе и настройках безопасности аккаунта, платежах (звёзды, подарки, TON-кошелёк), входе в
   мини-приложения, токенах ваших ботов, чтении кодов входа (777000), отложенных
   командах (`.e` в отложенном сообщении) и в отправке собственных ключей бота. **Секреты** - сессию Telegram,
-  `database.db`, `config-*.json`, ключи, входы CLI - мост не отправляет никогда.
+  `database.db`, `config-*.json`, ключи, входы CLI - мост не отправляет никогда. Это проверяется и по виду строки:
+  всё, что по известному префиксу похоже на ключ или сессию (`AIza`, `sk-`, `gsk_`, `hf_`, `nvapi-`, `ghp_`, токен
+  бота, строка сессии, приватный ключ), не уходит ни через мост, ни через eval, ни в адрес или запрос в сети, даже
+  если ключ пришёл из чужого сообщения или код собрал его по кусочкам. Смотрится и содержимое отправляемых
+  файлов, и аргументы своих инструментов, и пересылаемые сообщения, и текст уже без разметки и %-кодов. Каждой модели в системный промпт добавлена
+  неотключаемая директива про ключи и сессию.
 - **Критичные действия - всегда по кнопке, даже в YOLO:** права админа, юзернеймы, приватность, срок самоудаления
   аккаунта, удаление чатов и истории, выход из чата; всё, что адресовано @BotFather и крипто-кошелькам. Своего
   инлайн-бота Heroku (его кнопки - твои подтверждения, настройки и терминал) модель не трогает вообще, eval тоже.
@@ -224,11 +234,14 @@ GeminiNexus is a module for the Heroku userbot. It answers your questions with A
   Perplexity, Qwen, Cohere, Hugging Face, your own server via Custom). Subscriptions through CLI agents: Antigravity
   (`agy`), Claude Code, Codex, plus OpenCode, GitHub Copilot CLI, Qwen CLI.
 - **Media.** Photos, albums, stickers (animated ones as a 3-frame strip), voice, video, PDF, DOCX, ZIP.
-- **Telegram bridge** (off by default, enable it in `.gcfg`). The model can search, read and send messages - only
+- **Telegram bridge** (off by default, enable it in `.gcfg` → «Настроить за 3 шага»). The model can search, read and send messages - only
   from your own commands; risky actions need a confirmation button. When a request is ambiguous or gives too little to go on,
   the model asks you with buttons and waits.
 - **Orchestrator.** Several models work together: council, pipeline or delegation.
 - **Memory.** Chat history, sliding window, AI notes, knowledge base, topics.
+  A small button sits in a rich answer right under the folded memory and Agent Log blocks, for when the auto-window did
+  not save the day: "🖱️ Окно 15" (window on: the same question again with the window one step smaller, 25 → 15 → 10 →
+  5 → 3 pairs) or "🗜 Сжать память" (window off: the old turns become one summary, the same as `.gcompact`).
 
 > The interface is in Russian.
 
@@ -253,7 +266,8 @@ Heroku installs the Python dependencies when the module loads.
 2. Send `.g hi`. If no model is connected yet, you get buttons:
    - **free Gemini key** - [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → Create API key → paste it;
    - **subscription** - Antigravity / Claude Code / Codex via `.gsubs`.
-3. All settings: `.gcfg`.
+3. `.gcfg` has a three-step setup (Telegram access, memory, time zone) and a built-in guide (in Russian).
+4. Everything else: `.gcfg` → «Расширенные настройки», each option with an explanation.
 
 ### Main commands
 
@@ -306,13 +320,20 @@ On a ~700 MB server prefer an API provider (key) over a CLI agent.
 - The Telegram bridge works only from your own commands. For the Custom provider (someone else's server) it is off
   by default.
 - **Server files** - only after a confirmation button, even with YOLO; the form shows what, where and the risk.
-- **The bridge's eval is off by default** (`.gcfg` → «eval в мосте»). When on - only after the button and **in a
-  separate process**: it has no Telegram session, keys or bot objects; the Linux kernel (Landlock) keeps it out of the
+- **The bridge's eval is off by default** (`.gcfg` → «eval в мосте»). When on - **in a
+  separate process**: it reads at once, and the first change in Telegram (send, edit, delete, press a button, open a
+  link) asks with a button that shows the code, even in YOLO; without Landlock in the kernel the button comes before
+  the run, as before. It has no Telegram session, keys or bot objects; the Linux kernel (Landlock) keeps it out of the
   Heroku folder, `~/.ssh` and CLI logins and forbids network and signals to the bot; shell and native code are closed.
   It reaches Telegram through the bot, which refuses logins and account-security settings, payments (Stars, gifts,
   the TON wallet), mini-app logins, your bots' tokens, reading login
   codes (777000), scheduled commands (`.e` in a scheduled message) and sending the bot's own keys. **Secrets** - the
-  Telegram session, `database.db`, `config-*.json`, keys, CLI logins - are never sent by the bridge.
+  Telegram session, `database.db`, `config-*.json`, keys, CLI logins - are never sent by the bridge. This is also
+  checked by the shape of a string: anything that looks like a key or a session by a known prefix (`AIza`, `sk-`,
+  `gsk_`, `hf_`, `nvapi-`, `ghp_`, a bot token, a session string, a private key) leaves neither through the bridge
+  nor through eval, nor inside an address or a query on the web, even if the key came from someone else's message or
+  the code built it from pieces. The contents of files being sent, the arguments of custom tools, forwarded messages
+  and the text with markup and %-escapes undone are checked as well. Every model gets a fixed directive about keys and the session in its system prompt.
 - **Critical actions always need the button, even with YOLO:** admin rights, usernames, privacy, the account's
   self-destruct period, deleting chats and history, leaving a chat; anything addressed to @BotFather or crypto
   wallets. The model never touches your Heroku inline bot (its buttons are your confirmations, settings and

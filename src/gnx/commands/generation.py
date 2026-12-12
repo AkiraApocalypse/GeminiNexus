@@ -183,7 +183,7 @@ class CommandsGenerationMixin:
             result_text = None
             provider = self._normalize_provider_name()
             target_model = self._resolve_effective_model(provider, self.config.get("model_name"), parts, args_raw)
-            sys_instruct = self.config.get("system_instruction") or None
+            sys_instruct = self._with_secrets_directive(self.config.get("system_instruction") or None)
 
             if provider == "google":
                 if not self._get_sorted_keys():
@@ -369,7 +369,7 @@ class CommandsGenerationMixin:
             err_text = f"❌ <b>Ошибка:</b>\n<code>{utils.escape_html(str(e))}</code>"
             if hasattr(target, "edit"):
                 try:
-                    await target.edit(err_text)
+                    await target.edit(self._own_prefix(err_text))
                     return
                 except Exception:
                     pass

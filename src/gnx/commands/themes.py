@@ -99,7 +99,7 @@ class CommandsThemesMixin:
         lines = [
             f"{self._ui_icon('paint', '🎨')} <b>ThemeMod</b> · <code>{utils.escape_html(labels.get(curr, curr))}</code>",
             "",
-            "<b>Превью шапки .g:</b>",
+            f"<b>Превью шапки {self._hint('g')}:</b>",
             preview,
         ]
         if notice:

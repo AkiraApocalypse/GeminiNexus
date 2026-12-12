@@ -85,7 +85,7 @@ class ProvidersSubSwitchMixin:
             acc = self.cli_subs_pool.resolve_account_identifier(sub_tab, idx)
             ident = getattr(acc, "id", "")
         if acc is None or self._subsw_tag(ident) != tag:
-            await call.answer("Список подписок изменился - выберите заново в .gsubs.", show_alert=True)
+            await call.answer(f"Список подписок изменился - выберите заново в {self._hint('gsubs', html=False)}.", show_alert=True)
             return None
         _limited, cands = self._sub_switch_candidates(provider)
         if not any(c[1] == tag for c in cands):

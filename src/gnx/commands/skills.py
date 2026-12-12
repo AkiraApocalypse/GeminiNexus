@@ -69,7 +69,7 @@ class CommandsSkillsMixin:
                 deleted = True
         if not deleted:
             with contextlib.suppress(Exception):
-                await call.edit(fallback_text, reply_markup=None)
+                await call.edit(self._own_prefix(fallback_text), reply_markup=None)
 
     def _build_skill_export_file(self, skill: dict) -> io.BytesIO:
         payload = {

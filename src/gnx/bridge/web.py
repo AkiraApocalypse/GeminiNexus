@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import ssl
 from gnx import net_security as gnx_net_security, safe_fs as gnx_safe_fs
-from ..base import BeautifulSoup, logger
+from ..base import BeautifulSoup, _has_secret_shape, logger
 
 
 class BridgeWebMixin:
@@ -164,6 +164,8 @@ class BridgeWebMixin:
 
     def _fetch_url_helper(self, url: str, download: bool = False, workspace: str = None) -> dict:
         safe_url = self._clean_web_url(url)
+        if _has_secret_shape(safe_url):
+            raise ValueError("the address carries something shaped like an API key, token or session - not fetched")
         if gnx_net_security:
             safe_url = gnx_net_security.validate_public_http_url(safe_url, resolve_dns=True)
         headers = {

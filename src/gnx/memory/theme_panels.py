@@ -18,8 +18,8 @@ class MemoryThemePanelsMixin:
         openai_k = self._provider_api_key("openai") or self._provider_api_key("openrouter")
         return google_k or None, openai_k or None
 
-    async def _retrieve_theme_context(self, history_key: str, query: str) -> Optional[str]:
-        if not getattr(self, "themes_engine", None) or not self.config.get("vector_memory", True):
+    async def _retrieve_theme_context(self, history_key: str, query: str, memory: bool = True) -> Optional[str]:
+        if not memory or not getattr(self, "themes_engine", None) or not self.config.get("vector_memory", True):
             return None
         q = str(query or "").strip()
         if len(q) < 5 or q.startswith("[регенерация]") or q.startswith("[ответ на медиа]") or q.startswith("[контекст:"):

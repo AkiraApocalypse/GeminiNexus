@@ -18,6 +18,7 @@ from gnx.bridge.catalog import (
     _BRIDGE_EXPECTED_TL_ERRORS,
 )
 from ..base import logger
+from gnx.bridge.results import clip_text
 
 
 class BridgeTgSendMixin:
@@ -268,7 +269,7 @@ class BridgeTgSendMixin:
                     "sender": sender_name,
                     "sender_id": s_id,
                     "is_self": is_me,
-                    "text": m_text[:400],
+                    "text": clip_text(m_text, 2000),
                     "time": self._format_datetime_user_tz(m.date, "%H:%M:%S") if getattr(m, "date", None) else "",
                 }
                 recent_messages.append(item)

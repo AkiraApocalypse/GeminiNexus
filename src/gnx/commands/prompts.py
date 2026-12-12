@@ -235,7 +235,7 @@ class CommandsPromptsMixin:
     async def gkb(self, message: Message):
         """<add/list/forget> [текст/ID] - управление базой знаний (факты в контексте)."""
         args = utils.get_args_raw(message).split()
-        if not args: return await self._ui_answer(message, "ℹ️ .gkb <add/list/forget> [текст/ID]")
+        if not args: return await self._ui_answer(message, "ℹ️ <code>.gkb &lt;add/list/forget&gt; [текст/ID]</code>")
         action = args[0].lower()
         content = " ".join(args[1:])
         if action == "add":

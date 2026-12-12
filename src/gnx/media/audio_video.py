@@ -20,12 +20,15 @@ from ..base import (
 
 
 class MediaAudioVideoMixin:
-    async def _extract_video_keyframes(self, video_path: str, count: int = 4) -> list:
+    async def _extract_video_keyframes(self, video_path: str, count: int = 4, *, out_dir: str = None,
+                                       container: str = "") -> list:
         if not video_path or not os.path.exists(video_path):
             return []
+        only = ["-f", container, "-protocol_whitelist", "file"] if container else []
+        frames_dir = out_dir or "/tmp"
         try:
             probe_cmd = [
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "ffprobe", "-v", "error", *only, "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1", video_path
             ]
             proc_p = await asyncio.create_subprocess_exec(
@@ -38,9 +41,9 @@ class MediaAudioVideoMixin:
             fps_r = count / max(dur, 1.0)
 
             prefix = f"gemini_cli_frame_{uuid.uuid4().hex[:6]}_"
-            out_pattern = f"/tmp/{prefix}%02d.jpg"
+            out_pattern = os.path.join(frames_dir, f"{prefix}%02d.jpg")
             ff_cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                "ffmpeg", "-y", "-v", "error", *only,
                 "-i", video_path,
                 "-vf", f"fps={fps_r:.3f},scale='min(1280,iw)':-2",
                 "-vframes", str(count),
@@ -53,7 +56,7 @@ class MediaAudioVideoMixin:
             await self._communicate_or_kill(proc_ff, 8)
             created = []
             for i in range(1, count + 1):
-                f_path = f"/tmp/{prefix}{i:02d}.jpg"
+                f_path = os.path.join(frames_dir, f"{prefix}{i:02d}.jpg")
                 if os.path.exists(f_path) and os.path.getsize(f_path) > 500:
                     os.chmod(f_path, 0o644)
                     created.append(f_path)

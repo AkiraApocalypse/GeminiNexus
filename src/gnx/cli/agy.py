@@ -8,10 +8,17 @@ import uuid
 import json
 import contextlib
 import html
-import signal
+import shutil
 from datetime import datetime
 from gnx import paths as gnx_paths, safe_fs as gnx_safe_fs
-from ..base import CLI_LINE_LIMIT, _scrub_secrets, logger
+from ..base import CLI_LINE_LIMIT, _kill_process_tree, _scrub_secrets, logger
+
+
+_AGY_TAG_RE = re.compile(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s{1,300}[^>]{0,300})?>')
+
+
+def _agy_plain(text, limit: int = 4000) -> str:
+    return _AGY_TAG_RE.sub('', html.unescape(str(text)[:limit]))
 
 
 class CliAgyMixin:
@@ -26,16 +33,88 @@ class CliAgyMixin:
         return self._agy_conversations[chat_key]
 
     def _reset_agy_session(self, chat_key: str) -> str:
+        known = getattr(self, "_agy_conversations", None)
+        old_id = known.get(str(chat_key or "default")) if isinstance(known, dict) else None
         new_id = self._get_agy_session_id(chat_key, force_new=True)
+        if old_id and old_id != new_id:
+            self._erase_agy_history_file(old_id)
         self._write_agy_history_file(new_id, [])
         return new_id
 
+    @staticmethod
+    def _agy_history_path(session_id: str) -> tuple:
+        root = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
+        brain_dir = str(gnx_paths.antigravity_session_dir(session_id)) if gnx_paths else os.path.join(root, "brain", str(session_id))
+        return os.path.join(brain_dir, "chat_history.txt"), root
+
+    def _forget_agy_sessions(self, keys=None) -> None:
+        known = getattr(self, "_agy_conversations", None)
+        if not isinstance(known, dict):
+            return
+        names = list(known) if keys is None else [str(key) for key in keys if str(key) in known]
+        for name in names:
+            session = known.pop(name, None)
+            if session:
+                self._erase_agy_history_file(session)
+        if names:
+            self.db.set(self.strings["name"], "agy_conversations", known)
+
+    def _agy_installed(self) -> bool:
+        binary = str(self.config.get("agy_path") or (gnx_paths.agy_bin_path() if gnx_paths else "agy"))
+        return os.path.isfile(binary) or bool(shutil.which(binary))
+
+    def _erase_agy_history_file(self, session_id: str) -> None:
+        path, root = self._agy_history_path(session_id)
+        try:
+            gnx_safe_fs.remove(path, root)
+        except Exception as e:
+            logger.warning(f"Не удалось убрать старый chat_history.txt: {e}")
+
+    async def _sweep_agy_copies_later(self) -> None:
+        try:
+            removed = await asyncio.to_thread(self._sweep_stale_agy_history_files)
+        except Exception as e:
+            logger.warning(f"Не удалось убрать старые копии памяти из папки Antigravity: {e}")
+            return
+        if removed:
+            logger.info("Gemini: убрано старых копий памяти из папки Antigravity: %d", removed)
+
+    _AGY_HISTORY_HEADER = "# История диалога сессии Antigravity: "
+
+    def _sweep_stale_agy_history_files(self) -> int:
+        root = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
+        brain = os.path.join(root, "brain")
+        known = getattr(self, "_agy_conversations", None)
+        active = {str(v) for v in known.values()} if isinstance(known, dict) else set()
+        removed = 0
+        try:
+            names = os.listdir(brain)
+        except OSError:
+            return 0
+        for name in names:
+            if name in active:
+                continue
+            path = os.path.join(brain, name, "chat_history.txt")
+            try:
+                if os.path.islink(os.path.join(brain, name)) or os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    if not fh.read(len(self._AGY_HISTORY_HEADER)).startswith(self._AGY_HISTORY_HEADER):
+                        continue
+                if gnx_safe_fs.remove(path, root):
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
     def _write_agy_history_file(self, session_id: str, history: list) -> str:
-        brain_dir = str(gnx_paths.antigravity_session_dir(session_id)) if gnx_paths else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain", str(session_id))
-        hist_path = os.path.join(brain_dir, "chat_history.txt")
+        hist_path, agy_root = self._agy_history_path(session_id)
+        brain_dir = os.path.dirname(hist_path)
+        if not os.path.isdir(agy_root) or not self._agy_installed():
+            return hist_path
         recent_history = history[-30:] if len(history) > 30 else history
         lines = [
-            f"# История диалога сессии Antigravity: {session_id}",
+            f"{self._AGY_HISTORY_HEADER}{session_id}",
             f"# Сообщений в файле: {len(recent_history)} (всего в памяти: {len(history)})",
             "",
         ]
@@ -56,7 +135,7 @@ class CliAgyMixin:
             lines.append(f"[{idx}] {role}{date_str}:\n{content}\n")
 
         try:
-            root = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
+            root = agy_root
             if gnx_safe_fs:
                 gnx_safe_fs.write_text(hist_path, "\n".join(lines), root)
             else:
@@ -354,7 +433,7 @@ class CliAgyMixin:
                                         break
 
                         if preview:
-                            preview = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(str(preview))).strip()[:120]
+                            preview = _scrub_secrets(_agy_plain(preview).strip())[:120]
 
                         if s_state == "ACTIVE":
                             item = {
@@ -375,7 +454,7 @@ class CliAgyMixin:
                             out = t_info.get("output")
                             out_str = ""
                             if isinstance(out, str) and out.strip():
-                                clean_out = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(out.strip())).strip()
+                                clean_out = _scrub_secrets(_agy_plain(out.strip()).strip())
                                 first_l = clean_out.split("\n")[0][:80].strip()
                                 if first_l:
                                     out_str = f" - {first_l}"
@@ -392,8 +471,17 @@ class CliAgyMixin:
                                 agy_tool_trace.append(item)
                             await _sync_trace()
                         elif s_state in {"ERROR", "FAILED"}:
-                            err_msg = str(st.get("error") or "error")
-                            clean_err = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(err_msg)).strip()[:120]
+                            err_msg = ""
+                            for reason in (st.get("error"), t_info.get("error"), t_info.get("output"), st.get("output"),
+                                           st.get("message")):
+                                if isinstance(reason, str) and reason.strip():
+                                    err_msg = reason.strip().split("\n")[0]
+                                    break
+                            if not err_msg:
+                                err_msg = "error"
+                                logger.info("agy: tool step %s failed without a message (step fields: %s, tool_info fields: %s)",
+                                            s_idx, ", ".join(sorted(map(str, st))), ", ".join(sorted(map(str, t_info))))
+                            clean_err = _scrub_secrets(_agy_plain(err_msg).strip())[:120]
                             item = {
                                 "cycle": f"tool #{s_idx}",
                                 "action": s_name,
@@ -460,15 +548,7 @@ class CliAgyMixin:
                 ev = sess_obj.get("cancel_event")
                 if ev:
                     await ev.wait()
-                    with contextlib.suppress(Exception):
-                        if hasattr(proc, "pid") and proc.pid:
-                            try:
-                                pgid = os.getpgid(proc.pid)
-                                os.killpg(pgid, signal.SIGKILL)
-                            except Exception:
-                                proc.kill()
-                        else:
-                            proc.kill()
+                    _kill_process_tree(proc)
             cancel_task = asyncio.create_task(_watch_cancel())
 
         try:
@@ -490,12 +570,7 @@ class CliAgyMixin:
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
                 if proc.returncode is None:
                     killed_after_result = result_seen
-                    try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except Exception:
-                        with contextlib.suppress(Exception):
-                            proc.kill()
+                    _kill_process_tree(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
 

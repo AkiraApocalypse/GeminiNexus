@@ -5,7 +5,6 @@ import time
 import asyncio
 import uuid
 import contextlib
-import signal
 import nexus_agy_pool
 from gnx import paths as gnx_paths
 from gnx.bridge.catalog import _BRIDGE_REQUEST
@@ -14,8 +13,10 @@ from ..base import (
     ASK_BY_BUTTONS_RU,
     GEMINI_TIMEOUT,
     PRIVACY_CLI_PROVIDERS,
+    SECRETS_DIRECTIVE_RU,
     _CLI_UNTRUSTED,
     _ORCH_TURN,
+    _kill_process_tree,
     _scrub_secrets,
     logger,
 )
@@ -38,23 +39,20 @@ class CliRunnerMixin:
                 if self.config.get("claude_code_path") and os.path.isfile(str(self.config.get("claude_code_path")))
                 else _default_claude
             ),
-            "opencode": self.config.get("opencode_path") or "opencode",
             "codex": (
                 self.config.get("codex_path")
                 if self.config.get("codex_path") and os.path.isfile(str(self.config.get("codex_path")))
                 else _default_codex
             ),
-            "gh_copilot": self.config.get("gh_copilot_path") or "copilot",
-            "qwen_cli": self.config.get("qwen_cli_path") or "qwen",
         }
-        cli = cli_map.get(provider) or provider
+        cli = self._cli_program(provider) if provider in PRIVACY_CLI_PROVIDERS else cli_map.get(provider) or provider
         cmd = [cli]
         target_model = self._per_cli_model(provider, model_name or "")
         if force_model and model_name and provider not in {"agy", "antigravity"}:
             target_model = (
                 self._sanitize_claude_code_model(model_name) if provider == "claude_code" else str(model_name).strip()
             )
-        target_sys = sys_p if sys_p else self._per_cli_system_prompt(provider)
+        target_sys = self._cli_target_sys(provider, sys_p)
         yolo_keys = {
             "agy": "agy_yolo",
             "antigravity": "agy_yolo",
@@ -97,7 +95,11 @@ class CliRunnerMixin:
             sliding_on = bool(self.config.get("sliding_window"))
             is_sliding = sliding_on and not force_full_memory
             is_orch_worker = self._orch_role() == "worker"
-            active_conv = force_conv or ("" if (untrusted or is_orch_worker) else self._get_agy_session_id(chat_key))
+            memory_on = chat_id is None or self._is_memory_enabled(str(chat_id))
+            if not memory_on:
+                skip_conv = True
+                keep_conversation = False
+            active_conv = force_conv or ("" if (untrusted or is_orch_worker or skip_conv) else self._get_agy_session_id(chat_key))
 
             if active_conv and not force_conv:
                 t_log = str(gnx_paths.antigravity_transcript_file(active_conv)) if gnx_paths else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain", str(active_conv), ".system_generated", "logs", "transcript.jsonl")
@@ -106,7 +108,7 @@ class CliRunnerMixin:
                         if os.path.getsize(t_log) > 50 * 1024:
                             active_conv = self._reset_agy_session(chat_key)
 
-            if not untrusted and not is_orch_worker:
+            if active_conv and not untrusted and not is_orch_worker and memory_on and not skip_conv:
                 full_history = self._get_structured_history(chat_key)
                 self._write_agy_history_file(active_conv, full_history)
 
@@ -142,6 +144,9 @@ class CliRunnerMixin:
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
                     "  - Прочее: session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
                 ]
+            target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
+            if SECRETS_DIRECTIVE_RU not in "\n".join(sys_parts):
+                sys_parts.extend(["", SECRETS_DIRECTIVE_RU])
             target_sys_str = str(target_sys or "")
             has_tgp = "[TGP_EMOJIS]" in target_sys_str or "ДОСТУПНЫЕ PREMIUM ЭМОДЗИ (TGP):" in target_sys_str
             tgp_injection = "" if (is_orch_worker or has_tgp) else self._get_tgp_prompt_injection()
@@ -193,15 +198,7 @@ class CliRunnerMixin:
         elif provider == "claude_code":
             pass
         elif provider == "opencode":
-            cmd.extend(["run", "--format", "json"])
-            if target_model:
-                cmd.extend(["-m", target_model])
-            if reasoning_effort in {"minimal", "low", "medium", "high", "max"}:
-                cmd.extend(["--variant", reasoning_effort])
-            if yolo:
-                cmd.append("--auto")
-            for fp in (file_paths or ()):
-                cmd.extend(["-f", str(fp)])
+            pass
         elif provider == "codex":
             pass
         elif provider == "gh_copilot":
@@ -405,7 +402,10 @@ class CliRunnerMixin:
             if provider == "opencode":
                 env = self._opencode_env(env, target_model, full_access=yolo)
                 env["PWD"] = workdir
-                cmd.extend(["--dir", workdir])
+                cmd.extend(self._opencode_run_args(
+                    await self._opencode_major(cli, env), model=target_model, effort=reasoning_effort,
+                    yolo=yolo, files=file_paths, workdir=workdir,
+                ))
             matched_k = self._match_session_key(chat_id)
             run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
             proc = await asyncio.create_subprocess_exec(
@@ -419,12 +419,7 @@ class CliRunnerMixin:
                 raise asyncio.TimeoutError(f"CLI timeout ({cli_timeout}s)")
             finally:
                 if proc and proc.returncode is None:
-                    try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except Exception:
-                        with contextlib.suppress(Exception):
-                            proc.kill()
+                    _kill_process_tree(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
             if provider == "opencode":

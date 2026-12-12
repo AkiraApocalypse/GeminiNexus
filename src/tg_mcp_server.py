@@ -159,6 +159,18 @@ async def handle_request(req: dict) -> dict | None:
             "arguments": tool_args
         })
 
+        def image_parts(data):
+            parts = []
+            if data and isinstance(data, dict):
+                for img in data.get("images") or []:
+                    if isinstance(img, dict) and img.get("data"):
+                        parts.append({
+                            "type": "image",
+                            "data": str(img["data"]),
+                            "mimeType": str(img.get("mime_type") or "image/png"),
+                        })
+            return parts
+
         if not ipc_res.get("ok"):
             err_msg = ipc_res.get("error") or ipc_res.get("text") or "Unknown error"
             return {
@@ -170,22 +182,14 @@ async def handle_request(req: dict) -> dict | None:
                             "type": "text",
                             "text": f"Error executing {tool_name}: {err_msg}"
                         }
-                    ],
+                    ] + image_parts(ipc_res.get("data")),
                     "isError": True
                 }
             }
 
         result_text = ipc_res.get("text") or "Action executed successfully."
         data = ipc_res.get("data")
-        content = [{"type": "text", "text": str(result_text)}]
-        if data and isinstance(data, dict):
-            for img in data.get("images") or []:
-                if isinstance(img, dict) and img.get("data"):
-                    content.append({
-                        "type": "image",
-                        "data": str(img["data"]),
-                        "mimeType": str(img.get("mime_type") or "image/png"),
-                    })
+        content = [{"type": "text", "text": str(result_text)}] + image_parts(data)
 
         return {
             "jsonrpc": "2.0",

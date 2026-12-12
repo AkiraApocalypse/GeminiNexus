@@ -51,7 +51,11 @@ class ProvidersRequestMixin:
                     return prov
         return ""
 
-    async def _send_to_gemini_impl(self, message, parts: list, regeneration: bool=False, call: InlineCall=None, status_msg=None, status_task=None, chat_id_override: int=None, impersonation_mode: bool=False, use_url_context: bool=False, display_prompt: str=None, attempt: int = 1, is_retry: bool = False, ephemeral: bool = False, force_full_memory: bool = False, memory_slice: tuple = None, force_orchestrator: bool = False):
+    def _impersonation_prompt(self, my_name, chat_history) -> str:
+        values = {"my_name": str(my_name), "chat_history": str(chat_history)}
+        return re.sub(r"\{(my_name|chat_history)\}", lambda m: values[m.group(1)], str(self.config["impersonation_prompt"]))
+
+    async def _send_to_gemini_impl(self, message, parts: list, regeneration: bool=False, call: InlineCall=None, status_msg=None, status_task=None, chat_id_override: int=None, impersonation_mode: bool=False, use_url_context: bool=False, display_prompt: str=None, attempt: int = 1, is_retry: bool = False, ephemeral: bool = False, force_full_memory: bool = False, memory_slice: tuple = None, force_orchestrator: bool = False, window_cap: int = None):
         msg_obj = None
         if regeneration or is_retry:
             chat_id = chat_id_override; base_message_id = message
@@ -74,9 +78,9 @@ class ProvidersRequestMixin:
             self._last_active_chat_id = chat_id
         is_global = self.config["global_memory"] and not impersonation_mode
         history_key = "global_context" if is_global else str(chat_id)
-        hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
-        notes_cnt = len(self._get_ai_notes(history_key))
-        mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=notes_cnt)
+        memory_on = self._is_memory_enabled(str(chat_id))
+        hist_len_pairs, notes_cnt = self._memory_counts(history_key, chat_id)
+        mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=notes_cnt, manual_win=window_cap)
         search_icon = ""
         tool_trace = []
         _tokens_in = 0
@@ -109,6 +113,7 @@ class ProvidersRequestMixin:
                 ephemeral=ephemeral,
                 force_full_memory=force_full_memory,
                 memory_slice=memory_slice,
+                window_cap=window_cap,
             )
         target_model = self.config["model_name"]
         if provider in gnx_provider_routing.OPENAI_COMPAT_OR_CLI_PROVIDERS:
@@ -138,6 +143,7 @@ class ProvidersRequestMixin:
                 status_task=status_task,
                 target_model=target_model,
                 tool_trace=tool_trace,
+                window_cap=window_cap,
             )
         if not GOOGLE_AVAILABLE:
             status_msg = await self._resolve_status_msg(status_msg, status_task, chat_id)
@@ -157,8 +163,7 @@ class ProvidersRequestMixin:
         else:
             current_turn_parts = parts
             request_text_for_display = self._extract_request_text_for_display(parts, display_prompt)
-            self.last_requests[f"{chat_id}:{base_message_id}"] = (current_turn_parts, request_text_for_display)
-            self._trim_last_requests()
+            self._remember_request(chat_id, base_message_id, current_turn_parts, request_text_for_display, ephemeral)
         target_model = self._resolve_effective_model("google", self.config.get("model_name"), current_turn_parts, request_text_for_display)
         result_text = ""
         last_error = None
@@ -168,23 +173,24 @@ class ProvidersRequestMixin:
         if impersonation_mode:
             my_name = get_display_name(self.me)
             chat_history_text = await self._get_recent_chat_text(chat_id)
-            sys_instruct = self.config["impersonation_prompt"].format(my_name=my_name, chat_history=chat_history_text)
+            sys_instruct = self._with_secrets_directive(
+                self._impersonation_prompt(my_name, chat_history_text))
         else:
             sys_val = self.config["system_instruction"]
             base_sys = (sys_val.strip() if isinstance(sys_val, str) else "") or None
-            sys_instruct = self._enrich_system_instruction(base_sys, history_key)
-            theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display)
+            sys_instruct = self._enrich_system_instruction(base_sys, history_key, memory=memory_on)
+            theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display, memory=memory_on)
             if theme_ctx:
                 sys_instruct = (sys_instruct + f"\n\n{theme_ctx}") if sys_instruct else theme_ctx
-        raw_hist = self._get_structured_history(history_key, gauto=impersonation_mode)
-        if regeneration and raw_hist: raw_hist = raw_hist[:-2]
+        raw_hist = self._request_history(history_key, chat_id, gauto=impersonation_mode)
+        if regeneration: raw_hist = self._history_before_question(raw_hist, base_message_id, chat_id)
         if memory_slice:
             raw_hist, memory_slice = self._slice_history_by_range(raw_hist, memory_slice[0], memory_slice[1])
             force_full_memory = True
             mem_indicator = self._format_memory_indicator(
-                hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=len(self._get_ai_notes(history_key))
+                hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=self._memory_counts(history_key, chat_id)[1]
             )
-        ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory)
+        ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory, window_cap=window_cap)
         effective_auto_win = None
         user_tz = self._get_user_tz()
         tools, tool_labels = self._build_google_tools(
@@ -345,16 +351,18 @@ class ProvidersRequestMixin:
         try:
             if not was_successful: raise last_error or RuntimeError("Unknown generation error")
             result_text = self._sanitize_raw_action_leak(result_text)
-            result_text, note_events = self._extract_and_apply_ai_notes(history_key, result_text)
+            result_text, note_events = self._extract_and_apply_ai_notes(
+                history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
             if self._is_memory_enabled(str(chat_id)) and not ephemeral:
-                self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj, gauto=impersonation_mode)
+                self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj,
+                                     gauto=impersonation_mode, message_id=base_message_id, source_chat=chat_id)
             if impersonation_mode: return result_text
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
             status_msg = await self._resolve_status_msg(
                 shared_live_state.get("status_msg") or status_msg, status_task, chat_id
             )
-            hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
-            mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, auto_win=effective_auto_win, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=len(self._get_ai_notes(history_key)))
+            hist_len_pairs = self._memory_counts(history_key, chat_id)[0]
+            mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, auto_win=effective_auto_win, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=self._memory_counts(history_key, chat_id)[1], manual_win=window_cap if effective_auto_win is None else None)
 
             await self._dispatch_final_response(
                 chat_id=chat_id,
@@ -372,6 +380,9 @@ class ProvidersRequestMixin:
                 attempt=attempt,
                 tool_trace=tool_trace,
                 search_icon=search_icon,
+                private=ephemeral or not self._is_memory_enabled(str(chat_id)),
+                window_used=effective_auto_win or window_cap,
+                window_fixed=bool(memory_slice) or bool(force_full_memory),
             )
         except Exception as e:
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
@@ -419,7 +430,9 @@ class ProvidersRequestMixin:
         status_task,
         target_model,
         tool_trace,
+        window_cap=None,
     ):
+        memory_on = self._is_memory_enabled(str(chat_id))
         custom_problem = self._custom_provider_problem(target_model) if provider == "custom" else ""
         if custom_problem or (
             provider not in gnx_provider_routing.CLI_PROVIDERS and not self._provider_request_keys(provider)
@@ -436,8 +449,7 @@ class ProvidersRequestMixin:
         else:
             current_turn_parts = parts
             request_text_for_display = self._extract_request_text_for_display(parts, display_prompt) or "[медиа-запрос]"
-            self.last_requests[f"{chat_id}:{base_message_id}"] = (current_turn_parts, request_text_for_display)
-            self._trim_last_requests()
+            self._remember_request(chat_id, base_message_id, current_turn_parts, request_text_for_display, ephemeral)
         shared_live_state, _live_trace_cb, _stream_cb = {}, None, None
         try:
             sys_instruct = self.config["system_instruction"] or None
@@ -445,21 +457,23 @@ class ProvidersRequestMixin:
             if impersonation_mode:
                 my_name = get_display_name(self.me)
                 chat_history_text = await self._get_recent_chat_text(chat_id)
-                sys_instruct = self.config["impersonation_prompt"].format(my_name=my_name, chat_history=chat_history_text)
+                sys_instruct = self._with_secrets_directive(
+                    self._impersonation_prompt(my_name, chat_history_text))
             else:
-                sys_instruct = self._enrich_system_instruction(sys_instruct, history_key)
-                theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display)
+                sys_instruct = self._enrich_system_instruction(sys_instruct, history_key, memory=memory_on)
+                theme_ctx = await self._retrieve_theme_context(history_key, request_text_for_display, memory=memory_on)
                 if theme_ctx:
                     sys_instruct = (sys_instruct + f"\n\n{theme_ctx}") if sys_instruct else theme_ctx
-            raw_hist = self._get_structured_history(history_key, gauto=impersonation_mode)
-            if regeneration and raw_hist: raw_hist = raw_hist[:-2]
+            raw_hist = self._request_history(history_key, chat_id, gauto=impersonation_mode)
+            if regeneration: raw_hist = self._history_before_question(raw_hist, base_message_id, chat_id)
             if memory_slice:
                 raw_hist, memory_slice = self._slice_history_by_range(raw_hist, memory_slice[0], memory_slice[1])
                 force_full_memory = True
                 mem_indicator = self._format_memory_indicator(
                     hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=notes_cnt
                 )
-            if regeneration and hasattr(self, "_agy_conversations") and not self.config.get("sliding_window"):
+            if (regeneration and memory_on and not ephemeral and hasattr(self, "_agy_conversations")
+                    and not self.config.get("sliding_window")):
                 self._reset_agy_session(history_key)
             bridge_route = self._bridge_route(provider)
             content_list = await gnx_provider_routing.build_openai_content_parts(
@@ -522,7 +536,7 @@ class ProvidersRequestMixin:
                 shared_state=shared_live_state,
             ) if (stream_provider and not impersonation_mode) else None
 
-            ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory)
+            ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory, window_cap=window_cap)
             effective_auto_win = None
             result_text = None
             last_generation_error = None
@@ -531,7 +545,7 @@ class ProvidersRequestMixin:
                 for ladder_idx, win_step in enumerate(ladder):
                     is_degraded = (ladder_idx > 0)
                     model_hist = self._slice_history_by_turns(raw_hist, win_step)
-                    skip_conv_flag = is_degraded or (win_step is not None) or bool(ephemeral)
+                    skip_conv_flag = is_degraded or (win_step is not None) or bool(ephemeral) or not memory_on
 
                     if is_degraded:
                         logger.warning(
@@ -540,7 +554,7 @@ class ProvidersRequestMixin:
                         )
                         if isinstance(shared_live_state, dict):
                             cur_mem = self._format_memory_indicator(
-                                hist_len_pairs, is_global=is_global, full_mem=force_full_memory, auto_win=win_step, memory_slice=memory_slice, notes_count=len(self._get_ai_notes(history_key))
+                                hist_len_pairs, is_global=is_global, full_mem=force_full_memory, auto_win=win_step, memory_slice=memory_slice, notes_count=self._memory_counts(history_key, chat_id)[1]
                             )
                             shared_live_state["mem_indicator"] = cur_mem
                             shared_live_state["text"] = ""
@@ -581,7 +595,7 @@ class ProvidersRequestMixin:
                                             files_for_step = cli_media_files or None
                                         return await self._cli_gen(
                                             provider, step, sys_p=cli_sys, file_paths=files_for_step, model_name=target_model, chat_id=chat_id, history=model_hist,
-                                            on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral
+                                            on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                         )
                                     sections = [] if provider in {"claude_code", "codex"} else [cli_sys]
                                     sections.append(prompt_text)
@@ -591,7 +605,7 @@ class ProvidersRequestMixin:
                                     )
                                     return await self._cli_gen(
                                         provider, "\n\n".join(sections), sys_p=cli_sys, file_paths=(cli_media_files or None), model_name=target_model, chat_id=chat_id, history=model_hist,
-                                        on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral
+                                        on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                     )
 
                                 _priv_tok = _BRIDGE_PRIVATE.set(provider in PRIVACY_CLI_PROVIDERS)
@@ -604,7 +618,7 @@ class ProvidersRequestMixin:
                                 res_text = await self._cli_gen(
                                     provider, prompt_text, sys_p=sys_instruct, file_paths=(cli_media_files or None), model_name=target_model,
                                     chat_id=chat_id, on_chunk=_stream_cb, history=model_hist,
-                                    on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral
+                                    on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                 )
                             n_emoji = int(_REQUEST_EMOJI_IMAGES.get() or 0)
                             if n_emoji:
@@ -711,12 +725,14 @@ class ProvidersRequestMixin:
                     _tokens_out = int(_ext_u.get("output_tokens") or 0)
             if not impersonation_mode:
                 self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
-            result_text, note_events = self._extract_and_apply_ai_notes(history_key, result_text)
+            result_text, note_events = self._extract_and_apply_ai_notes(
+                history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
             if self._is_memory_enabled(str(chat_id)) and not ephemeral:
-                self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj, gauto=impersonation_mode)
+                self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj,
+                                     gauto=impersonation_mode, message_id=base_message_id, source_chat=chat_id)
             if impersonation_mode: return result_text
-            hist_len = len(self._get_structured_history(history_key)) // 2
-            mem_indicator = self._format_memory_indicator(hist_len, is_global=is_global, auto_win=effective_auto_win, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=len(self._get_ai_notes(history_key)))
+            hist_len = self._memory_counts(history_key, chat_id)[0]
+            mem_indicator = self._format_memory_indicator(hist_len, is_global=is_global, auto_win=effective_auto_win, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=self._memory_counts(history_key, chat_id)[1], manual_win=window_cap if effective_auto_win is None else None)
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
             status_msg = await self._resolve_status_msg(
                 shared_live_state.get("status_msg") or status_msg, status_task, chat_id
@@ -737,6 +753,9 @@ class ProvidersRequestMixin:
                 _tokens_out=_tokens_out,
                 attempt=attempt,
                 tool_trace=tool_trace,
+                private=ephemeral or not self._is_memory_enabled(str(chat_id)),
+                window_used=effective_auto_win or window_cap,
+                window_fixed=bool(memory_slice) or bool(force_full_memory),
             )
             return ""
         except Exception as e:

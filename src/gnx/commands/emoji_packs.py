@@ -190,8 +190,8 @@ class CommandsEmojiPacksMixin:
 
         if not packs:
             if not saved:
-                return [f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.tgp add &lt;ссылка/реплай&gt;</code></blockquote>"]
-            return [f"{header}\n<blockquote expandable>По запросу «{utils.escape_html(query)}» ничего не найдено.</blockquote>"]
+                return [self._own_prefix(f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.tgp add &lt;ссылка/реплай&gt;</code></blockquote>")]
+            return [self._own_prefix(f"{header}\n<blockquote expandable>По запросу «{utils.escape_html(query)}» ничего не найдено.</blockquote>")]
 
         if show_titles:
             links = []
@@ -229,7 +229,7 @@ class CommandsEmojiPacksMixin:
         for chunk in chunks:
             body = "\n".join(chunk)
             result_messages.append(f"{header}\n<blockquote expandable>{body}</blockquote>")
-        return result_messages
+        return [self._own_prefix(text) for text in result_messages]
 
     async def _tgp_send_cb(self, call: InlineCall, query: str = "", show_titles: bool = False):
         try:
@@ -374,7 +374,7 @@ class CommandsEmojiPacksMixin:
             return await utils.answer(
                 message,
                 f"<tg-emoji emoji-id=5350477112677515642>⚠️</tg-emoji> <b>Укажите название, ссылку или номер для удаления:</b>\n"
-                f"<code>.tgp del &lt;название/номер&gt;</code>\n\n"
+                f"<code>{self._hint('tgp del')} &lt;название/номер&gt;</code>\n\n"
                 f"Сохранённые паки:\n" + "\n".join(lines)
             )
 

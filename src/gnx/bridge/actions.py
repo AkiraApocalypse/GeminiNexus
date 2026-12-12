@@ -20,6 +20,7 @@ from gnx.bridge.catalog import (
     _BRIDGE_EXPECTED_TL_ERRORS,
 )
 from ..base import _async_timeout
+from gnx.bridge.results import MESSAGE_TEXT_CAP, clip_text
 
 
 class BridgeActionsMixin:
@@ -620,6 +621,10 @@ class BridgeActionsMixin:
             "instruction": "Inspect the error. Do not repeat a write whose outcome is unknown. Ask for missing information or use utility.tool_help to correct arguments.",
         }
 
+    def _bridge_result_with_messages(self, text: str, matches: list):
+        records = self._bridge_message_records(matches, limit=len(matches))
+        return BridgeResult(text, data={"messages": records, "returned_count": len(records)})
+
     def _bridge_message_records(self, matches: list, limit: int = CODEX_TG_MESSAGE_SEARCH_MAX_MATCHES) -> list:
         records = []
         for item in matches[:limit]:
@@ -656,7 +661,8 @@ class BridgeActionsMixin:
                 "sender_username": sender_username,
                 "sender_link": sender_link,
                 "date": date.isoformat() if isinstance(date, datetime) else None,
-                "text": str(item.get("text") or getattr(message, "raw_text", None) or getattr(message, "message", None) or "")[:4000],
+                "text": clip_text(str(item.get("text") or getattr(message, "raw_text", None)
+                                      or getattr(message, "message", None) or ""), MESSAGE_TEXT_CAP),
                 "file": file_data, "has_media": bool(getattr(message, "media", None)) or self._rich_has_media(message),
                 "downloadable": cut or bool(getattr(shown, "document", None) or getattr(shown, "photo", None)),
                 "grouped_id": getattr(message, "grouped_id", None),
@@ -707,6 +713,16 @@ class BridgeActionsMixin:
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [name for _, name in scored[:limit]]
 
+    @staticmethod
+    def _bridge_strip_picture_bytes(observation) -> bool:
+        data = observation.get("data") if isinstance(observation, dict) else None
+        images = data.get("images") if isinstance(data, dict) else None
+        if not (isinstance(images, list) and any(isinstance(image, dict) and "data" in image for image in images)):
+            return False
+        observation["data"] = {**data, "images": [{k: v for k, v in image.items() if k != "data"} if isinstance(image, dict)
+                                                  else image for image in images]}
+        return True
+
     async def _bridge_native_call(self, chat_id, payload, action, status_entity=None):
         try:
             prepared = self._extract_codex_telegram_action(json.dumps(action, ensure_ascii=False), prompt_text=str(payload.get("text") or ""))
@@ -736,10 +752,7 @@ class BridgeActionsMixin:
             observation = self._build_codex_tg_agent_observation(name, prepared, result)
         except Exception as exc:
             return self._bridge_error_observation(str(action.get("action") or ""), exc)
-        data = observation.get("data")
-        if isinstance(data, dict) and data.get("images"):
-            observation["data"] = {**data, "images": [{k: v for k, v in image.items() if k != "data"}
-                                                      for image in data["images"]]}
+        if self._bridge_strip_picture_bytes(observation):
             observation["images_note"] = ("The attached pictures can't be shown to you through a tool result. If you "
                                           "need to see them, ask the owner to send them with their next command.")
         self._remember_bridge_observation(chat_id, observation)

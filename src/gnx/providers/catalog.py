@@ -2,6 +2,8 @@
 
 import re
 import os
+import shutil
+import sys
 import time
 import asyncio
 import aiohttp
@@ -11,7 +13,7 @@ import contextlib
 from heroku import utils
 from gnx import paths as gnx_paths
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import _scrub_secrets, genai, logger
+from ..base import WINDOWS_CLI_ENV, _scrub_secrets, genai, logger
 
 
 class ProvidersCatalogMixin:
@@ -42,13 +44,18 @@ class ProvidersCatalogMixin:
                     return first
         return ""
 
+    def _cli_env_allowed(self, name: str) -> bool:
+        if name in self._OPENCODE_ENV_ALLOW or name.startswith("LC_"):
+            return True
+        return sys.platform in ("win32", "cygwin") and name.upper() in WINDOWS_CLI_ENV
+
     def _private_cli_env(self, provider: str, base_env: dict) -> dict:
         src = dict(base_env or os.environ)
         own = set(self._PRIVATE_CLI_AUTH_ENV.get(provider, ()))
         prefixes = self._PRIVATE_CLI_ENV_PREFIXES.get(provider, ())
         env = {
             k: v for k, v in src.items()
-            if k in self._OPENCODE_ENV_ALLOW or k.startswith("LC_") or k in own or k.startswith(prefixes)
+            if self._cli_env_allowed(k) or k in own or k.startswith(prefixes)
         }
         env["NO_COLOR"] = "1"
         return env
@@ -57,7 +64,7 @@ class ProvidersCatalogMixin:
         src = dict(base_env or os.environ)
         env = {
             k: v for k, v in src.items()
-            if k in self._OPENCODE_ENV_ALLOW or k.startswith("LC_")
+            if self._cli_env_allowed(k)
             or (k.startswith("OPENCODE_") and k not in self._OPENCODE_ENV_DROP_PREFIXED)
         }
         env.update({
@@ -77,6 +84,51 @@ class ProvidersCatalogMixin:
             permission.update({"edit": "deny", "bash": "deny", "external_directory": "deny"})
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"share": "disabled", "autoupdate": False, "permission": permission})
         return env
+
+    async def _opencode_major(self, cli: str, env: dict) -> int:
+        try:
+            key = (cli, os.path.getmtime(shutil.which(cli) or cli))
+        except OSError:
+            key = (cli, 0.0)
+        known = getattr(self, "_opencode_versions", None)
+        if known is None:
+            known = self._opencode_versions = {}
+        if key not in known:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    cli, "--version",
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, env=env,
+                )
+                out, _ = await self._communicate_or_kill(proc, 30)
+                found = re.search(r"\b(\d+)\.\d+\.\d+", out.decode("utf-8", errors="replace"))
+            except Exception as exc:
+                logger.debug("opencode --version failed: %s", exc)
+                found = None
+            if not found:
+                return 1
+            known[key] = int(found.group(1))
+        return known[key]
+
+    def _opencode_run_args(self, major: int, *, model: str, effort: str, yolo: bool, files, workdir: str) -> list:
+        args = ["run", "--format", "json"]
+        effort = effort if effort in {"minimal", "low", "medium", "high", "max"} else ""
+        if major >= 2:
+            args.append("--standalone")
+            if model:
+                args.extend(["-m", f"{model}#{effort}" if effort and "#" not in model else model])
+        else:
+            if model:
+                args.extend(["-m", model])
+            if effort:
+                args.extend(["--variant", effort])
+        if yolo:
+            args.append("--auto")
+        for path in files or ():
+            args.extend(["-f", str(path)])
+        if major < 2:
+            args.extend(["--dir", workdir])
+        return args
 
     def _opencode_parse_result(self, stdout: str, stderr: str, rc, *, trace_sink=None, on_step=None, model_name: str = "") -> str:
         steps, cur = [], []
@@ -116,7 +168,10 @@ class ProvidersCatalogMixin:
                 cur = []
             elif etype == "error":
                 err = ev.get("error") or part.get("error") or ev
-                errors.append(str(err.get("data", {}).get("message") if isinstance(err, dict) and isinstance(err.get("data"), dict) else err)[:400])
+                if isinstance(err, dict):
+                    data = err.get("data") if isinstance(err.get("data"), dict) else err
+                    err = data.get("message") or err
+                errors.append(str(err)[:400])
         if cur:
             steps.append("".join(cur).strip())
         answer = next((t for t in reversed(steps) if t), "")
@@ -134,9 +189,10 @@ class ProvidersCatalogMixin:
         if not oc_bin:
             return []
         env = self._opencode_env(os.environ.copy(), all_keys=True, full_access=True)
+        private = ["--standalone"] if await self._opencode_major(oc_bin, env) >= 2 else []
         try:
             proc = await asyncio.create_subprocess_exec(
-                oc_bin, "models",
+                oc_bin, "models", *private,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,

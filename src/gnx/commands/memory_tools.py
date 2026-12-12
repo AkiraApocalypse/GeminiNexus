@@ -1,5 +1,6 @@
 """Скользящее окно, сжатие, заметки и индексация."""
 
+import re
 import time
 import asyncio
 import contextlib
@@ -179,27 +180,144 @@ class CommandsMemoryToolsMixin:
             return await self._ui_answer(message, "❌ Модуль <code>gnx.memory.session_tools</code> не загружен.")
 
         chat_id = utils.get_chat_id(message)
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
+        keep_pairs, focus_hint = gnx_session_tools.parse_compact_args(args, default_keep=self._COMPACT_KEEP_PAIRS)
+        shown = []
+
+        async def say(text, final=False):
+            if final:
+                shown.append(await utils.answer(shown[-1] if shown else message, self._apply_ui_theme_text(text)))
+            else:
+                shown.append(await self._ui_answer(shown[-1] if shown else message, text))
+            return shown[-1]
+
+        await self._compact_session(chat_id, say, keep_pairs=keep_pairs, focus_hint=focus_hint)
+
+    _COMPACT_KEEP_PAIRS = 4
+
+    def _compact_button_rows(self, chat_id) -> list:
+        if not self.config.get("rich_messages") or self.config.get("sliding_window"):
+            return []
+        if not self._is_memory_enabled(str(chat_id)):
+            return []
+        history_key = "global_context" if self.config.get("global_memory") else str(chat_id)
+        if len(self._get_structured_history(history_key, gauto=False)) // 2 < self._COMPACT_KEEP_PAIRS + 2:
+            return []
+        label = "Сжать память" if self._is_minimal_layout() else "🗜 Сжать память"
+        scope = ":g" if self.config.get("global_memory") else ""
+        return [[{"text": label, "data": f"gemini:compact:{chat_id}{scope}"}]]
+
+    def _window_button_rows(self, chat_id, base_message_id, window_used: int = None) -> list:
+        if not self.config.get("rich_messages") or not self.config.get("sliding_window"):
+            return []
+        if not self._is_memory_enabled(str(chat_id)):
+            return []
+        history_key = "global_context" if self.config.get("global_memory") else str(chat_id)
+        used = int(window_used or self.config.get("sliding_window_size") or 5)
+        hist = self._get_structured_history(history_key, gauto=False)
+        at = self._question_index(hist, base_message_id, chat_id) if base_message_id is not None else None
+        before = at // 2 if at is not None else len(hist) // 2 - 1
+        step = self._next_smaller_window(used, before)
+        if step is None:
+            return []
+        label = f"Окно {step}" if self._is_minimal_layout() else f"🖱️ Окно {step}"
+        button = {"text": label, "data": f"gemini:win:{chat_id}:{base_message_id}:{step}"}
+        if step <= min(self._WINDOW_STEPS):
+            button["style"] = "danger"
+        return [[button]]
+
+    async def _compact_from_button(self, call, chat_id: int, scope_global: bool = False):
+        if bool(self.config.get("sliding_window")):
+            await call.answer(
+                "Скользящее окно включено: модель и так видит только последние пары. "
+                f"Сжатие работает при {self._hint('gwindow off', html=False)}.",
+                show_alert=True,
+            )
+            return
+        if bool(self.config.get("global_memory")) != bool(scope_global):
+            await call.answer("Кнопка устарела: режим общей памяти изменился.", show_alert=True)
+            return
+        if not self._is_memory_enabled(str(chat_id)):
+            await call.answer(
+                "Память этого чата выключена: сжимать нечего. "
+                f"Вернуть: {self._hint('gmem on', html=False)}.",
+                show_alert=True,
+            )
+            return
+        if not gnx_session_tools:
+            await call.answer("Сжатие недоступно: не загружен модуль сессий.", show_alert=True)
+            return
+        history_key = "global_context" if self.config.get("global_memory") else str(chat_id)
+        running = self.__dict__.setdefault("_compacting", set())
+        if history_key in running:
+            await call.answer("Сжатие уже идёт.")
+            return
+        running.add(history_key)
+        shown = []
+
+        async def say(text, final=False):
+            if shown:
+                entity = shown[-1]
+                text = self._apply_ui_theme_text(text) if final else text
+                shown.append(await utils.answer(entity, text))
+            else:
+                shown.append(await self.client.send_message(chat_id, self._apply_ui_theme_text(text), parse_mode="html"))
+            return shown[-1]
+
+        try:
+            await call.answer("⏳ Сжимаю рабочую сессию...")
+            with _reported("compressing the session from the button"):
+                await self._compact_session(chat_id, say, keep_pairs=self._COMPACT_KEEP_PAIRS, reserved=True)
+        finally:
+            running.discard(history_key)
+
+    _COMPACT_REFUSAL = re.compile(
+        r"(?i)\b(cannot|can't|can not|unable|sorry|apologi[sz]e|i'm not able|не могу|не удалось|не получится|извин|"
+        r"к сожалению|отказ|нельзя)\b")
+
+    def _compaction_summary_is_real(self, text: str) -> bool:
+        text = (text or "").strip()
+        if len(text) < 80 or self._is_safety_refusal(text):
+            return False
+        return not (len(text) < 400 and self._COMPACT_REFUSAL.search(text))
+
+    async def _compact_session(self, chat_id, say, *, keep_pairs: int = 4, focus_hint: str = "",
+                               reserved: bool = False) -> bool:
         is_global = bool(self.config.get("global_memory"))
         history_key = "global_context" if is_global else str(chat_id)
+        if not self._is_memory_enabled(str(chat_id)):
+            await say("ℹ️ Память этого чата выключена: сжимать нечего. "
+                      f"Вернуть: <code>{self._hint('gmem on')}</code>.")
+            return False
+        running = self.__dict__.setdefault("_compacting", set())
+        if not reserved:
+            if history_key in running:
+                await say("⏳ Сжатие этой сессии уже идёт.")
+                return False
+            running.add(history_key)
+        try:
+            return await self._compact_session_locked(chat_id, history_key, is_global, say, keep_pairs, focus_hint)
+        finally:
+            if not reserved:
+                running.discard(history_key)
+
+    async def _compact_session_locked(self, chat_id, history_key, is_global, say, keep_pairs, focus_hint) -> bool:
         hist = self._get_structured_history(history_key, gauto=False)
-        args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
-        keep_pairs, focus_hint = gnx_session_tools.parse_compact_args(args, default_keep=4)
 
         total_pairs = len(hist) // 2
         if total_pairs < keep_pairs + 2:
-            return await self._ui_answer(
-                message,
+            await say(
                 f"ℹ️ Слишком мало сообщений для сжатия (<code>{total_pairs}</code> пар). "
                 f"При <code>keep={keep_pairs}</code> нужно минимум <code>{keep_pairs + 2}</code> пар."
             )
+            return False
 
         older_slice = hist[:-(keep_pairs * 2)]
         recent_tail = hist[-(keep_pairs * 2):]
         compressed_pairs = len(older_slice) // 2
         before_chars = gnx_session_tools.history_char_len(hist)
 
-        status_msg = await self._ui_answer(
-            message,
+        await say(
             f"⏳ <b>Сжимаю рабочую сессию:</b> <code>{compressed_pairs}</code> стар. пар → сводка + <code>{keep_pairs}</code> свежих пар..."
         )
 
@@ -241,12 +359,23 @@ class CommandsMemoryToolsMixin:
             )
             summary_text = gnx_provider_routing.clean_model_response_text(summary_text or "") if gnx_provider_routing else (summary_text or "").strip()
         except Exception as e:
-            return await self._ui_answer(status_msg, f"❌ <b>Не удалось сжать сессию:</b> <code>{utils.escape_html(_scrub_secrets(str(e))[:220])}</code>")
+            await say(f"❌ <b>Не удалось сжать сессию:</b> <code>{utils.escape_html(_scrub_secrets(str(e))[:220])}</code>")
+            return False
 
-        if not summary_text or self._is_safety_refusal(summary_text):
-            return await self._ui_answer(status_msg, "⚠️ Модель вернула пустую сводку или отказ - история осталась без изменений.")
+        if not self._compaction_summary_is_real(summary_text):
+            await say("⚠️ Модель вернула пустую сводку или отказ - история осталась без изменений.")
+            return False
         if bool(self.config.get("sliding_window")):
-            return await self._ui_answer(status_msg, "⚠️ Скользящее окно было включено во время сжатия - отмена без изменений.")
+            await say("⚠️ Скользящее окно было включено во время сжатия - отмена без изменений.")
+            return False
+        if not self._is_memory_enabled(str(chat_id)):
+            await say("⚠️ Память чата выключили во время сжатия - отмена без изменений.")
+            return False
+        current = self._get_structured_history(history_key, gauto=False)
+        if len(current) < len(older_slice) or current[:len(older_slice)] != older_slice:
+            await say("⚠️ История изменилась во время сжатия (её очистили или сократили) - отмена без изменений.")
+            return False
+        recent_tail = current[len(older_slice):]
 
         new_hist = gnx_session_tools.build_compacted_history(summary_text, recent_tail, compressed_pairs, int(time.time()))
         self.conversations[history_key] = new_hist
@@ -256,14 +385,17 @@ class CommandsMemoryToolsMixin:
 
         after_chars = gnx_session_tools.history_char_len(new_hist)
         saved_pct = max(0, int(round((1.0 - after_chars / max(1, before_chars)) * 100)))
-        preview = utils.escape_html(summary_text[:1500])
+        own_chat = chat_id == getattr(self, "tg_id", None)
+        preview = utils.escape_html(summary_text[:1500]) if own_chat or not is_global else "Текст сводки здесь не показан: память общая."
         report = (
             f"✅ <b>Рабочая сессия сжата</b> ({'GLOBAL' if is_global else 'чат'})\n"
-            f"• Пар: <code>{total_pairs}</code> → <code>{len(new_hist) // 2}</code> (сводка {compressed_pairs} + хвост {keep_pairs})\n"
+            f"• Пар: <code>{total_pairs}</code> → <code>{len(new_hist) // 2}</code> (сводка {compressed_pairs} + хвост {len(recent_tail) // 2})\n"
             f"• Размер: <code>{before_chars}</code> → <code>{after_chars}</code> симв. (<code>−{saved_pct}%</code>)\n\n"
             f"<blockquote expandable=\"true\">{preview}</blockquote>"
         )
-        await utils.answer(status_msg, self._apply_ui_theme_text(report))
+        await say(report, final=True)
+        return True
+
 
     @loader.command(alias="гзаметки", aliases=["гзаметки", "гзаметка", "gnote"])
     async def gnotes(self, message: Message, raw_args: str = None):
@@ -360,13 +492,13 @@ class CommandsMemoryToolsMixin:
                 f"<i>Открыть список тем:</i> <code>.gthemes</code>"
             )
             if hasattr(entity, "edit"):
-                await entity.edit(final_txt, reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
+                await entity.edit(self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
             else:
                 await self._ui_answer(entity, final_txt)
         except Exception as e:
             logger.exception("Reindex error")
             err_txt = f"❌ <b>Ошибка индексации:</b> <code>{utils.escape_html(str(e))}</code>"
             if hasattr(entity, "edit"):
-                await entity.edit(err_txt, reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
+                await entity.edit(self._own_prefix(err_txt), reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
             else:
                 await self._ui_answer(entity, err_txt)

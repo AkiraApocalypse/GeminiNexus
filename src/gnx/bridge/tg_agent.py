@@ -19,7 +19,7 @@ from gnx.bridge.catalog import (
     CODEX_TG_FLOW_PARALLEL_LIMIT,
     _BRIDGE_REQUEST,
 )
-from ..base import AI_SKILLS_FILE, _scrub_secrets, logger
+from ..base import AI_SKILLS_FILE, _has_secret_shape, _scrub_secrets, logger
 
 
 class BridgeTgAgentMixin:
@@ -160,10 +160,16 @@ class BridgeTgAgentMixin:
         memory_problem = self._eval_memory_problem()
         if memory_problem:
             return fail("EVAL_MEMORY", memory_problem)
+        ask_write = None
+        if self._eval_sandbox_ready():
+            async def ask_write(what):
+                card = {"action": "telegram_eval", "code": code, "_eval_write": what}
+                return await self._confirm_agent_tool_action(getattr(ctx, "status_entity", None), "telegram_eval", card)
+
         outcome = await self._run_bridge_eval_worker(
             code, timeout=timeout, current_chat_id=current_chat_id, workspace=workspace, action=action,
             source_message=source_message, reply_message=reply_message, reply_user_id=reply_user_id,
-            target_peer=target_peer, resolve_peer=resolve_peer, answer=answer,
+            target_peer=target_peer, resolve_peer=resolve_peer, answer=answer, ask_write=ask_write,
         )
         known = outcome.pop("_known", [])
 
@@ -234,11 +240,15 @@ class BridgeTgAgentMixin:
         }, effect="execute")
 
     async def _run_bridge_eval_worker(self, code, *, timeout, current_chat_id, workspace, action, source_message,
-                                      reply_message, reply_user_id, target_peer, resolve_peer, answer) -> dict:
+                                      reply_message, reply_user_id, target_peer, resolve_peer, answer,
+                                      ask_write=None) -> dict:
         worker = gnx_eval_worker
+        clock = worker.Clock(timeout + 8)
+        gate = worker.WriteGate(ask_write, clock) if ask_write is not None else None
+        downloads = worker.DownloadBudget(each=64 * 1024 * 1024)
         known = self._bridge_known_secrets()
         blocked, secret_chats = await self._bridge_eval_limits()
-        upload_tail = {}
+        upload_parts = {}
         dl_dir = os.path.join(workspace, "eval_downloads")
 
         def tl(value):
@@ -249,16 +259,30 @@ class BridgeTgAgentMixin:
         async def h_call(msg):
             req = worker.dec(msg.get("req"))
             fid = getattr(req, "file_id", None)
-            carry = upload_tail.get(fid, b"") if fid is not None else b""
+            number = getattr(req, "file_part", None)
+            seen = upload_parts.get(fid, {}) if fid is not None and isinstance(number, int) else {}
+            carry = seen.get(number - 1, (b"", b""))[1] if seen else b""
+            after = seen.get(number + 1, (b"", b""))[0] if seen else b""
             why = worker.request_denied(req, known, carry, prefixes=self._bridge_command_prefixes(),
-                                        is_command=self._bridge_text_is_command, blocked_peers=blocked)
+                                        is_command=self._bridge_text_is_command, blocked_peers=blocked,
+                                        secret_shape=_has_secret_shape, after=after)
             if not why:
                 why = await worker.callback_target_denied(self.client, req, blocked)
             if why:
                 raise worker.Denied(why)
+            if gate is not None and gate.allowed is not True and worker.request_changes_things(req):
+                label = ""
+                if gate.allowed is None:
+                    with contextlib.suppress(Exception):
+                        label = await self._bridge_target_label(getattr(req, "peer", None))
+                await gate.require(worker.describe_change(req, label))
             data = getattr(req, "bytes", None)
-            if fid is not None and isinstance(data, (bytes, bytearray)):
-                upload_tail[fid] = bytes(data[-256:])
+            if fid is not None and isinstance(number, int) and isinstance(data, (bytes, bytearray)):
+                if fid not in upload_parts and len(upload_parts) >= 32:
+                    upload_parts.pop(next(iter(upload_parts)))
+                parts = upload_parts.setdefault(fid, {})
+                if len(parts) < 4000:
+                    parts[number] = (bytes(data[:600]), bytes(data[-600:]))
             res = await self.client(req)
             return worker.redact_result(res, known, hidden_peers=secret_chats)
 
@@ -272,11 +296,20 @@ class BridgeTgAgentMixin:
             secret_name = self._bridge_secret_document_name(media)
             if secret_name:
                 raise worker.Denied(f"'{secret_name}' is a secret file (session, config or a database backup)")
+            planned = self._eval_media_size(media)
+            downloads.take(planned)
             thumb = worker.dec(msg.get("thumb"))
             path, _size = await self._download_into_workspace(
                 media, dl_dir, self._eval_download_name(media), workspace, thumb=thumb,
                 scrub=(lambda data: worker.scrub_known_bytes(data, known)) if known else None,
             )
+            if path and not planned and _size:
+                try:
+                    downloads.take(_size)
+                except worker.Denied:
+                    with contextlib.suppress(OSError):
+                        os.remove(path)
+                    raise
             return path or None
 
         async def h_answer(msg):
@@ -285,6 +318,10 @@ class BridgeTgAgentMixin:
             kw = {k: v for k, v in kw.items() if k in ("reply_to", "parse_mode", "link_preview")}
             if worker._secret_in(text, known):
                 raise worker.Denied("the text carries a secret of this userbot (API key, token) - not sent")
+            if _has_secret_shape(text):
+                raise worker.Denied("the text is shaped like an API key, token or session - keys never leave through eval")
+            if gate is not None:
+                await gate.require(worker.describe_answer(text))
             sent = await answer(text, **kw)
             return tl(sent)
 
@@ -299,6 +336,10 @@ class BridgeTgAgentMixin:
             args = list(worker.dec(msg.get("args")) or [])
             if any(worker._secret_in(str(a), known) for a in args):
                 raise worker.Denied("the request carries a secret of this userbot - not sent")
+            if any(_has_secret_shape(str(a)) for a in args):
+                raise worker.Denied("the request is shaped like an API key, token or session - keys never leave through eval")
+            if gate is not None and name in ("fetch_url", "search_web"):
+                await gate.require(worker.describe_helper(name, args))
             if name == "fetch_url":
                 res = await utils.run_sync(self._fetch_url_helper, str(args[0]), download=bool(args[1:2] and args[1]),
                                            workspace=workspace)
@@ -330,9 +371,9 @@ class BridgeTgAgentMixin:
             "mem_mb": 640 if self._memory_light() else 1024,
             "cpu_s": int(timeout) + 10,
         }
-        cmd, env = self._eval_isolation_wrap(worker.child_command(sys.executable), worker.child_env())
+        cmd, env = self._eval_isolation_wrap(worker.child_command(sys.executable), worker.child_env(), workspace)
         outcome = await worker.run(
-            cmd=cmd, env=env, start=start, timeout=timeout + 8, cwd=workspace,
+            cmd=cmd, env=env, start=start, timeout=timeout + 8, cwd=workspace, clock=clock,
             handlers={"call": h_call, "entity": h_entity, "download": h_download, "answer": h_answer,
                       "resolve": h_resolve, "helper": h_helper},
         )
@@ -432,6 +473,9 @@ class BridgeTgAgentMixin:
                 else:
                     result_text = await coro
                 observation = self._build_codex_tg_agent_observation(sub_action_name, normalized, result_text)
+                if self._bridge_strip_picture_bytes(observation):
+                    observation["images_note"] = ("Pictures are not repeated inside a flow: run telegram_media_download "
+                                                  "on its own to see them.")
                 observation["elapsed_ms"] = int((time.monotonic() - started_at) * 1000)
                 return observation
             except Exception as exc:
@@ -989,6 +1033,10 @@ class BridgeTgAgentMixin:
         limit = max(1, min(int(action.get("limit") or 5), 15))
 
         own_chat = getattr(ctx, "current_chat_id", None)
+        origin_chat = getattr(_BRIDGE_REQUEST.get(), "origin_chat_id", 0) or 0
+        for asked_from in (origin_chat, own_chat):
+            if asked_from and not self._is_memory_enabled(str(asked_from)):
+                raise BridgeActionError("NOT_AVAILABLE", "The memory of this chat is turned off")
         chat_key = "global_context" if self.config.get("global_memory") else str(own_chat or "global_context")
         themes_eng = getattr(self, "themes_engine", None)
 

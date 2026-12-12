@@ -7,9 +7,11 @@ import base64
 import contextlib
 import json
 import os
+import re
 import socket
 import struct
 import sys
+import time
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional
 
 FD_ENV = "GNX_EVAL_FD"
@@ -178,7 +180,8 @@ def command_text_denied(request, prefixes: Iterable[str], is_command: Optional[C
 
 
 def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefixes: Iterable[str] = (),
-                   is_command: Optional[Callable[[str], bool]] = None, blocked_peers: Optional[dict] = None) -> str:
+                   is_command: Optional[Callable[[str], bool]] = None, blocked_peers: Optional[dict] = None,
+                   secret_shape: Optional[Callable[[object], bool]] = None, after: bytes = b"") -> str:
     from herokutl.tl.tlobject import TLRequest
 
     if not isinstance(request, TLRequest):
@@ -221,14 +224,91 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
             found.append(blocked_peers[uid])
         elif known and _secret_in(node, known):
             found.append("the request carries a secret of this userbot (API key, token) - not sent")
+        elif secret_shape is not None and isinstance(node, (str, bytes, bytearray)) and secret_shape(node):
+            found.append("the request carries something shaped like an API key, token or session - keys never "
+                         "leave through eval, not sent")
 
     _walk(request, visit)
-    if not found and known and carry:
-        for key in ("bytes",):
-            data = getattr(request, key, None)
-            if isinstance(data, (bytes, bytearray)) and _secret_in(carry + bytes(data[:4096]), known):
-                found.append("the uploaded file carries a secret of this userbot - not sent")
+    if not found and (carry or after) and (known or secret_shape is not None):
+        data = getattr(request, "bytes", None)
+        if isinstance(data, (bytes, bytearray)):
+            for joined in ((carry + bytes(data[:4096])) if carry else b"", (bytes(data[-4096:]) + after) if after else b""):
+                if not joined:
+                    continue
+                if known and _secret_in(joined, known):
+                    found.append("the uploaded file carries a secret of this userbot - not sent")
+                elif secret_shape is not None and secret_shape(joined):
+                    found.append("the uploaded file carries something shaped like a key or session - not sent")
+                if found:
+                    break
     return found[0] if found else ""
+
+
+_READ_NAME = re.compile(r"^(Get|Search|Resolve|Check)(?![a-z])")
+_LOOKS_LIKE_READ_BUT_ACTS = {"GetBotCallbackAnswerRequest", "GetInlineBotResultsRequest", "GetWebPageRequest",
+                             "GetWebPagePreviewRequest"}
+_READS_WITHOUT_THE_NAME = {"TranslateTextRequest"}
+_STAGING = {"SaveFilePartRequest", "SaveBigFilePartRequest"}
+
+_CHANGE_HUMAN = {
+    "SendMessageRequest": "отправить сообщение", "SendMediaRequest": "отправить файл или медиа",
+    "SendMultiMediaRequest": "отправить альбом", "SendInlineBotResultRequest": "отправить результат inline-бота",
+    "EditMessageRequest": "изменить сообщение", "DeleteMessagesRequest": "удалить сообщения",
+    "ForwardMessagesRequest": "переслать сообщения", "SendReactionRequest": "поставить реакцию",
+    "UpdatePinnedMessageRequest": "закрепить или открепить сообщение",
+    "GetBotCallbackAnswerRequest": "нажать кнопку под сообщением", "GetInlineBotResultsRequest": "спросить inline-бота",
+    "GetWebPageRequest": "открыть ссылку через сервер Telegram", "JoinChannelRequest": "вступить в канал или группу",
+    "UpdateProfileRequest": "изменить профиль", "ReadHistoryRequest": "отметить чат прочитанным",
+    "SetTypingRequest": "показать «печатает»",
+}
+
+
+def request_changes_things(request) -> bool:
+    from herokutl.tl.tlobject import TLRequest
+
+    if not isinstance(request, TLRequest):
+        return True
+    name = type(request).__name__
+    if name in _STAGING:
+        return False
+    if name in _LOOKS_LIKE_READ_BUT_ACTS:
+        return True
+    if getattr(request, "increment", False):
+        return True
+    if name in _READS_WITHOUT_THE_NAME:
+        return False
+    base = name[:-7] if name.endswith("Request") else name
+    return not _READ_NAME.match(base)
+
+
+def _short(value, limit: int = 300) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def describe_change(request, target: str = "") -> str:
+    name = type(request).__name__
+    namespace = type(request).__module__.rsplit(".", 1)[-1]
+    raw = f"{namespace}.{name[:-7] if name.endswith('Request') else name}"
+    human = _CHANGE_HUMAN.get(name)
+    line = f"{human} ({raw})" if human else raw
+    if target:
+        line += f" → {_short(target, 160)}"
+    text = getattr(request, "message", None)
+    if not (isinstance(text, str) and text.strip()):
+        text = getattr(request, "url", None)
+    if isinstance(text, str) and text.strip():
+        line += f": «{_short(text)}»"
+    return line
+
+
+def describe_answer(text) -> str:
+    return f"ответить в этом чате: «{_short(text)}»"
+
+
+def describe_helper(name: str, args) -> str:
+    what = "открыть ссылку с сервера" if name == "fetch_url" else "искать в сети"
+    return f"{what}: «{_short((list(args) or [''])[0])}»"
 
 
 def _is_service_peer(peer) -> bool:
@@ -303,6 +383,87 @@ class Denied(Exception):
 Handler = Callable[[dict], Awaitable[object]]
 
 
+class DownloadBudget:
+
+    def __init__(self, each: int = 200 * 1024 * 1024, total: int = 500 * 1024 * 1024):
+        self.each, self.total, self.used = each, total, 0
+
+    def take(self, size: int) -> None:
+        size = int(size or 0)
+        if size > self.each:
+            raise Denied(f"the file is {size // (1024 * 1024)} MB: eval downloads files up to {self.each // (1024 * 1024)} MB")
+        if self.used + size > self.total:
+            raise Denied(f"eval downloaded {self.used // (1024 * 1024)} MB already: the limit is "
+                         f"{self.total // (1024 * 1024)} MB per run")
+        self.used += size
+
+
+class Clock:
+
+    def __init__(self, seconds: float):
+        self._end = time.monotonic() + float(seconds)
+        self._holds = 0
+        self._since = 0.0
+
+    @contextlib.contextmanager
+    def paused(self):
+        if self._holds == 0:
+            self._since = time.monotonic()
+        self._holds += 1
+        try:
+            yield
+        finally:
+            self._holds -= 1
+            if self._holds == 0:
+                self._end += time.monotonic() - self._since
+
+    def left(self) -> Optional[float]:
+        return None if self._holds else self._end - time.monotonic()
+
+    async def within(self, awaitable):
+        task = asyncio.ensure_future(awaitable)
+        try:
+            while True:
+                left = self.left()
+                if left is not None and left <= 0:
+                    raise asyncio.TimeoutError()
+                done, _ = await asyncio.wait({task}, timeout=0.2 if left is None else min(left, 0.2))
+                if done:
+                    return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+
+class WriteGate:
+
+    def __init__(self, ask: Callable[[str], Awaitable[bool]], clock: Optional[Clock] = None):
+        self._ask = ask
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self.allowed: Optional[bool] = None
+
+    async def require(self, what: str) -> None:
+        if self.allowed is None:
+            async with self._lock:
+                if self.allowed is None:
+                    self.allowed = await self._decide(what)
+        if not self.allowed:
+            raise Denied("the owner did not allow this eval to change anything in Telegram - do not retry the change, "
+                         "report what you found and what you wanted to do")
+
+    async def _decide(self, what: str) -> bool:
+        with (self._clock.paused() if self._clock is not None else contextlib.nullcontext()):
+            try:
+                return bool(await self._ask(what))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return False
+
+
 def child_env(home: str = "") -> dict:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -320,7 +481,7 @@ def child_command(python: str = "") -> List[str]:
 
 
 async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Handler], timeout: float,
-              cwd: Optional[str] = None, max_parallel: int = 4) -> dict:
+              cwd: Optional[str] = None, max_parallel: int = 4, clock: Optional[Clock] = None) -> dict:
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     env = dict(env)
     env[FD_ENV] = str(child.fileno())
@@ -390,7 +551,7 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
                 task.add_done_callback(pending.discard)
 
         try:
-            await asyncio.wait_for(serve(), timeout)
+            await (clock or Clock(timeout)).within(serve())
         except asyncio.TimeoutError:
             outcome["timed_out"] = True
         finally:
@@ -417,7 +578,9 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
 
 
 WORKER_SRC = r'''
-import asyncio, base64, contextlib, datetime, inspect, io, json, os, re, socket, struct, sys, time, traceback
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+import asyncio, base64, contextlib, datetime, inspect, io, json, os, re, socket, struct, time, traceback
 import urllib.parse
 
 MAX_FRAME = 48 * 1024 * 1024

@@ -9,7 +9,7 @@ from herokutl.errors.rpcerrorlist import MessageTooLongError
 from herokutl.tl.types import Message
 from pathlib import Path
 from gnx import net_egress as gnx_net_egress, paths as gnx_paths
-from ..base import DB_SESSION_STATS_KEY, ProxyConnector
+from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait
 
 
 class CommandsChatMixin:
@@ -30,22 +30,36 @@ class CommandsChatMixin:
                 clean_args = m.group(1).strip()
         force_full_memory = False
         memory_slice = None
-        nm_pattern = r"(?:^|\s)(?:-(?:nm|нм)|--nm)\s*([0-9]+(?:\s*(?:-|:|\.\.)\s*[0-9]+)?)(?:\s|$)"
-        nm_match = re.search(nm_pattern, clean_args, re.IGNORECASE)
-        if nm_match:
-            raw_range = nm_match.group(1).strip()
-            clean_args = re.sub(nm_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
-            nums = [int(n) for n in re.findall(r"\d+", raw_range)]
-            if len(nums) == 1:
-                memory_slice = (1, nums[0])
-            elif len(nums) >= 2:
-                memory_slice = (nums[0], nums[1])
+        if clean_args.startswith("-- "):
+            clean_args = clean_args[3:].strip()
         else:
-            m_pattern = r"(?:^|\s)(?:-(?:m|м|ь|full|память)|--memory)(?:\s|$)"
-            m_match = re.search(m_pattern, clean_args, re.IGNORECASE)
-            if m_match:
-                force_full_memory = True
-                clean_args = re.sub(m_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
+            nm_pattern = r"(?:^|\s)(?:-(?:nm|нм)|--nm)\s*([0-9]+(?:\s*(?:-|:|\.\.)\s*[0-9]+)?)(?:\s|$)"
+            nm_match = re.search(nm_pattern, clean_args, re.IGNORECASE)
+            if nm_match:
+                raw_range = nm_match.group(1).strip()
+                clean_args = re.sub(nm_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
+                nums = [int(n) for n in re.findall(r"\d+", raw_range)]
+                if len(nums) == 1:
+                    memory_slice = (1, nums[0])
+                elif len(nums) >= 2:
+                    memory_slice = (nums[0], nums[1])
+            else:
+                m_pattern = r"(?:^|\s)(?:-(?:m|м|ь|full|память)|--memory)(?:\s|$)"
+                m_match = re.search(m_pattern, clean_args, re.IGNORECASE)
+                if m_match:
+                    force_full_memory = True
+                    clean_args = re.sub(m_pattern, " ", clean_args, flags=re.IGNORECASE).strip()
+            if clean_args.startswith("-- "):
+                clean_args = clean_args[3:].strip()
+            else:
+                unknown = re.match(r"(--[^\W\d_][\w-]{0,24}(?:=\S*)?|-[A-Za-z]{1,12}|-(?:нм|[А-Яа-яЁё]))(?=\s|$)", clean_args)
+                if unknown:
+                    return await self._ui_answer(
+                        message,
+                        f"⚠️ Неизвестный флаг <code>{utils.escape_html(unknown.group(1))}</code>. Есть: "
+                        "<code>-m</code> (вся память), <code>-nm 10-40</code> (срез пар). Если это часть вопроса, "
+                        "поставьте перед ним <code>--</code> и пробел.",
+                    )
         reply = await message.get_reply_message()
         use_url_context = False
         text_to_check = clean_args
@@ -65,8 +79,7 @@ class CommandsChatMixin:
             chat_id = utils.get_chat_id(message)
             is_global = self.config["global_memory"]
             history_key = "global_context" if is_global else str(chat_id)
-            hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
-            notes_cnt = len(self._get_ai_notes(history_key))
+            hist_len_pairs, notes_cnt = self._memory_counts(history_key, chat_id)
             mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global, full_mem=force_full_memory, memory_slice=memory_slice, notes_count=notes_cnt)
 
             provider = self._normalize_provider_name()
@@ -193,15 +206,11 @@ class CommandsChatMixin:
                         status_state["providers"][provider]["done"] += 1
                         status_state["providers"][provider]["running"] = 0
             status_state["done"] = True
-            status_task.cancel()
-            with contextlib.suppress(Exception):
-                await status_task
+            await _cancel_and_wait(status_task)
             await self._ui_answer(status_ref["entity"], "\n".join(lines))
-        except Exception:
+        except BaseException:
             status_state["done"] = True
-            status_task.cancel()
-            with contextlib.suppress(Exception):
-                await status_task
+            await _cancel_and_wait(status_task)
             raise
 
     @loader.command()
@@ -220,7 +229,7 @@ class CommandsChatMixin:
             chat_id = utils.get_chat_id(message)
             is_global = self.config["global_memory"]
             history_key = "global_context" if is_global else str(chat_id)
-            hist_len_pairs = len(self._get_structured_history(history_key, gauto=False)) // 2
+            hist_len_pairs, _notes = self._memory_counts(history_key, chat_id)
             mem_indicator = self._format_memory_indicator(hist_len_pairs, is_global=is_global)
 
             provider = self._normalize_provider_name()
@@ -301,10 +310,10 @@ class CommandsChatMixin:
 
         text = "\n\n".join(
             [
-                f"<b>{head_icon} GeminiNexus Command Map</b>",
+                f"<b>{head_icon} {MODULE_TITLE} Command Map</b>",
                 self._help_block(
                     f"{spark_icon} 1. Общение и мультимодальная генерация",
-                    "• <code>.g</code> - основной запрос (<code>-m</code> фулл память, <code>-nm 10-40</code> срез пар, <code>-c</code> чистый).",
+                    "• <code>.g</code> - основной запрос (<code>-m</code> фулл память, <code>-nm 10-40</code> срез пар).",
                     "• <code>.gask</code> - быстрый вопрос без записи в память.",
                     "• <code>.gimg</code> - генерация и редактирование изображений.",
                     "• <code>.gcode</code> - ответ в виде файла кода.",

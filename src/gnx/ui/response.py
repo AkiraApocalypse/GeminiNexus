@@ -7,7 +7,7 @@ import html
 from heroku import utils
 from pathlib import Path
 from gnx.ui import placeholders as gnx_placeholders
-from ..base import GENERATED_FILE_RE, _scrub_secrets
+from ..base import GENERATED_FILE_RE, _scrub_secrets, _scrub_secrets_deep
 
 
 class UiResponseMixin:
@@ -334,7 +334,7 @@ class UiResponseMixin:
             line = f"{marker}{cycle_str} <code>{action_code}</code>"
             if preview:
                 preview_clean = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(str(preview))).strip()
-                preview_text = utils.escape_html(_scrub_secrets(preview_clean[:180]))
+                preview_text = utils.escape_html(_scrub_secrets(preview_clean)[:180])
                 if preview_text:
                     line += f" - {preview_text}"
             lines.append(line)
@@ -392,7 +392,7 @@ class UiResponseMixin:
             for item in tool_trace[-8:]:
                 if not isinstance(item, dict):
                     continue
-                tool_lines.append(json.dumps(item, ensure_ascii=False))
+                tool_lines.append(_scrub_secrets(json.dumps(_scrub_secrets_deep(item), ensure_ascii=False)))
             if tool_lines:
                 content += "\n\n# Agent Log\n" + "\n".join(tool_lines)
         file_buf = io.BytesIO(content.encode("utf-8"))

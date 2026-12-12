@@ -7,6 +7,7 @@ import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
 from typing import Optional
+from ..base import MODULE_TITLE, PRIVACY_CLI_PROVIDERS
 
 
 class ProvidersKeyChecksMixin:
@@ -295,6 +296,8 @@ class ProvidersKeyChecksMixin:
         )
 
     def _has_any_model_access(self) -> bool:
+        if self._normalize_provider_name() in PRIVACY_CLI_PROVIDERS:
+            return True
         for prov in list(self.CORE_PROVIDER_ORDER) + list(self.EXTRA_PROVIDER_ORDER):
             if prov != "orchestrator":
                 with contextlib.suppress(Exception):
@@ -312,7 +315,7 @@ class ProvidersKeyChecksMixin:
 
     def _onboarding_view(self, notice: str = ""):
         lines = [
-            "🚀 <b>GeminiNexus ещё не подключён к модели</b>",
+            f"🚀 <b>{MODULE_TITLE} ещё не подключён к модели</b>",
             "Выберите, как подключиться. Проще всего - бесплатный ключ Gemini: "
             "<code>aistudio.google.com/apikey</code> → Create API key → вставьте его кнопкой ниже.",
             "<i>Подписки (Antigravity, Claude Code, Codex) - через кнопку «Подписка».</i>",
@@ -328,7 +331,7 @@ class ProvidersKeyChecksMixin:
             }]
             for prov, label, url in self._ONBOARD_PROVIDERS
         ]
-        btns.append([{"text": "👤 Подписка: agy / Claude / Codex", "callback": self._onboard_subs_cb}])
+        btns.append([{"text": "💸 Подписка: agy / Claude / Codex", "callback": self._onboard_subs_cb}])
         btns.append([{"text": "❌ Закрыть", "callback": self._gcfg_close_cb}])
         return "\n".join(lines), btns
 
@@ -397,14 +400,8 @@ class ProvidersKeyChecksMixin:
             text, btns = self._onboarding_view(f"⚠️ Ключ сохранён, но провайдер не переключился: {utils.escape_html(str(e)[:150])}")
             return await self._ui_edit(call, text, reply_markup=btns)
         check = "ключ работает" if ok else "проверить ключ не удалось (сеть), но он сохранён"
-        await self._ui_edit(
-            call,
-            f"✅ <b>Готово:</b> {utils.escape_html(self._provider_label(provider))}, {check}.\n"
-            f"🧠 Модель: <code>{utils.escape_html(str(model))}</code>\n\n"
-            f"Спросите что-нибудь: <code>{utils.escape_html(self.get_prefix())}g привет</code>. "
-            f"Остальные настройки - <code>{utils.escape_html(self.get_prefix())}gcfg</code>.",
-            reply_markup=None,
-        )
+        text, btns = self._connected_view(self._provider_label(provider), check, str(model))
+        await self._ui_edit(call, text, reply_markup=btns)
 
     def _provider_switch_buttons(self):
         providers = list(self.CORE_PROVIDER_ORDER) + list(self.EXTRA_PROVIDER_ORDER)
