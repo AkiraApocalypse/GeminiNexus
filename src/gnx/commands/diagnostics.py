@@ -209,7 +209,7 @@ class CommandsDiagnosticsMixin:
                 or str(self.config.get(path_key, "") or "").strip()
                 or self.CLI_BOOTSTRAP_SPECS[provider]["binary_name"]
             )
-            workdir = self._resolve_cli_workdir(provider)
+            workdir = self._cli_workdir_label(provider)
             yolo = self.config.get(f"{provider}_yolo", provider == "agy")
             try:
                 proc = await asyncio.create_subprocess_exec(

@@ -1,6 +1,7 @@
 """Модели, системные подсказки и рабочие папки CLI-агентов."""
 
 import re
+import hashlib
 import os
 import contextlib
 from gnx import paths as gnx_paths
@@ -29,6 +30,42 @@ class CliModelsMixin:
             return ""
         return path
 
+    @staticmethod
+    def _opencode_workspace_name() -> str:
+        root = os.path.normcase(os.path.realpath(gnx_paths.heroku_root()))
+        return "opencode-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+
+    def _opencode_workdir(self, configured: str, full_access: bool) -> str:
+        if configured:
+            path = os.path.realpath(os.path.expanduser(configured))
+            if not os.path.isdir(path):
+                raise RuntimeError("Указанная рабочая папка OpenCode недоступна. Проверьте её в .gcfg.")
+            if not full_access and self.config.get("cli_workdir_strict", True):
+                base = os.path.realpath(os.path.expanduser(str(self.config.get("cli_workdir") or gnx_paths.heroku_root())))
+                try:
+                    inside = os.path.commonpath([base, path]) == base
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise RuntimeError("Рабочая папка OpenCode вне cli_workdir. Проверьте путь в .gcfg.")
+        else:
+            name = self._opencode_workspace_name()
+            path = self._cli_sandbox_dir(name)
+            expected = os.path.join(os.path.realpath(os.path.expanduser("~")), ".gemini", "gnx-workspace", name)
+            if not path or os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected):
+                raise RuntimeError("Не удалось открыть отдельную рабочую папку OpenCode.")
+            path = expected
+        root = os.path.normcase(os.path.realpath(gnx_paths.heroku_root()))
+        if os.path.isfile(os.path.join(path, "heroku", "loader.py")) or os.path.normcase(path) == root:
+            raise RuntimeError("Для OpenCode выберите отдельную папку проекта или сбросьте путь в .gcfg.")
+        return path
+
+    def _cli_workdir_label(self, provider: str) -> str:
+        try:
+            return self._resolve_cli_workdir(provider)
+        except RuntimeError as exc:
+            return str(exc)
+
     def _resolve_cli_workdir(self, provider: str) -> str:
         per_cli_keys = {
             "agy": "agy_workdir",
@@ -40,6 +77,8 @@ class CliModelsMixin:
         }
         per_cli_path = str(self.config.get(per_cli_keys.get(provider, ""), "") or "").strip()
         full_access = bool(self.config.get(f"{provider}_yolo", provider in {"agy", "antigravity"}))
+        if provider == "opencode":
+            return self._opencode_workdir(per_cli_path, full_access)
         if not full_access and not per_cli_path:
             sandbox = self._cli_sandbox_dir(provider)
             if sandbox:

@@ -155,7 +155,7 @@ class MemoryThemePanelsMixin:
                 nav_row.append({"text": "◀️ Назад", "data": f"gemini:gthemes_page:{chat_key}:{page - 1}"})
             nav_row.append({"text": f"📄 {page}/{total_pages}", "data": "gemini:noop"})
             if page < total_pages:
-                nav_row.append({"text": "Вперёд ▶️", "data": f"gemini:gthemes_page:{chat_key}:{page + 1}"})
+                nav_row.append({"text": "▶️ Вперёд", "data": f"gemini:gthemes_page:{chat_key}:{page + 1}"})
             btns.append(nav_row)
 
         btns.append([

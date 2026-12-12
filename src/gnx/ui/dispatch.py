@@ -62,7 +62,7 @@ class UiDispatchMixin:
         if low_line:
             text_to_send += f"\n\n{low_line}"
             if buttons is not None and low_rows:
-                buttons = low_rows + buttons
+                buttons = self._theme_buttons(low_rows) + buttons
         if orch_trace_uid and hasattr(self, "_orch_trace_cache") and orch_trace_uid in self._orch_trace_cache:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
@@ -409,6 +409,6 @@ class UiDispatchMixin:
         if impersonation_mode:
             logger.error(f"{log_prefix}: {error_text}")
         elif call:
-            await call.edit(error_text, reply_markup=error_buttons)
+            await call.edit(error_text, reply_markup=self._theme_buttons(error_buttons))
         elif status_msg:
             await self._ui_answer(status_msg, error_text, reply_markup=error_buttons)

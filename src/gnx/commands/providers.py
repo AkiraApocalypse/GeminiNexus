@@ -45,6 +45,7 @@ class CommandsProvidersMixin:
                         prefix = "✓ " if provider_name == current else ""
                         row.append({
                             "text": f"{prefix}{spec['label']}",
+                            **self._provider_button_icon(provider_name),
                             "callback": self._gauth_image_cb,
                             "args": (provider_name, False),
                         })
@@ -98,6 +99,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_cb,
                 "args": (provider,),
             })
@@ -164,6 +166,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{spec['label']}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_image_cb,
                 "args": (provider, False),
             })
@@ -184,6 +187,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_cb,
                 "args": (provider,),
             })

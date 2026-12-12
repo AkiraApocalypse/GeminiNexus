@@ -187,6 +187,7 @@ class GorchPanelsMixin:
             label = self._provider_label(prov)
             row.append({
                 "text": f"{mark}{badge}{label}",
+                **self._provider_button_icon(prov),
                 "callback": self._gorch_apply_provider_cb,
                 "args": (target, prov),
             })

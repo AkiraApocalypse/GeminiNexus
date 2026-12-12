@@ -440,7 +440,7 @@ class ProvidersImagesMixin:
         if media is None:
             return False
         try:
-            variants = ([{"reply_markup": buttons}] if buttons else []) + [{}]
+            variants = ([{"reply_markup": self._theme_buttons(buttons)}] if buttons else []) + [{}]
             for extra in variants:
                 try:
                     res = await target.edit(caption, photo=media, **extra)

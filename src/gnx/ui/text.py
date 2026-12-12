@@ -240,7 +240,7 @@ class UiTextMixin:
             rows.append([
                 {"text": orch_lbl, "data": f"gemini:orch:{orch_trace_uid}:0"}
             ])
-        return rows
+        return self._theme_buttons(rows)
 
     async def _clear_callback(self, call: InlineCall, chat_id: int):
         self._clear_history(chat_id, gauto=False)
@@ -330,7 +330,7 @@ class UiTextMixin:
                 with contextlib.suppress(Exception):
                     await entity.edit(
                         "⚠️ <b>Сессия истекла или бот был перезагружен с потерей данных.</b>",
-                        reply_markup=[[{"text": "🗑 Удалить", "data": f"gemini:close:{uid}"}]]
+                        reply_markup=self._theme_buttons([[{"text": "🗑 Удалить", "data": f"gemini:close:{uid}"}]])
                     )
             return
         chunks = data["chunks"]

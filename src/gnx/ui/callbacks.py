@@ -202,7 +202,7 @@ class UiCallbacksMixin:
             report, invalid_keys = await self._scan_keys(force=True)
             if invalid_keys:
                 report += f"\n\n⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>"
-            await self._panel_edit(call, report, self._gskey_control_buttons())
+            await self._ui_edit(call, report, reply_markup=self._gskey_control_buttons())
             return
         if action == "gskey_close":
             await self._close_fast_panel_call(call, "\u2716\ufe0f <b>Панель gskey закрыта.</b>")

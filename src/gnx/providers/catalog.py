@@ -3,6 +3,7 @@
 import re
 import os
 import shutil
+import tempfile
 import sys
 import time
 import asyncio
@@ -12,6 +13,7 @@ import json
 import contextlib
 from heroku import utils
 from gnx import paths as gnx_paths
+from gnx.opencode_run import OpenCodeRun
 from gnx.providers import orchestrator as gnx_orchestrator
 from ..base import WINDOWS_CLI_ENV, _scrub_secrets, genai, logger
 
@@ -45,6 +47,8 @@ class ProvidersCatalogMixin:
         return ""
 
     def _cli_env_allowed(self, name: str) -> bool:
+        if sys.platform == "win32":
+            name = name.upper()
         if name in self._OPENCODE_ENV_ALLOW or name.startswith("LC_"):
             return True
         return sys.platform in ("win32", "cygwin") and name.upper() in WINDOWS_CLI_ENV
@@ -96,18 +100,22 @@ class ProvidersCatalogMixin:
         if key not in known:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    cli, "--version",
+                    cli, "--version", cwd=env.get("PWD"),
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL, env=env,
+                    stderr=asyncio.subprocess.PIPE, env=self._opencode_env(env),
                 )
-                out, _ = await self._communicate_or_kill(proc, 30)
-                found = re.search(r"\b(\d+)\.\d+\.\d+", out.decode("utf-8", errors="replace"))
+                out, err = await self._communicate_or_kill(proc, 30)
+                if proc.returncode == 0:
+                    for stream in (out, err):
+                        text = re.sub(r"\x1b\[[0-9;]*m", "", (stream or b"").decode("utf-8-sig", "replace"))
+                        found = re.search(r"(?im)^[ \t]*(?:opencode[ \t]+)?v?(\d+)\.\d+\.\d+\b", text)
+                        if found:
+                            known[key] = int(found.group(1))
+                            break
             except Exception as exc:
                 logger.debug("opencode --version failed: %s", exc)
-                found = None
-            if not found:
-                return 1
-            known[key] = int(found.group(1))
+            if key not in known:
+                raise RuntimeError("Не удалось определить версию OpenCode. Проверьте путь к CLI и команду opencode --version.")
         return known[key]
 
     def _opencode_run_args(self, major: int, *, model: str, effort: str, yolo: bool, files, workdir: str) -> list:
@@ -131,74 +139,30 @@ class ProvidersCatalogMixin:
         return args
 
     def _opencode_parse_result(self, stdout: str, stderr: str, rc, *, trace_sink=None, on_step=None, model_name: str = "") -> str:
-        steps, cur = [], []
-        tokens_in = tokens_out = 0
-        errors = []
-        for line in (stdout or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            etype = ev.get("type")
-            part = ev.get("part") or {}
-            if etype == "step_start":
-                cur = []
-            elif etype == "text":
-                txt = str(part.get("text") or "")
-                if txt:
-                    cur.append(txt)
-            elif etype == "tool_use":
-                state = part.get("state") or {}
-                status = str(state.get("status") or "")
-                if trace_sink is not None:
-                    trace_sink.append({
-                        "cycle": "opencode",
-                        "action": str(part.get("tool") or "tool"),
-                        "status": "success" if status == "completed" else ("error" if status == "error" else status),
-                        "preview": _scrub_secrets(str(state.get("error") or state.get("title") or "")[:180]),
-                    })
-            elif etype == "step_finish":
-                tok = part.get("tokens") or {}
-                tokens_in += int(tok.get("input") or 0)
-                tokens_out += int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
-                steps.append("".join(cur).strip())
-                cur = []
-            elif etype == "error":
-                err = ev.get("error") or part.get("error") or ev
-                if isinstance(err, dict):
-                    data = err.get("data") if isinstance(err.get("data"), dict) else err
-                    err = data.get("message") or err
-                errors.append(str(err)[:400])
-        if cur:
-            steps.append("".join(cur).strip())
-        answer = next((t for t in reversed(steps) if t), "")
-        if tokens_in or tokens_out:
-            self._remember_provider_usage("opencode", model_name, {
-                "input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out,
-            })
-        if answer:
-            return _scrub_secrets(answer)
-        detail = "; ".join(errors) or re.sub(r"\x1b\[[0-9;]*m", "", stderr or "").strip()
-        raise RuntimeError(f"OpenCode exit {rc}: {_scrub_secrets(detail)[:500] or 'пустой ответ'}")
+        run = OpenCodeRun(self, model_name, trace_sink)
+        for line in stdout.splitlines():
+            run.feed(line)
+        return run.result(stderr, rc)
 
     async def _fetch_opencode_model_catalog(self) -> list:
         oc_bin = self._get_cli_binary("opencode")
         if not oc_bin:
             return []
-        env = self._opencode_env(os.environ.copy(), all_keys=True, full_access=True)
-        private = ["--standalone"] if await self._opencode_major(oc_bin, env) >= 2 else []
+        base = os.environ.copy()
+        base["PATH"] = gnx_paths.build_cli_path_env(base.get("PATH"))
+        env = self._opencode_env(base, all_keys=True)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                oc_bin, "models", *private,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
-            )
-            out, _ = await self._communicate_or_kill(proc, 60)
+            with tempfile.TemporaryDirectory(prefix="gnx-oc-models-") as cwd:
+                env["PWD"] = cwd
+                private = ["--standalone"] if await self._opencode_major(oc_bin, env) >= 2 else []
+                proc = await asyncio.create_subprocess_exec(
+                    oc_bin, "models", *private, cwd=cwd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=env,
+                )
+                out, _ = await self._communicate_or_kill(proc, 60)
         except Exception as e:
             logger.debug("opencode models failed: %s", e)
             return []

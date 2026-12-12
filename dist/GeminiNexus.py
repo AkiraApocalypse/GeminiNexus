@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 0)
+__version__ = (1, 1, 1)
 
 # meta banner: https://files.catbox.moe/wiad8s.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -2807,6 +2807,190 @@ def urlopen_public(
     req = urllib.request.Request(safe_url, headers=headers or {})
     return opener.open(req, timeout=timeout)
 ''')
+    _bundle['gnx.opencode_run'] = (False, r'''
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import re
+
+from .base import _scrub_secrets
+
+_PRINT_ONLY = re.compile(r"""(?:echo|printf)[ \t]+(?:[\w.-]+|'[\w. -]+'|"[\w. -]+")""", re.I)
+_REPEAT_LIMIT = 5
+
+
+def _short(value):
+    return " ".join(_scrub_secrets(str(value or "")).split())[:180]
+
+
+class OpenCodeRun:
+
+    def __init__(self, owner, model, trace_sink=None):
+        self.owner = owner
+        self.model = model
+        self.trace = trace_sink if trace_sink is not None else []
+        self.items = {}
+        self.number = 0
+        self.last = None
+        self.repeats = 0
+        self.current = []
+        self.answer = ""
+        self.tokens_in = self.tokens_out = 0
+        self.error = ""
+
+    def _finish_step(self):
+        text = "".join(self.current).strip()
+        if text:
+            self.answer = text
+        self.current.clear()
+
+    def _tool(self, part):
+        state = part.get("state")
+        if not isinstance(state, dict):
+            return False
+        tool = str(part.get("tool") or "tool")
+        status = str(state.get("status") or "")
+        key = part.get("callID") or part.get("id")
+        key = str(key) if key else None
+        previous = self.items.get(key)
+        if previous is not None:
+            previous = next((x for x in reversed(self.trace) if x.get("cycle") == previous["cycle"]), previous)
+            self.items[key] = previous
+            if previous["status"] in ("success", "error"):
+                return False
+        inp = state.get("input")
+        inp = inp if isinstance(inp, dict) else {}
+        command = str(inp.get("command") or "").strip()
+        show = self.owner.config.get("show_agent_commands", False)
+        shell = bool(command) or tool.lower() in ("bash", "shell", "powershell")
+        preview = command if shell else state.get("title")
+        if shell and not show:
+            preview = ""
+        if previous is None:
+            self.number += 1
+            previous = {"cycle": f"OpenCode #{self.number}"}
+            if key:
+                self.items[key] = previous
+            self.trace.append(previous)
+        previous.update(action=_short(tool), status="success" if status == "completed" else status,
+                        preview=_short(preview))
+        if status in ("completed", "error"):
+            if shell and len(command) <= 64 and _PRINT_ONLY.fullmatch(command):
+                signature = b"literal-print"
+            elif inp:
+                payload = [tool, inp, status, state.get("output"), state.get("error")]
+                signature = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).digest()
+            else:
+                signature = None
+            self.repeats = self.repeats + 1 if signature and signature == self.last else 1
+            self.last = signature
+        return True
+
+    def feed(self, line):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(event, dict):
+            return False
+        kind = event.get("type")
+        part = event.get("part")
+        part = part if isinstance(part, dict) else {}
+        if kind == "tool_use":
+            return self._tool(part)
+        if kind == "text":
+            text = str(part.get("text") or "")
+            if text.strip():
+                self.last, self.repeats = None, 0
+            self.current.append(text)
+        elif kind in ("step_start", "step_finish"):
+            self._finish_step()
+            if kind == "step_finish":
+                tok = part.get("tokens")
+                if isinstance(tok, dict):
+                    with contextlib.suppress(ValueError, TypeError, OverflowError):
+                        self.tokens_in += int(tok.get("input") or 0)
+                        self.tokens_out += int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+        elif kind == "error":
+            err = event.get("error") or part.get("error") or event
+            if isinstance(err, dict):
+                data = err.get("data") if isinstance(err.get("data"), dict) else err
+                err = data.get("message") or err.get("message") or "ошибка OpenCode"
+            self.error = _scrub_secrets(str(err))[:500]
+        return False
+
+    def result(self, stderr, rc):
+        self._finish_step()
+        if self.tokens_in or self.tokens_out:
+            self.owner._remember_provider_usage("opencode", self.model, {
+                "input_tokens": self.tokens_in, "output_tokens": self.tokens_out,
+                "total_tokens": self.tokens_in + self.tokens_out,
+            })
+        if self.answer and not self.error and rc == 0:
+            return _scrub_secrets(self.answer)
+        detail = self.error or _scrub_secrets(re.sub(r"\x1b\[[0-9;]*m", "", stderr or "").strip())[:500]
+        raise RuntimeError(f"OpenCode exit {rc}: {detail or 'пустой ответ'}")
+
+    async def stream(self, proc, prompt, on_step):
+        async def send():
+            try:
+                proc.stdin.write(prompt)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                proc.stdin.close()
+
+        async def read_errors():
+            buf = bytearray()
+            while chunk := await proc.stderr.read(16384):
+                if len(buf) < 65536:
+                    buf.extend(chunk)
+            return buf.decode("utf-8", "replace")
+
+        async def read_events():
+            skipping = False
+            while True:
+                try:
+                    line = await proc.stdout.readuntil(b"\n")
+                except asyncio.LimitOverrunError as exc:
+                    await proc.stdout.readexactly(exc.consumed)
+                    skipping = True
+                    continue
+                except asyncio.IncompleteReadError as exc:
+                    if not exc.partial:
+                        break
+                    line = exc.partial
+                if skipping:
+                    skipping = False
+                    self.last, self.repeats = None, 0
+                    self.trace.append({"cycle": "OpenCode", "action": "Крупное событие пропущено",
+                                       "status": "skipped", "preview": ""})
+                    continue
+                if not self.feed(line):
+                    continue
+                if on_step and self.owner.config.get("show_agent_log", True):
+                    with contextlib.suppress(Exception):
+                        await on_step([dict(item) for item in self.trace])
+                if self.repeats >= _REPEAT_LIMIT:
+                    raise RuntimeError(
+                        f"OpenCode остановлен: {_REPEAT_LIMIT} повторов без прогресса подряд. "
+                        "Уточните задачу или выберите другую модель."
+                    )
+
+        tasks = [asyncio.create_task(coro()) for coro in (send, read_errors, read_events)]
+        try:
+            _, stderr, _ = await asyncio.gather(*tasks)
+            rc = await proc.wait()
+            return self.result(stderr, rc)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+''')
     _bundle['gnx.paths'] = (False, r'''
 from __future__ import annotations
 
@@ -3016,15 +3200,25 @@ def build_cli_path_env(existing_path: str | None = None) -> str:
     ]
     if codex_bin_dir.is_dir():
         parts.append(str(codex_bin_dir))
-    parts.append(existing_path or os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+    parts.extend((existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep))
+    if os.pathsep == ";":
+        if os.environ.get("APPDATA"):
+            parts.append(os.path.join(os.environ["APPDATA"], "npm"))
+        home = home_dir()
+        parts.extend(str(home / directory / sub) for directory, sub in (
+            (".opencode", "bin"), (".bun", "bin"), ("scoop", "shims"),
+        ))
+        if os.environ.get("ProgramFiles"):
+            parts.append(os.path.join(os.environ["ProgramFiles"], "nodejs"))
     out: List[str] = []
     seen = set()
-    for chunk in ":".join(parts).split(":"):
-        c = chunk.strip()
-        if c and c not in seen:
-            seen.add(c)
-            out.append(c)
-    return ":".join(out)
+    for chunk in parts:
+        entry = chunk.strip()
+        key = os.path.normcase(entry)
+        if entry and key not in seen:
+            seen.add(key)
+            out.append(entry)
+    return os.pathsep.join(out)
 
 
 _WHISPER_MODELS = ("ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin")
@@ -29487,7 +29681,10 @@ class CliAuthMixin:
         if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
             return configured
         binary_name = spec.get("binary_name", provider)
-        system_bin = shutil.which(binary_name)
+        search = gnx_paths.build_cli_path_env() if os.pathsep == ";" else None
+        system_bin = shutil.which(configured or binary_name, path=search) if search else shutil.which(binary_name)
+        if search and not system_bin and configured and configured != binary_name:
+            system_bin = shutil.which(binary_name, path=search)
         if system_bin:
             return system_bin
         if gnx_paths:
@@ -30440,6 +30637,7 @@ class CliIsolationMixin:
 ''')
     _bundle['gnx.cli.models'] = (False, r'''
 import re
+import hashlib
 import os
 import contextlib
 from gnx import paths as gnx_paths
@@ -30468,6 +30666,42 @@ class CliModelsMixin:
             return ""
         return path
 
+    @staticmethod
+    def _opencode_workspace_name() -> str:
+        root = os.path.normcase(os.path.realpath(gnx_paths.heroku_root()))
+        return "opencode-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+
+    def _opencode_workdir(self, configured: str, full_access: bool) -> str:
+        if configured:
+            path = os.path.realpath(os.path.expanduser(configured))
+            if not os.path.isdir(path):
+                raise RuntimeError("Указанная рабочая папка OpenCode недоступна. Проверьте её в .gcfg.")
+            if not full_access and self.config.get("cli_workdir_strict", True):
+                base = os.path.realpath(os.path.expanduser(str(self.config.get("cli_workdir") or gnx_paths.heroku_root())))
+                try:
+                    inside = os.path.commonpath([base, path]) == base
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise RuntimeError("Рабочая папка OpenCode вне cli_workdir. Проверьте путь в .gcfg.")
+        else:
+            name = self._opencode_workspace_name()
+            path = self._cli_sandbox_dir(name)
+            expected = os.path.join(os.path.realpath(os.path.expanduser("~")), ".gemini", "gnx-workspace", name)
+            if not path or os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected):
+                raise RuntimeError("Не удалось открыть отдельную рабочую папку OpenCode.")
+            path = expected
+        root = os.path.normcase(os.path.realpath(gnx_paths.heroku_root()))
+        if os.path.isfile(os.path.join(path, "heroku", "loader.py")) or os.path.normcase(path) == root:
+            raise RuntimeError("Для OpenCode выберите отдельную папку проекта или сбросьте путь в .gcfg.")
+        return path
+
+    def _cli_workdir_label(self, provider: str) -> str:
+        try:
+            return self._resolve_cli_workdir(provider)
+        except RuntimeError as exc:
+            return str(exc)
+
     def _resolve_cli_workdir(self, provider: str) -> str:
         per_cli_keys = {
             "agy": "agy_workdir",
@@ -30479,6 +30713,8 @@ class CliModelsMixin:
         }
         per_cli_path = str(self.config.get(per_cli_keys.get(provider, ""), "") or "").strip()
         full_access = bool(self.config.get(f"{provider}_yolo", provider in {"agy", "antigravity"}))
+        if provider == "opencode":
+            return self._opencode_workdir(per_cli_path, full_access)
         if not full_access and not per_cli_path:
             sandbox = self._cli_sandbox_dir(provider)
             if sandbox:
@@ -30695,7 +30931,9 @@ import contextlib
 import nexus_agy_pool
 from gnx import paths as gnx_paths
 from gnx.bridge.catalog import _BRIDGE_REQUEST
+from gnx.opencode_run import OpenCodeRun
 from ..base import (
+    CLI_LINE_LIMIT,
     AI_SKILLS_FILE,
     ASK_BY_BUTTONS_RU,
     GEMINI_TIMEOUT,
@@ -30733,6 +30971,8 @@ class CliRunnerMixin:
             ),
         }
         cli = self._cli_program(provider) if provider in PRIVACY_CLI_PROVIDERS else cli_map.get(provider) or provider
+        if os.pathsep == ";" and provider in {"agy", "antigravity"}:
+            cli = self._get_cli_binary("agy") or cli
         cmd = [cli]
         target_model = self._per_cli_model(provider, model_name or "")
         if force_model and model_name and provider not in {"agy", "antigravity"}:
@@ -30899,13 +31139,16 @@ class CliRunnerMixin:
             if yolo:
                 cmd.append("--yolo")
 
-        workdir = self._resolve_cli_workdir(provider)
         orch_ws = (_ORCH_TURN.get() or {}).get("workspace") if orch_worker else ""
         if orch_ws and os.path.isdir(orch_ws):
             workdir = orch_ws
+        elif provider == "opencode" and (untrusted or orch_worker):
+            workdir = self._opencode_workdir("", False)
+        else:
+            workdir = self._resolve_cli_workdir(provider)
         env = os.environ.copy()
         
-        env["PATH"] = gnx_paths.build_cli_path_env(env.get("PATH")) if gnx_paths else f"{os.path.expanduser('~/.local/bin')}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+        env["PATH"] = gnx_paths.build_cli_path_env(env.get("PATH"))
         env["HOME"] = os.path.expanduser("~")
 
         _route = self._net_route_for(provider)
@@ -31096,11 +31339,16 @@ class CliRunnerMixin:
             matched_k = self._match_session_key(chat_id)
             run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
             proc = await asyncio.create_subprocess_exec(
-                *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True
+                *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True,
+                **({"limit": CLI_LINE_LIMIT} if provider == "opencode" else {}),
             )
             if matched_k and matched_k in self._request_sessions:
                 self._request_sessions[matched_k]["proc"] = proc
             try:
+                if provider == "opencode":
+                    run = OpenCodeRun(self, model_name or target_model, trace_sink)
+                    return await asyncio.wait_for(run.stream(proc, gen_prompt.encode("utf-8"), on_step), timeout=cli_timeout)
                 stdout, stderr = await asyncio.wait_for(proc.communicate(gen_prompt.encode("utf-8")), timeout=cli_timeout)
             except asyncio.TimeoutError:
                 raise asyncio.TimeoutError(f"CLI timeout ({cli_timeout}s)")
@@ -31109,15 +31357,6 @@ class CliRunnerMixin:
                     _kill_process_tree(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
-            if provider == "opencode":
-                return self._opencode_parse_result(
-                    stdout.decode("utf-8", errors="replace"),
-                    stderr.decode("utf-8", errors="replace"),
-                    proc.returncode,
-                    trace_sink=trace_sink,
-                    on_step=on_step,
-                    model_name=model_name or target_model,
-                )
             if proc.returncode != 0:
                 raise RuntimeError(f"CLI error {proc.returncode}: {_scrub_secrets(stderr.decode('utf-8', errors='replace'))[:500]}")
             res_str = _scrub_secrets(stdout.decode("utf-8", errors="replace").strip())
@@ -31976,7 +32215,7 @@ class CommandsAutoMixin:
         '            full_access = bool(self.config.get(f"{stat_prov}_yolo", stat_prov == "agy"))\n'
         '            tools_row = (\n'
         '                f"{self._ui_icon(\'tools\', \'🧩\')} <b>Агент:</b> доступ <code>{\'полный\' if full_access else \'ограничен\'}</code>"\n'
-        '                f" · workdir <code>{utils.escape_html(self._resolve_cli_workdir(stat_prov))}</code>"\n'
+        '                f" · workdir <code>{utils.escape_html(self._cli_workdir_label(stat_prov))}</code>"\n'
         '            )\n'
         '        elif stat_prov != "google":\n'
         '            thinking_state = "-"\n'
@@ -32262,7 +32501,7 @@ class CommandsDiagnosticsMixin:
                 or str(self.config.get(path_key, "") or "").strip()
                 or self.CLI_BOOTSTRAP_SPECS[provider]["binary_name"]
             )
-            workdir = self._resolve_cli_workdir(provider)
+            workdir = self._cli_workdir_label(provider)
             yolo = self.config.get(f"{provider}_yolo", provider == "agy")
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -35010,14 +35249,14 @@ class CommandsMemoryToolsMixin:
                 f"<i>Открыть список тем:</i> <code>.gthemes</code>"
             )
             if hasattr(entity, "edit"):
-                await entity.edit(self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
+                await self._ui_edit(entity, self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
             else:
                 await self._ui_answer(entity, final_txt)
         except Exception as e:
             logger.exception("Reindex error")
             err_txt = f"❌ <b>Ошибка индексации:</b> <code>{utils.escape_html(str(e))}</code>"
             if hasattr(entity, "edit"):
-                await entity.edit(self._own_prefix(err_txt), reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
+                await self._ui_edit(entity, self._own_prefix(err_txt), reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
             else:
                 await self._ui_answer(entity, err_txt)
 ''')
@@ -35328,6 +35567,7 @@ class CommandsProvidersMixin:
                         prefix = "✓ " if provider_name == current else ""
                         row.append({
                             "text": f"{prefix}{spec['label']}",
+                            **self._provider_button_icon(provider_name),
                             "callback": self._gauth_image_cb,
                             "args": (provider_name, False),
                         })
@@ -35381,6 +35621,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_cb,
                 "args": (provider,),
             })
@@ -35447,6 +35688,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{spec['label']}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_image_cb,
                 "args": (provider, False),
             })
@@ -35467,6 +35709,7 @@ class CommandsProvidersMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gauth_cb,
                 "args": (provider,),
             })
@@ -40202,7 +40445,7 @@ class MemoryThemePanelsMixin:
                 nav_row.append({"text": "◀️ Назад", "data": f"gemini:gthemes_page:{chat_key}:{page - 1}"})
             nav_row.append({"text": f"📄 {page}/{total_pages}", "data": "gemini:noop"})
             if page < total_pages:
-                nav_row.append({"text": "Вперёд ▶️", "data": f"gemini:gthemes_page:{chat_key}:{page + 1}"})
+                nav_row.append({"text": "▶️ Вперёд", "data": f"gemini:gthemes_page:{chat_key}:{page + 1}"})
             btns.append(nav_row)
 
         btns.append([
@@ -40875,6 +41118,7 @@ class NetworkRoutesMixin:
 import re
 import os
 import shutil
+import tempfile
 import sys
 import time
 import asyncio
@@ -40884,6 +41128,7 @@ import json
 import contextlib
 from heroku import utils
 from gnx import paths as gnx_paths
+from gnx.opencode_run import OpenCodeRun
 from gnx.providers import orchestrator as gnx_orchestrator
 from ..base import WINDOWS_CLI_ENV, _scrub_secrets, genai, logger
 
@@ -40917,6 +41162,8 @@ class ProvidersCatalogMixin:
         return ""
 
     def _cli_env_allowed(self, name: str) -> bool:
+        if sys.platform == "win32":
+            name = name.upper()
         if name in self._OPENCODE_ENV_ALLOW or name.startswith("LC_"):
             return True
         return sys.platform in ("win32", "cygwin") and name.upper() in WINDOWS_CLI_ENV
@@ -40968,18 +41215,22 @@ class ProvidersCatalogMixin:
         if key not in known:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    cli, "--version",
+                    cli, "--version", cwd=env.get("PWD"),
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL, env=env,
+                    stderr=asyncio.subprocess.PIPE, env=self._opencode_env(env),
                 )
-                out, _ = await self._communicate_or_kill(proc, 30)
-                found = re.search(r"\b(\d+)\.\d+\.\d+", out.decode("utf-8", errors="replace"))
+                out, err = await self._communicate_or_kill(proc, 30)
+                if proc.returncode == 0:
+                    for stream in (out, err):
+                        text = re.sub(r"\x1b\[[0-9;]*m", "", (stream or b"").decode("utf-8-sig", "replace"))
+                        found = re.search(r"(?im)^[ \t]*(?:opencode[ \t]+)?v?(\d+)\.\d+\.\d+\b", text)
+                        if found:
+                            known[key] = int(found.group(1))
+                            break
             except Exception as exc:
                 logger.debug("opencode --version failed: %s", exc)
-                found = None
-            if not found:
-                return 1
-            known[key] = int(found.group(1))
+            if key not in known:
+                raise RuntimeError("Не удалось определить версию OpenCode. Проверьте путь к CLI и команду opencode --version.")
         return known[key]
 
     def _opencode_run_args(self, major: int, *, model: str, effort: str, yolo: bool, files, workdir: str) -> list:
@@ -41003,74 +41254,30 @@ class ProvidersCatalogMixin:
         return args
 
     def _opencode_parse_result(self, stdout: str, stderr: str, rc, *, trace_sink=None, on_step=None, model_name: str = "") -> str:
-        steps, cur = [], []
-        tokens_in = tokens_out = 0
-        errors = []
-        for line in (stdout or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            etype = ev.get("type")
-            part = ev.get("part") or {}
-            if etype == "step_start":
-                cur = []
-            elif etype == "text":
-                txt = str(part.get("text") or "")
-                if txt:
-                    cur.append(txt)
-            elif etype == "tool_use":
-                state = part.get("state") or {}
-                status = str(state.get("status") or "")
-                if trace_sink is not None:
-                    trace_sink.append({
-                        "cycle": "opencode",
-                        "action": str(part.get("tool") or "tool"),
-                        "status": "success" if status == "completed" else ("error" if status == "error" else status),
-                        "preview": _scrub_secrets(str(state.get("error") or state.get("title") or "")[:180]),
-                    })
-            elif etype == "step_finish":
-                tok = part.get("tokens") or {}
-                tokens_in += int(tok.get("input") or 0)
-                tokens_out += int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
-                steps.append("".join(cur).strip())
-                cur = []
-            elif etype == "error":
-                err = ev.get("error") or part.get("error") or ev
-                if isinstance(err, dict):
-                    data = err.get("data") if isinstance(err.get("data"), dict) else err
-                    err = data.get("message") or err
-                errors.append(str(err)[:400])
-        if cur:
-            steps.append("".join(cur).strip())
-        answer = next((t for t in reversed(steps) if t), "")
-        if tokens_in or tokens_out:
-            self._remember_provider_usage("opencode", model_name, {
-                "input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out,
-            })
-        if answer:
-            return _scrub_secrets(answer)
-        detail = "; ".join(errors) or re.sub(r"\x1b\[[0-9;]*m", "", stderr or "").strip()
-        raise RuntimeError(f"OpenCode exit {rc}: {_scrub_secrets(detail)[:500] or 'пустой ответ'}")
+        run = OpenCodeRun(self, model_name, trace_sink)
+        for line in stdout.splitlines():
+            run.feed(line)
+        return run.result(stderr, rc)
 
     async def _fetch_opencode_model_catalog(self) -> list:
         oc_bin = self._get_cli_binary("opencode")
         if not oc_bin:
             return []
-        env = self._opencode_env(os.environ.copy(), all_keys=True, full_access=True)
-        private = ["--standalone"] if await self._opencode_major(oc_bin, env) >= 2 else []
+        base = os.environ.copy()
+        base["PATH"] = gnx_paths.build_cli_path_env(base.get("PATH"))
+        env = self._opencode_env(base, all_keys=True)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                oc_bin, "models", *private,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
-            )
-            out, _ = await self._communicate_or_kill(proc, 60)
+            with tempfile.TemporaryDirectory(prefix="gnx-oc-models-") as cwd:
+                env["PWD"] = cwd
+                private = ["--standalone"] if await self._opencode_major(oc_bin, env) >= 2 else []
+                proc = await asyncio.create_subprocess_exec(
+                    oc_bin, "models", *private, cwd=cwd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=env,
+                )
+                out, _ = await self._communicate_or_kill(proc, 60)
         except Exception as e:
             logger.debug("opencode models failed: %s", e)
             return []
@@ -45010,7 +45217,7 @@ class ProvidersImagesMixin:
         if media is None:
             return False
         try:
-            variants = ([{"reply_markup": buttons}] if buttons else []) + [{}]
+            variants = ([{"reply_markup": self._theme_buttons(buttons)}] if buttons else []) + [{}]
             for extra in variants:
                 try:
                     res = await target.edit(caption, photo=media, **extra)
@@ -46188,7 +46395,7 @@ class ProvidersKeyScanMixin:
                 report += "\n\n⚠️ <b>Невалидные ключи отправлены в Избранное!</b>"
             except Exception:
                 report += "\n\n⚠️ <b>Найдены невалидные ключи.</b>"
-        await self._ui_answer(message, report, reply_markup=self._gskey_control_buttons())
+        await self._open_fast_panel(message, report, self._gskey_control_buttons())
 
     async def _scan_keys(self, force=False):
         if not GOOGLE_AVAILABLE: return "Library 'google-genai' missing", []
@@ -51149,7 +51356,7 @@ class UiCallbacksMixin:
             report, invalid_keys = await self._scan_keys(force=True)
             if invalid_keys:
                 report += f"\n\n⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>"
-            await self._panel_edit(call, report, self._gskey_control_buttons())
+            await self._ui_edit(call, report, reply_markup=self._gskey_control_buttons())
             return
         if action == "gskey_close":
             await self._close_fast_panel_call(call, "\u2716\ufe0f <b>Панель gskey закрыта.</b>")
@@ -51314,7 +51521,7 @@ class UiDispatchMixin:
         if low_line:
             text_to_send += f"\n\n{low_line}"
             if buttons is not None and low_rows:
-                buttons = low_rows + buttons
+                buttons = self._theme_buttons(low_rows) + buttons
         if orch_trace_uid and hasattr(self, "_orch_trace_cache") and orch_trace_uid in self._orch_trace_cache:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
@@ -51661,7 +51868,7 @@ class UiDispatchMixin:
         if impersonation_mode:
             logger.error(f"{log_prefix}: {error_text}")
         elif call:
-            await call.edit(error_text, reply_markup=error_buttons)
+            await call.edit(error_text, reply_markup=self._theme_buttons(error_buttons))
         elif status_msg:
             await self._ui_answer(status_msg, error_text, reply_markup=error_buttons)
 ''')
@@ -52094,6 +52301,7 @@ class GcfgPanelsMixin:
             prefix = "✓ " if provider == current_provider else ""
             provider_btns.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gcfg_open_cb,
                 "args": (provider,),
             })
@@ -52118,11 +52326,20 @@ class GcfgPanelsMixin:
                 current_provider, txt_label, img_label, provider_btns, [*section_btns, adv_btn], close_btn, setup_row))
         return text, self._theme_buttons(btns)
 
-    def _rich_provider_icon(self, provider: str) -> str:
-        if not (gnx_theme_engine and self._user_is_premium() and self._ui_theme_mode() in ("premium", "hybrid")):
-            return ""
-        key = {"gemini": "google"}.get(str(provider or "").lower(), str(provider or "").lower())
-        return str(gnx_theme_engine.PROVIDER_PREMIUM_EMOJI_IDS.get(key, "") or "")
+    @staticmethod
+    def _gcfg_switch_label(label: str, enabled: bool) -> str:
+        if label[:1].isalnum():
+            label = ("🔘 " if enabled else "⭕ ") + label
+        return f"{label}: {'вкл' if enabled else 'выкл'}"
+
+    @staticmethod
+    def _provider_button_icon(provider: str) -> dict:
+        if provider == "orchestrator":
+            return {}
+        key = "google" if provider == "gemini" else provider
+        icon = (gnx_theme_engine.BUTTON_EMOJI_ID_MAP["👁"] if key == "nvidia"
+                else gnx_theme_engine.PROVIDER_PREMIUM_EMOJI_IDS.get(key))
+        return {"emoji_id": icon} if icon else {}
 
     @staticmethod
     def _rich_on_off(on: bool) -> str:
@@ -52158,19 +52375,12 @@ class GcfgPanelsMixin:
         is_cli = current_provider in self.CLI_PROVIDERS
         txt_name = self._cli_label(current_provider) if is_cli else self._provider_label(current_provider)
         txt_icon = self._ui_icon("cli", "🖥") if is_cli else self._ui_icon("spark", "✨")
-        prov = []
-        for btn in provider_btns:
-            b = dict(btn)
-            icon_id = self._rich_provider_icon((btn.get("args") or ("",))[0])
-            if icon_id:
-                b["emoji_id"] = icon_id
-            prov.append(b)
         return [
             f"<h3>{self._ui_icon('gear', '⚙️')} Настройки</h3>",
             f"<p>{txt_icon} Текст - <b>{esc(txt_name)}</b>{' · CLI' if is_cli else ''}<br>"
             f"{self._ui_icon('paint', '🎨')} Картинки - <b>{esc(img_label)}</b></p>",
             f"<h4>{self._ui_icon('globe', '🌐')} Провайдеры</h4>",
-            [prov[i:i + 3] for i in range(0, len(prov), 3)],
+            [provider_btns[i:i + 3] for i in range(0, len(provider_btns), 3)],
             f"<h4>{self._ui_icon('toolbox', '🧰')} Разделы</h4>",
             [section_btns[:3], section_btns[3:]],
             [setup_row, [close_btn]],
@@ -52190,6 +52400,7 @@ class GcfgPanelsMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{spec['label']}",
+                **self._provider_button_icon(provider),
                 "callback": self._gcfg_image_open_cb,
                 "args": (provider,),
             })
@@ -52360,7 +52571,7 @@ class GcfgPanelsMixin:
         row = []
         for alias, label, enabled in toggles:
             row.append({
-                "text": f"{label}: {'вкл' if enabled else 'выкл'}",
+                "text": self._gcfg_switch_label(label, enabled),
                 "callback": self._gcfg_toggle_cb,
                 "args": (provider, alias),
             })
@@ -52846,6 +53057,7 @@ class GcfgPanelsMixin:
             status = "✓" if cli_p == active_cli else ("●" if path_val else "○")
             row.append({
                 "text": f"{status} {self._cli_label(cli_p)}",
+                **self._provider_button_icon(cli_p),
                 "callback": self._gcfg_cli_open_cb,
                 "args": (cli_p,),
             })
@@ -52925,6 +53137,8 @@ class GcfgPanelsMixin:
         workdir_val = str(self.config.get(f"{cli_provider}_workdir", "") or "").strip()
         yolo_on = bool(self.config.get(f"{cli_provider}_yolo", cli_provider == "agy"))
         default_wd = "cli_workdir" if yolo_on else "своя пустая папка ~/.gemini/gnx-workspace/" + cli_provider
+        if cli_provider == "opencode":
+            default_wd = "~/.gemini/gnx-workspace/" + self._opencode_workspace_name()
         parts["privacy"] = lines[n1:]
         lines.append(f"Рабочая папка: {'<code>' + utils.escape_html(workdir_val) + '</code>' if workdir_val else '<i>' + utils.escape_html(default_wd) + '</i>'}")
         parts["run"] = parts["run"] + [lines[-1]]
@@ -53010,7 +53224,7 @@ class GcfgPanelsMixin:
         row = []
         for alias, label, enabled in toggles:
             row.append({
-                "text": f"{label}: {'вкл' if enabled else 'выкл'}",
+                "text": self._gcfg_switch_label(label, enabled),
                 "callback": self._gcfg_cli_toggle_cb,
                 "args": (cli_provider, alias),
             })
@@ -54062,6 +54276,7 @@ class GorchPanelsMixin:
             label = self._provider_label(prov)
             row.append({
                 "text": f"{mark}{badge}{label}",
+                **self._provider_button_icon(prov),
                 "callback": self._gorch_apply_provider_cb,
                 "args": (target, prov),
             })
@@ -57651,7 +57866,7 @@ class UiStylesMixin:
         if self._rich_enabled() and isinstance(text, str) and text.strip():
             if await self._panel_try_rich(entity, text, reply_markup):
                 return True
-        return await entity.edit(text, reply_markup=reply_markup)
+        return await entity.edit(text, reply_markup=self._theme_buttons(reply_markup))
 
     def _rich_reply_to(self, message):
         if self._rich_enabled() and isinstance(message, Message) and getattr(message, "out", False):
@@ -58160,7 +58375,7 @@ class UiTextMixin:
             rows.append([
                 {"text": orch_lbl, "data": f"gemini:orch:{orch_trace_uid}:0"}
             ])
-        return rows
+        return self._theme_buttons(rows)
 
     async def _clear_callback(self, call: InlineCall, chat_id: int):
         self._clear_history(chat_id, gauto=False)
@@ -58250,7 +58465,7 @@ class UiTextMixin:
                 with contextlib.suppress(Exception):
                     await entity.edit(
                         "⚠️ <b>Сессия истекла или бот был перезагружен с потерей данных.</b>",
-                        reply_markup=[[{"text": "🗑 Удалить", "data": f"gemini:close:{uid}"}]]
+                        reply_markup=self._theme_buttons([[{"text": "🗑 Удалить", "data": f"gemini:close:{uid}"}]])
                     )
             return
         chunks = data["chunks"]
@@ -58775,6 +58990,11 @@ PROVIDER_PREMIUM_EMOJI_IDS: Dict[str, str] = {
 }
 
 BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
+    "🏷": "5409275081815786154",
+    "☑️": "5350552124281368665",
+    "▫️": "5350363386238512939",
+    "📖": "5352957447701047124",
+    "☁️": "5411527152212411235",
     "🔘": "5346064553471944862",
     "⭕": "5345908598914458301",
     "⭕️": "5345908598914458301",
@@ -59230,6 +59450,9 @@ def apply_ui_theme_text(
     return norm
 
 
+_CONTROL_LABELS = {"◀️": "Назад", "▶️": "Далее", "🔄": "Повтор", "🗑": "Удалить"}
+
+
 def theme_buttons(
     reply_markup: Any,
     mode: str,
@@ -59252,6 +59475,13 @@ def theme_buttons(
                 if m:
                     prefix_mark, em, rest = m.group(1), m.group(2), m.group(3).lstrip()
                     candidate_text = f"{prefix_mark}{rest}".strip()
+                    if not candidate_text and (
+                        str(btn.get("data") or "").startswith("gemini:")
+                        or getattr(btn.get("callback"), "__name__", "") in {
+                            "_gcfg_models_page_cb", "_gorch_model_page_cb", "_gorch_delete_preset_cb",
+                        }
+                    ):
+                        candidate_text = _CONTROL_LABELS.get(em, "")
                     if candidate_text:
                         new_btn["emoji_id"] = BUTTON_EMOJI_ID_MAP[em]
                         new_btn["text"] = candidate_text

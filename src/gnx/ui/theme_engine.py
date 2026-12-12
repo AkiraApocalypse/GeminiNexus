@@ -399,6 +399,11 @@ PROVIDER_PREMIUM_EMOJI_IDS: Dict[str, str] = {
 }
 
 BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
+    "🏷": "5409275081815786154",
+    "☑️": "5350552124281368665",
+    "▫️": "5350363386238512939",
+    "📖": "5352957447701047124",
+    "☁️": "5411527152212411235",
     "🔘": "5346064553471944862",
     "⭕": "5345908598914458301",
     "⭕️": "5345908598914458301",
@@ -854,6 +859,9 @@ def apply_ui_theme_text(
     return norm
 
 
+_CONTROL_LABELS = {"◀️": "Назад", "▶️": "Далее", "🔄": "Повтор", "🗑": "Удалить"}
+
+
 def theme_buttons(
     reply_markup: Any,
     mode: str,
@@ -876,6 +884,13 @@ def theme_buttons(
                 if m:
                     prefix_mark, em, rest = m.group(1), m.group(2), m.group(3).lstrip()
                     candidate_text = f"{prefix_mark}{rest}".strip()
+                    if not candidate_text and (
+                        str(btn.get("data") or "").startswith("gemini:")
+                        or getattr(btn.get("callback"), "__name__", "") in {
+                            "_gcfg_models_page_cb", "_gorch_model_page_cb", "_gorch_delete_preset_cb",
+                        }
+                    ):
+                        candidate_text = _CONTROL_LABELS.get(em, "")
                     if candidate_text:
                         new_btn["emoji_id"] = BUTTON_EMOJI_ID_MAP[em]
                         new_btn["text"] = candidate_text

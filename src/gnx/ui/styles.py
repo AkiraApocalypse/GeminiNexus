@@ -299,7 +299,7 @@ class UiStylesMixin:
         if self._rich_enabled() and isinstance(text, str) and text.strip():
             if await self._panel_try_rich(entity, text, reply_markup):
                 return True
-        return await entity.edit(text, reply_markup=reply_markup)
+        return await entity.edit(text, reply_markup=self._theme_buttons(reply_markup))
 
     def _rich_reply_to(self, message):
         if self._rich_enabled() and isinstance(message, Message) and getattr(message, "out", False):

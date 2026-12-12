@@ -208,15 +208,25 @@ def build_cli_path_env(existing_path: str | None = None) -> str:
     ]
     if codex_bin_dir.is_dir():
         parts.append(str(codex_bin_dir))
-    parts.append(existing_path or os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+    parts.extend((existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep))
+    if os.pathsep == ";":
+        if os.environ.get("APPDATA"):
+            parts.append(os.path.join(os.environ["APPDATA"], "npm"))
+        home = home_dir()
+        parts.extend(str(home / directory / sub) for directory, sub in (
+            (".opencode", "bin"), (".bun", "bin"), ("scoop", "shims"),
+        ))
+        if os.environ.get("ProgramFiles"):
+            parts.append(os.path.join(os.environ["ProgramFiles"], "nodejs"))
     out: List[str] = []
     seen = set()
-    for chunk in ":".join(parts).split(":"):
-        c = chunk.strip()
-        if c and c not in seen:
-            seen.add(c)
-            out.append(c)
-    return ":".join(out)
+    for chunk in parts:
+        entry = chunk.strip()
+        key = os.path.normcase(entry)
+        if entry and key not in seen:
+            seen.add(key)
+            out.append(entry)
+    return os.pathsep.join(out)
 
 
 _WHISPER_MODELS = ("ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin")

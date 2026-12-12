@@ -50,7 +50,10 @@ class CliAuthMixin:
         if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
             return configured
         binary_name = spec.get("binary_name", provider)
-        system_bin = shutil.which(binary_name)
+        search = gnx_paths.build_cli_path_env() if os.pathsep == ";" else None
+        system_bin = shutil.which(configured or binary_name, path=search) if search else shutil.which(binary_name)
+        if search and not system_bin and configured and configured != binary_name:
+            system_bin = shutil.which(binary_name, path=search)
         if system_bin:
             return system_bin
         if gnx_paths:

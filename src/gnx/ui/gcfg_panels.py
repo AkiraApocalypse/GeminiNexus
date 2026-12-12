@@ -428,6 +428,7 @@ class GcfgPanelsMixin:
             prefix = "✓ " if provider == current_provider else ""
             provider_btns.append({
                 "text": f"{prefix}{self._provider_label(provider)}",
+                **self._provider_button_icon(provider),
                 "callback": self._gcfg_open_cb,
                 "args": (provider,),
             })
@@ -452,11 +453,20 @@ class GcfgPanelsMixin:
                 current_provider, txt_label, img_label, provider_btns, [*section_btns, adv_btn], close_btn, setup_row))
         return text, self._theme_buttons(btns)
 
-    def _rich_provider_icon(self, provider: str) -> str:
-        if not (gnx_theme_engine and self._user_is_premium() and self._ui_theme_mode() in ("premium", "hybrid")):
-            return ""
-        key = {"gemini": "google"}.get(str(provider or "").lower(), str(provider or "").lower())
-        return str(gnx_theme_engine.PROVIDER_PREMIUM_EMOJI_IDS.get(key, "") or "")
+    @staticmethod
+    def _gcfg_switch_label(label: str, enabled: bool) -> str:
+        if label[:1].isalnum():
+            label = ("🔘 " if enabled else "⭕ ") + label
+        return f"{label}: {'вкл' if enabled else 'выкл'}"
+
+    @staticmethod
+    def _provider_button_icon(provider: str) -> dict:
+        if provider == "orchestrator":
+            return {}
+        key = "google" if provider == "gemini" else provider
+        icon = (gnx_theme_engine.BUTTON_EMOJI_ID_MAP["👁"] if key == "nvidia"
+                else gnx_theme_engine.PROVIDER_PREMIUM_EMOJI_IDS.get(key))
+        return {"emoji_id": icon} if icon else {}
 
     @staticmethod
     def _rich_on_off(on: bool) -> str:
@@ -492,19 +502,12 @@ class GcfgPanelsMixin:
         is_cli = current_provider in self.CLI_PROVIDERS
         txt_name = self._cli_label(current_provider) if is_cli else self._provider_label(current_provider)
         txt_icon = self._ui_icon("cli", "🖥") if is_cli else self._ui_icon("spark", "✨")
-        prov = []
-        for btn in provider_btns:
-            b = dict(btn)
-            icon_id = self._rich_provider_icon((btn.get("args") or ("",))[0])
-            if icon_id:
-                b["emoji_id"] = icon_id
-            prov.append(b)
         return [
             f"<h3>{self._ui_icon('gear', '⚙️')} Настройки</h3>",
             f"<p>{txt_icon} Текст - <b>{esc(txt_name)}</b>{' · CLI' if is_cli else ''}<br>"
             f"{self._ui_icon('paint', '🎨')} Картинки - <b>{esc(img_label)}</b></p>",
             f"<h4>{self._ui_icon('globe', '🌐')} Провайдеры</h4>",
-            [prov[i:i + 3] for i in range(0, len(prov), 3)],
+            [provider_btns[i:i + 3] for i in range(0, len(provider_btns), 3)],
             f"<h4>{self._ui_icon('toolbox', '🧰')} Разделы</h4>",
             [section_btns[:3], section_btns[3:]],
             [setup_row, [close_btn]],
@@ -524,6 +527,7 @@ class GcfgPanelsMixin:
             prefix = "✓ " if provider == current else ""
             row.append({
                 "text": f"{prefix}{spec['label']}",
+                **self._provider_button_icon(provider),
                 "callback": self._gcfg_image_open_cb,
                 "args": (provider,),
             })
@@ -694,7 +698,7 @@ class GcfgPanelsMixin:
         row = []
         for alias, label, enabled in toggles:
             row.append({
-                "text": f"{label}: {'вкл' if enabled else 'выкл'}",
+                "text": self._gcfg_switch_label(label, enabled),
                 "callback": self._gcfg_toggle_cb,
                 "args": (provider, alias),
             })
@@ -1180,6 +1184,7 @@ class GcfgPanelsMixin:
             status = "✓" if cli_p == active_cli else ("●" if path_val else "○")
             row.append({
                 "text": f"{status} {self._cli_label(cli_p)}",
+                **self._provider_button_icon(cli_p),
                 "callback": self._gcfg_cli_open_cb,
                 "args": (cli_p,),
             })
@@ -1259,6 +1264,8 @@ class GcfgPanelsMixin:
         workdir_val = str(self.config.get(f"{cli_provider}_workdir", "") or "").strip()
         yolo_on = bool(self.config.get(f"{cli_provider}_yolo", cli_provider == "agy"))
         default_wd = "cli_workdir" if yolo_on else "своя пустая папка ~/.gemini/gnx-workspace/" + cli_provider
+        if cli_provider == "opencode":
+            default_wd = "~/.gemini/gnx-workspace/" + self._opencode_workspace_name()
         parts["privacy"] = lines[n1:]
         lines.append(f"Рабочая папка: {'<code>' + utils.escape_html(workdir_val) + '</code>' if workdir_val else '<i>' + utils.escape_html(default_wd) + '</i>'}")
         parts["run"] = parts["run"] + [lines[-1]]
@@ -1344,7 +1351,7 @@ class GcfgPanelsMixin:
         row = []
         for alias, label, enabled in toggles:
             row.append({
-                "text": f"{label}: {'вкл' if enabled else 'выкл'}",
+                "text": self._gcfg_switch_label(label, enabled),
                 "callback": self._gcfg_cli_toggle_cb,
                 "args": (cli_provider, alias),
             })

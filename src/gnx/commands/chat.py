@@ -460,7 +460,7 @@ class CommandsChatMixin:
             full_access = bool(self.config.get(f"{stat_prov}_yolo", stat_prov == "agy"))
             tools_row = (
                 f"{self._ui_icon('tools', '🧩')} <b>Агент:</b> доступ <code>{'полный' if full_access else 'ограничен'}</code>"
-                f" · workdir <code>{utils.escape_html(self._resolve_cli_workdir(stat_prov))}</code>"
+                f" · workdir <code>{utils.escape_html(self._cli_workdir_label(stat_prov))}</code>"
             )
         elif stat_prov != "google":
             thinking_state = "-"

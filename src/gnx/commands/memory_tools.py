@@ -492,13 +492,13 @@ class CommandsMemoryToolsMixin:
                 f"<i>Открыть список тем:</i> <code>.gthemes</code>"
             )
             if hasattr(entity, "edit"):
-                await entity.edit(self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
+                await self._ui_edit(entity, self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
             else:
                 await self._ui_answer(entity, final_txt)
         except Exception as e:
             logger.exception("Reindex error")
             err_txt = f"❌ <b>Ошибка индексации:</b> <code>{utils.escape_html(str(e))}</code>"
             if hasattr(entity, "edit"):
-                await entity.edit(self._own_prefix(err_txt), reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
+                await self._ui_edit(entity, self._own_prefix(err_txt), reply_markup=[[{"text": "🔙 Назад", "data": f"gemini:gthemes_page:{chat_key}:1"}]])
             else:
                 await self._ui_answer(entity, err_txt)

@@ -464,7 +464,7 @@ class ProvidersKeyScanMixin:
                 report += "\n\n⚠️ <b>Невалидные ключи отправлены в Избранное!</b>"
             except Exception:
                 report += "\n\n⚠️ <b>Найдены невалидные ключи.</b>"
-        await self._ui_answer(message, report, reply_markup=self._gskey_control_buttons())
+        await self._open_fast_panel(message, report, self._gskey_control_buttons())
 
     async def _scan_keys(self, force=False):
         if not GOOGLE_AVAILABLE: return "Library 'google-genai' missing", []

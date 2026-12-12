@@ -8,7 +8,9 @@ import contextlib
 import nexus_agy_pool
 from gnx import paths as gnx_paths
 from gnx.bridge.catalog import _BRIDGE_REQUEST
+from gnx.opencode_run import OpenCodeRun
 from ..base import (
+    CLI_LINE_LIMIT,
     AI_SKILLS_FILE,
     ASK_BY_BUTTONS_RU,
     GEMINI_TIMEOUT,
@@ -46,6 +48,8 @@ class CliRunnerMixin:
             ),
         }
         cli = self._cli_program(provider) if provider in PRIVACY_CLI_PROVIDERS else cli_map.get(provider) or provider
+        if os.pathsep == ";" and provider in {"agy", "antigravity"}:
+            cli = self._get_cli_binary("agy") or cli
         cmd = [cli]
         target_model = self._per_cli_model(provider, model_name or "")
         if force_model and model_name and provider not in {"agy", "antigravity"}:
@@ -212,13 +216,16 @@ class CliRunnerMixin:
             if yolo:
                 cmd.append("--yolo")
 
-        workdir = self._resolve_cli_workdir(provider)
         orch_ws = (_ORCH_TURN.get() or {}).get("workspace") if orch_worker else ""
         if orch_ws and os.path.isdir(orch_ws):
             workdir = orch_ws
+        elif provider == "opencode" and (untrusted or orch_worker):
+            workdir = self._opencode_workdir("", False)
+        else:
+            workdir = self._resolve_cli_workdir(provider)
         env = os.environ.copy()
         
-        env["PATH"] = gnx_paths.build_cli_path_env(env.get("PATH")) if gnx_paths else f"{os.path.expanduser('~/.local/bin')}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+        env["PATH"] = gnx_paths.build_cli_path_env(env.get("PATH"))
         env["HOME"] = os.path.expanduser("~")
 
         _route = self._net_route_for(provider)
@@ -409,11 +416,16 @@ class CliRunnerMixin:
             matched_k = self._match_session_key(chat_id)
             run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
             proc = await asyncio.create_subprocess_exec(
-                *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True
+                *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True,
+                **({"limit": CLI_LINE_LIMIT} if provider == "opencode" else {}),
             )
             if matched_k and matched_k in self._request_sessions:
                 self._request_sessions[matched_k]["proc"] = proc
             try:
+                if provider == "opencode":
+                    run = OpenCodeRun(self, model_name or target_model, trace_sink)
+                    return await asyncio.wait_for(run.stream(proc, gen_prompt.encode("utf-8"), on_step), timeout=cli_timeout)
                 stdout, stderr = await asyncio.wait_for(proc.communicate(gen_prompt.encode("utf-8")), timeout=cli_timeout)
             except asyncio.TimeoutError:
                 raise asyncio.TimeoutError(f"CLI timeout ({cli_timeout}s)")
@@ -422,15 +434,6 @@ class CliRunnerMixin:
                     _kill_process_tree(proc)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
-            if provider == "opencode":
-                return self._opencode_parse_result(
-                    stdout.decode("utf-8", errors="replace"),
-                    stderr.decode("utf-8", errors="replace"),
-                    proc.returncode,
-                    trace_sink=trace_sink,
-                    on_step=on_step,
-                    model_name=model_name or target_model,
-                )
             if proc.returncode != 0:
                 raise RuntimeError(f"CLI error {proc.returncode}: {_scrub_secrets(stderr.decode('utf-8', errors='replace'))[:500]}")
             res_str = _scrub_secrets(stdout.decode("utf-8", errors="replace").strip())
