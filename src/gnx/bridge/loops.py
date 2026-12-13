@@ -346,7 +346,9 @@ class BridgeLoopsMixin:
                     name,
                     BridgeActionError(
                         "BRIDGE_NOT_PERMITTED",
-                        "Code execution is disabled for this provider (privacy mode). Use the regular bridge actions.",
+                        "Code execution is disabled for this provider (privacy mode). Use the regular bridge actions: "
+                        "call telegram_bridge_actions_list for the full list and telegram_agent_tool_help for one "
+                        "action's arguments (telegram_agent_tools_list shows only other modules' tools, not these).",
                     ),
                 )
             return _scrub_secrets_deep(await self._bridge_native_call(chat_id, {

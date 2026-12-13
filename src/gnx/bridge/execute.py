@@ -2,6 +2,7 @@
 
 import re
 import os
+import sys
 import asyncio
 import contextlib
 import copy
@@ -63,6 +64,10 @@ class BridgeExecuteMixin:
 
     def _bridge_not_allowed(self, action_name: str) -> BridgeActionError:
         needed = self._bridge_eval_blockers() if action_name == "telegram_eval" else []
+        if action_name == "telegram_script":
+            needed = ["включить «скрипты в мосте» (bridge_script)"] if not self.config.get("bridge_script", True) else []
+            if sys.platform in ("win32", "cygwin"):
+                needed.append("Linux или WSL: на чистой Windows скрипты не работают")
         hint = f". Что нужно владельцу: {', '.join(needed)}" if needed else ""
         return BridgeActionError("ACTION_UNAVAILABLE",
                                  f"{action_name} is not allowed in the current bridge mode{hint}")
@@ -253,6 +258,7 @@ class BridgeExecuteMixin:
             "telegram_self_username_set",
             "telegram_global_search",
             "telegram_smart_flow",
+            "telegram_script",
             "telegram_account_emoji_status_set",
             "telegram_account_emoji_status_clear",
             "telegram_account_color_set",

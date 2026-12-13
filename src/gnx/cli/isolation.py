@@ -203,7 +203,7 @@ class CliIsolationMixin:
     def _eval_sandbox_ready(self) -> bool:
         return bool(gnx_landlock and gnx_landlock.supported_abi() >= 1)
 
-    def _eval_isolation_wrap(self, cmd: list, env: dict, workspace: str = "") -> tuple:
+    def _eval_isolation_wrap(self, cmd: list, env: dict, workspace: str = "", read_only: bool = False) -> tuple:
         if not gnx_landlock or gnx_landlock.supported_abi() < 1:
             if not getattr(self, "_eval_landlock_warned", False):
                 self._eval_landlock_warned = True
@@ -221,7 +221,8 @@ class CliIsolationMixin:
             os.path.realpath(p) == os.path.realpath(d) or os.path.realpath(d).startswith(os.path.realpath(p) + os.sep)
             for d in deny)]
         return gnx_landlock.wrap(list(cmd), env, deny, allow, python=sys.executable or "python3", isolate=True,
-                                 strict=True, write_roots=[p for p in (workspace, "/dev/null") if p])
+                                 strict=True,
+                                 write_roots=["/dev/null"] if read_only else [p for p in (workspace, "/dev/null") if p])
 
     def _eval_deny_roots(self) -> list:
         home = os.path.expanduser("~")

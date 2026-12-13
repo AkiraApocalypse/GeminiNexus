@@ -9,6 +9,7 @@ import json
 import contextlib
 from datetime import datetime, timezone
 from heroku import utils
+from gnx import eval_lite as gnx_eval_lite
 from gnx import eval_worker as gnx_eval_worker
 from gnx.bridge import flow_values
 from gnx.bridge.catalog import (
@@ -19,7 +20,7 @@ from gnx.bridge.catalog import (
     CODEX_TG_FLOW_PARALLEL_LIMIT,
     _BRIDGE_REQUEST,
 )
-from ..base import AI_SKILLS_FILE, _has_secret_shape, _scrub_secrets, logger
+from ..base import AI_SKILLS_FILE, _BRIDGE_PRIVATE, _has_secret_shape, _scrub_secrets, _scrub_secrets_deep, logger
 
 
 class BridgeTgAgentMixin:
@@ -161,15 +162,18 @@ class BridgeTgAgentMixin:
         if memory_problem:
             return fail("EVAL_MEMORY", memory_problem)
         ask_write = None
+        free_writes = gnx_eval_worker.YOLO_FREE_WRITES if self._is_yolo_active() else 0
         if self._eval_sandbox_ready():
-            async def ask_write(what):
-                card = {"action": "telegram_eval", "code": code, "_eval_write": what}
+            async def ask_write(what, done=0):
+                card = {"action": "telegram_eval", "code": code, "_eval_write": what,
+                        "_eval_yolo": bool(free_writes), "_eval_free_done": done}
                 return await self._confirm_agent_tool_action(getattr(ctx, "status_entity", None), "telegram_eval", card)
 
         outcome = await self._run_bridge_eval_worker(
             code, timeout=timeout, current_chat_id=current_chat_id, workspace=workspace, action=action,
             source_message=source_message, reply_message=reply_message, reply_user_id=reply_user_id,
             target_peer=target_peer, resolve_peer=resolve_peer, answer=answer, ask_write=ask_write,
+            free_writes=free_writes,
         )
         known = outcome.pop("_known", [])
 
@@ -241,10 +245,10 @@ class BridgeTgAgentMixin:
 
     async def _run_bridge_eval_worker(self, code, *, timeout, current_chat_id, workspace, action, source_message,
                                       reply_message, reply_user_id, target_peer, resolve_peer, answer,
-                                      ask_write=None) -> dict:
+                                      ask_write=None, free_writes: int = 0) -> dict:
         worker = gnx_eval_worker
         clock = worker.Clock(timeout + 8)
-        gate = worker.WriteGate(ask_write, clock) if ask_write is not None else None
+        gate = worker.WriteGate(ask_write, clock, free=free_writes) if ask_write is not None else None
         downloads = worker.DownloadBudget(each=64 * 1024 * 1024)
         known = self._bridge_known_secrets()
         blocked, secret_chats = await self._bridge_eval_limits()
@@ -257,7 +261,7 @@ class BridgeTgAgentMixin:
             return value if isinstance(value, TLObject) else None
 
         async def h_call(msg):
-            req = worker.dec(msg.get("req"))
+            req = await worker.as_sent(self.client, worker.dec(msg.get("req")))
             fid = getattr(req, "file_id", None)
             number = getattr(req, "file_part", None)
             seen = upload_parts.get(fid, {}) if fid is not None and isinstance(number, int) else {}
@@ -265,7 +269,8 @@ class BridgeTgAgentMixin:
             after = seen.get(number + 1, (b"", b""))[0] if seen else b""
             why = worker.request_denied(req, known, carry, prefixes=self._bridge_command_prefixes(),
                                         is_command=self._bridge_text_is_command, blocked_peers=blocked,
-                                        secret_shape=_has_secret_shape, after=after)
+                                        secret_shape=_has_secret_shape, after=after,
+                                        self_id=int(getattr(self, "tg_id", 0) or 0))
             if not why:
                 why = await worker.callback_target_denied(self.client, req, blocked)
             if why:
@@ -274,8 +279,8 @@ class BridgeTgAgentMixin:
                 label = ""
                 if gate.allowed is None:
                     with contextlib.suppress(Exception):
-                        label = await self._bridge_target_label(getattr(req, "peer", None))
-                await gate.require(worker.describe_change(req, label))
+                        label = await self._bridge_target_label(worker.target_of(req))
+                await gate.require(worker.describe_change(req, label), worker.simple_change_cost(req))
             data = getattr(req, "bytes", None)
             if fid is not None and isinstance(number, int) and isinstance(data, (bytes, bytearray)):
                 if fid not in upload_parts and len(upload_parts) >= 32:
@@ -303,9 +308,9 @@ class BridgeTgAgentMixin:
                 media, dl_dir, self._eval_download_name(media), workspace, thumb=thumb,
                 scrub=(lambda data: worker.scrub_known_bytes(data, known)) if known else None,
             )
-            if path and not planned and _size:
+            if path and _size:
                 try:
-                    downloads.take(_size)
+                    downloads.settle(planned, _size)
                 except worker.Denied:
                     with contextlib.suppress(OSError):
                         os.remove(path)
@@ -315,13 +320,13 @@ class BridgeTgAgentMixin:
         async def h_answer(msg):
             text = str(worker.dec(msg.get("text")) or "")
             kw = worker.dec(msg.get("kw")) or {}
-            kw = {k: v for k, v in kw.items() if k in ("reply_to", "parse_mode", "link_preview")}
+            kw = worker.answer_options(kw)
             if worker._secret_in(text, known):
                 raise worker.Denied("the text carries a secret of this userbot (API key, token) - not sent")
             if _has_secret_shape(text):
                 raise worker.Denied("the text is shaped like an API key, token or session - keys never leave through eval")
             if gate is not None:
-                await gate.require(worker.describe_answer(text))
+                await gate.require(worker.describe_answer(text), 1)
             sent = await answer(text, **kw)
             return tl(sent)
 
@@ -382,6 +387,116 @@ class BridgeTgAgentMixin:
                            " | ".join(l for l in outcome["stderr"].splitlines() if "[landlock]" in l)[:500])
         outcome["_known"] = known
         return outcome
+
+    async def _tg_act_script(self, ctx) -> BridgeResult:
+        current_chat_id = ctx.current_chat_id
+        action = ctx.action
+        request_text = str(getattr(ctx, "request_text", "") or "")
+
+        def fail(code_name: str, text: str, **data):
+            return BridgeResult(
+                f"<b>Script:</b> {utils.escape_html(text)}", ok=False, effect="read",
+                data=data, error={"code": code_name, "message": text},
+            )
+
+        if not self.config.get("bridge_script", True):
+            return fail("SCRIPT_OFF", "scripts are switched off (bridge_script); call the actions one by one.")
+        if not sys.platform.startswith("linux"):
+            return fail("SCRIPT_UNAVAILABLE", "scripts run on Linux only; call the actions one by one.")
+        code = self._cleanup_codex_bridge_eval_code(action.get("code") or "")
+        if not code:
+            raise RuntimeError("telegram_script requires non-empty code")
+        if len(code) > gnx_eval_lite.MAX_CODE:
+            raise RuntimeError("telegram_script code is too large")
+        memory_problem = self._eval_memory_problem()
+        if memory_problem:
+            return fail("SCRIPT_MEMORY", memory_problem)
+        try:
+            timeout = int(action.get("timeout")) if action.get("timeout") is not None else 60
+        except Exception:
+            timeout = 60
+        timeout = max(1, min(timeout, 300))
+        workspace = await utils.run_sync(self._get_chat_workspace, current_chat_id, "gemini")
+        known = self._bridge_known_secrets()
+        specs = self._bridge_action_specs()
+        private = bool(_BRIDGE_PRIVATE.get())
+
+        async def invoke(name, arguments):
+            obs = await self._bridge_call(current_chat_id, request_text, {**arguments, "action": name})
+            return _scrub_secrets_deep(obs) if private else obs
+
+        def effect_of(name):
+            return str((specs.get(name) or {}).get("effect") or "execute")
+
+        gate = gnx_eval_lite.Gate(invoke, canonical=self._normalize_codex_tg_action_name, effect_of=effect_of)
+        light = self._memory_light()
+        outcome = await gnx_eval_lite.run_script(
+            code, gate, timeout=timeout, workspace=workspace, chat_id=current_chat_id,
+            start_extra={"secret_name_re": self._BRIDGE_SECRET_NAME_RE.pattern,
+                         "secret_dir_parts": list(self._BRIDGE_SECRET_DIR_PARTS),
+                         "deny_roots": self._eval_deny_roots(), "mem_mb": 384 if light else 768},
+            wrap=lambda cmd, env: self._eval_isolation_wrap(cmd, env, workspace, read_only=True),
+        )
+        if "[landlock]" in (outcome.get("stderr") or ""):
+            logger.warning("Gemini: script worker isolation: %s",
+                           " | ".join(l for l in outcome["stderr"].splitlines() if "[landlock]" in l)[:500])
+
+        def clean(text) -> str:
+            text = "" if text is None else str(text)
+            return _scrub_secrets(gnx_eval_worker.scrub_known(text, known))
+
+        calls = [dict(c) for c in outcome.get("calls") or []][:gnx_eval_lite.TRACE_CAP]
+        raw_stdout = clean(outcome.get("stdout")).strip()
+        stdout_truncated = bool(outcome.get("stdout_truncated"))
+        partial = {"stdout": raw_stdout[:8000], "stdout_truncated": stdout_truncated or len(raw_stdout) > 8000, "calls": calls}
+        if outcome.get("timed_out"):
+            text = (f"the script timed out after {timeout}s. Inspect state before retrying: "
+                    f"the calls it already made ({len(calls)}) may have changed things.")
+            return BridgeResult(
+                f"<b>Script:</b> {utils.escape_html(text)}", ok=False, status="unknown", effect="mixed",
+                data={**partial, "outcome_unknown": True}, error={"code": "SCRIPT_TIMEOUT", "message": text},
+            )
+        if outcome.get("error"):
+            error_text = clean(outcome.get("error"))
+            if "exited without an answer" in error_text and outcome.get("stderr"):
+                error_text += " - " + clean(outcome.get("stderr"))[-600:]
+            rejected = error_text.startswith("ScriptError:")
+            shown = self._format_codex_eval_value(raw_stdout, limit=2200)
+            lines = ["<b>Script:</b>"]
+            if shown:
+                lines.append(f"<blockquote expandable><b>stdout</b>\n<code>{utils.escape_html(shown)}</code></blockquote>")
+            lines.append(f"• error: <code>{utils.escape_html(error_text[:1200])}</code>")
+            return BridgeResult(
+                "\n".join(lines), ok=False, effect="mixed" if calls else "read",
+                data={**partial, "error": error_text[:1200], "outcome_unknown": bool(calls)},
+                error={"code": "SCRIPT_REJECTED" if rejected else "SCRIPT_ERROR", "message": error_text[:1200],
+                       "instruction": ("Rewrite the script: it uses something the script runner does not allow."
+                                       if rejected else
+                                       "Inspect state and partial output before retrying: earlier calls may have changed things.")},
+            )
+        result = outcome.get("result")
+        result = None if result is None else clean(result)
+        stdout_text = self._format_codex_eval_value(raw_stdout, limit=2200)
+        result_text = self._format_codex_eval_value(result, limit=2200)
+        lines = ["<b>Script:</b>"]
+        if stdout_text:
+            lines.append(f"<blockquote expandable><b>stdout</b>\n<code>{utils.escape_html(stdout_text)}</code></blockquote>")
+        if result_text:
+            lines.append(f"<blockquote expandable><b>result</b>\n<code>{utils.escape_html(result_text)}</code></blockquote>")
+        if len(lines) == 1:
+            lines.append("• ok")
+        raw_result = "" if result is None else str(result)
+        declined = {}
+        if gate.declined:
+            note = "Вы не подтвердили изменение, после этого скрипт больше ничего не менял."
+            lines.append(f"• {note}")
+            declined = {"ok": False, "error": {
+                "code": "CONFIRMATION_DENIED", "message": note,
+                "instruction": "The owner did not confirm a change. Do not repeat it; say what was and was not done."}}
+            partial = {**partial, "declined": True}
+        return BridgeResult("\n".join(lines), **declined, data={**partial, "result": raw_result[:8000],
+                                                      "result_truncated": len(raw_result) > 8000},
+                            effect="mixed" if gate.changes else "read")
 
     async def _tg_act_smart_flow(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id

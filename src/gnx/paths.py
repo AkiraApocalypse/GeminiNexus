@@ -131,8 +131,24 @@ def antigravity_cli_dir() -> Path:
     return home_dir() / ".gemini" / "antigravity-cli"
 
 
+ANTIGRAVITY_TOKEN_NAMES = ("antigravity-oauth-token", "antigravity-oauth-token-unified")
+
+
+def freshest_token_file(directory) -> Path:
+    base = Path(directory)
+    found = []
+    for rank, name in enumerate(ANTIGRAVITY_TOKEN_NAMES):
+        try:
+            info = (base / name).stat()
+        except OSError:
+            continue
+        if (base / name).is_file() and info.st_size > 0:
+            found.append((info.st_mtime_ns, rank, base / name))
+    return max(found)[2] if found else base / ANTIGRAVITY_TOKEN_NAMES[0]
+
+
 def antigravity_token_file() -> Path:
-    return antigravity_cli_dir() / "antigravity-oauth-token"
+    return freshest_token_file(antigravity_cli_dir())
 
 
 def antigravity_pool_dir() -> Path:

@@ -42,20 +42,20 @@ class CommandsSubscriptionsMixin:
             buckets = g.get("buckets", [])
             if len(buckets) == 1:
                 b = buckets[0]
-                pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                pct, tail = nexus_agy_pool.usage_bucket_view(b)
                 bar = self._ascii_bar(pct)
                 w = str(b.get("window") or "")
                 w_lbl = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                st = f"{self._ui_icon('spark', '◈')} Ready" if pct >= 99.5 else f"{pct:.1f}%"
+                st = tail or (f"{self._ui_icon('spark', '◈')} Ready" if pct >= 99.5 else f"{pct:.1f}%")
                 out.append(f"  <code>{label:<12}</code> {bar} <code>{pct:5.1f}%</code> ({w_lbl}) {st}")
             else:
                 out.append(f"  {self._ui_icon('spark', '◈')} <b>{utils.escape_html(label)}</b>")
                 for b in buckets:
                     w = str(b.get("window") or "")
                     w_lbl = "5-Hour" if w == "5h" else ("Weekly" if w == "weekly" else w)
-                    pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                    pct, tail = nexus_agy_pool.usage_bucket_view(b)
                     bar = self._ascii_bar(pct)
-                    st = f"{self._ui_icon('ok', '✓')} Ready" if pct >= 99.5 else ""
+                    st = tail or (f"{self._ui_icon('ok', '✓')} Ready" if pct >= 99.5 else "")
                     out.append(f"    <code>{w_lbl:<7}</code> {bar} <code>{pct:5.1f}%</code> {st}".rstrip())
         return out or ["  <i>нет данных</i>"]
 
@@ -72,9 +72,9 @@ class CommandsSubscriptionsMixin:
             for b in buckets[:2]:
                 w = str(b.get("window") or "")
                 w_lbl = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                pct, tail = nexus_agy_pool.usage_bucket_view(b)
                 bar = self._minimal_bar(pct, width=6)
-                parts.append(f"{w_lbl} {bar} <code>{pct:.0f}%</code>")
+                parts.append(f"{w_lbl} {bar} <code>{pct:.0f}%</code>" + (f" {tail}" if tail else ""))
             if parts:
                 out.append(f"   <code>{label:<10}</code> · " + " · ".join(parts))
         return out or ["   <i>нет данных</i>"]
@@ -261,7 +261,7 @@ class CommandsSubscriptionsMixin:
             if sub == "sync":
                 email, changed = agy_pool.sync_server_active_account(force=True)
                 if not email:
-                    return await self._ui_answer(message, "⚠️ Файл <code>antigravity-oauth-token</code> на сервере не найден.")
+                    return await self._ui_answer(message, "⚠️ Файл входа agy (<code>antigravity-oauth-token</code> или <code>antigravity-oauth-token-unified</code>) на сервере не найден.")
                 masked = nexus_agy_pool.mask_email(email)
                 return await self._ui_answer(
                     message,
@@ -334,7 +334,7 @@ class CommandsSubscriptionsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Для Antigravity выполните <code>agy login</code> на сервере (затем <code>.gsubs agy sync</code>) "
-                    "или ответьте на JSON <code>antigravity-oauth-token</code> командой <code>.gsubs agy add</code>."
+                    "или ответьте на JSON файла входа (<code>antigravity-oauth-token</code> или <code>-unified</code>) командой <code>.gsubs agy add</code>."
                 )
 
             return await self._ui_answer(
@@ -346,6 +346,14 @@ class CommandsSubscriptionsMixin:
         pool = getattr(self, "cli_subs_pool", None)
         if not pool:
             return await self._ui_answer(message, "❌ Движок пула подписок <code>cli_subs_pool</code> не загружен.")
+
+        if sub in {"auto", "autorefresh"} and tab == "claude":
+            want = _parse_switch(rest.lower())
+            if rest and want is None:
+                return await self._ui_answer(message, "⚠️ Использование: <code>.gsubs claude auto on|off</code>")
+            new_val = pool.set_claude_renewal(want)
+            state_txt = "ВКЛ (выбранный аккаунт, перед окончанием срока)" if new_val else "ВЫКЛ"
+            return await self._ui_answer(message, f"⏱ <b>Авто-обновление токена Claude:</b> <code>{state_txt}</code>")
 
         if sub == "sync":
             acc_id, changed = pool.sync_server_claude(force=True) if tab == "claude" else pool.sync_server_codex(force=True)

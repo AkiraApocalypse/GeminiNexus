@@ -286,14 +286,15 @@ class CliClaudeCodexMixin:
             if pool_acc:
                 tried_ids.add(pool_acc.id)
 
-            run_cmd, run_env = self._cli_isolation_wrap(cmd, attempt_env)
+            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, attempt_env, provider, workdir, chat_id, file_paths,
+                                                                *self._cli_orch_roots())
             proc = await asyncio.create_subprocess_exec(
                 *run_cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=run_env,
-                cwd=workdir,
+                cwd=run_dir,
                 start_new_session=True,
                 limit=CLI_LINE_LIMIT,
             )

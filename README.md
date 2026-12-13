@@ -103,7 +103,9 @@ Python-зависимости Heroku поставит сам при загруз
 - **Файлы с сервера** - только после кнопки подтверждения, даже в YOLO; в форме видно, что, куда и чем грозит.
 - **eval моста выключен по умолчанию** (`.gcfg` → «eval в мосте»). Включённый - **в отдельном
   процессе**, читает сразу, а первое изменение в Telegram (отправить, изменить, удалить, нажать кнопку, открыть ссылку)
-  идёт по кнопке с кодом, даже в YOLO; без Landlock в ядре кнопка до запуска, как раньше. В нём нет сессии Telegram, ключей и объектов бота; ядро Linux (Landlock) не пускает его в папку Heroku,
+  идёт по кнопке с кодом; без Landlock в ядре кнопка до запуска, как раньше. Исключение - YOLO (у agy он включён по
+  умолчанию): до 5 простых изменений за запуск идут без карточки (обычное сообщение или ответ в любой открытый чат,
+  правка, реакция, «прочитано»). В нём нет сессии Telegram, ключей и объектов бота; ядро Linux (Landlock) не пускает его в папку Heroku,
   `~/.ssh` и входы CLI, запрещает сеть и сигналы боту; shell и нативный код закрыты. Telegram он использует через бота,
   а бот отказывает во входе и настройках безопасности аккаунта, платежах (звёзды, подарки, TON-кошелёк), входе в
   мини-приложения, токенах ваших ботов, чтении кодов входа (777000), отложенных
@@ -114,6 +116,9 @@ Python-зависимости Heroku поставит сам при загруз
   если ключ пришёл из чужого сообщения или код собрал его по кусочкам. Смотрится и содержимое отправляемых
   файлов, и аргументы своих инструментов, и пересылаемые сообщения, и текст уже без разметки и %-кодов. Каждой модели в системный промпт добавлена
   неотключаемая директива про ключи и сессию.
+- **Скрипты в мосте (урезанный eval)** включены по умолчанию (`.gcfg` → «Скрипты в мосте»): модель пишет короткий
+  скрипт без импортов, файлов и сети, а каждое его обращение к Telegram - обычное действие моста с теми же проверками
+  и кнопками.
 - **Критичные действия - всегда по кнопке, даже в YOLO:** права админа, юзернеймы, приватность, срок самоудаления
   аккаунта, удаление чатов и истории, выход из чата; всё, что адресовано @BotFather и крипто-кошелькам. Своего
   инлайн-бота Heroku (его кнопки - твои подтверждения, настройки и терминал) модель не трогает вообще, eval тоже.
@@ -322,8 +327,9 @@ On a ~700 MB server prefer an API provider (key) over a CLI agent.
 - **Server files** - only after a confirmation button, even with YOLO; the form shows what, where and the risk.
 - **The bridge's eval is off by default** (`.gcfg` → «eval в мосте»). When on - **in a
   separate process**: it reads at once, and the first change in Telegram (send, edit, delete, press a button, open a
-  link) asks with a button that shows the code, even in YOLO; without Landlock in the kernel the button comes before
-  the run, as before. It has no Telegram session, keys or bot objects; the Linux kernel (Landlock) keeps it out of the
+  link) asks with a button that shows the code; without Landlock in the kernel the button comes before the run, as
+  before. The exception is YOLO (on by default for agy): up to 5 simple changes per run need no card (a plain message
+  or reply to any open chat, an edit, a reaction, "mark as read"). It has no Telegram session, keys or bot objects; the Linux kernel (Landlock) keeps it out of the
   Heroku folder, `~/.ssh` and CLI logins and forbids network and signals to the bot; shell and native code are closed.
   It reaches Telegram through the bot, which refuses logins and account-security settings, payments (Stars, gifts,
   the TON wallet), mini-app logins, your bots' tokens, reading login
@@ -334,6 +340,9 @@ On a ~700 MB server prefer an API provider (key) over a CLI agent.
   nor through eval, nor inside an address or a query on the web, even if the key came from someone else's message or
   the code built it from pieces. The contents of files being sent, the arguments of custom tools, forwarded messages
   and the text with markup and %-escapes undone are checked as well. Every model gets a fixed directive about keys and the session in its system prompt.
+- **Bridge scripts (a cut-down eval)** are on by default (`.gcfg` → «Скрипты в мосте»): the model writes a short script
+  with no imports, files or network, and every Telegram call in it is an ordinary bridge action with the same checks
+  and buttons.
 - **Critical actions always need the button, even with YOLO:** admin rights, usernames, privacy, the account's
   self-destruct period, deleting chats and history, leaving a chat; anything addressed to @BotFather or crypto
   wallets. The model never touches your Heroku inline bot (its buttons are your confirmations, settings and

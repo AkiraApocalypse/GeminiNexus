@@ -445,6 +445,7 @@ class NexusCliSubsPool:
         self.home_dir = os.path.abspath(home_dir or os.path.expanduser("~"))
         self.registry_path = os.path.join(self.pool_dir, "pool.json")
         self._server_hints: Dict[str, str] = {}
+        self._renew_tried: Dict[str, float] = {}
         os.makedirs(self.pool_dir, exist_ok=True)
         for p in self.PROVIDERS:
             os.makedirs(os.path.join(self.pool_dir, p), exist_ok=True)
@@ -485,6 +486,8 @@ class NexusCliSubsPool:
             with contextlib.suppress(TypeError, ValueError):
                 bucket["rr_index"] = int(pb.get("rr_index") or 0)
             bucket["active_id"] = str(pb.get("active_id") or "")
+            if pb.get("token_renewal_off"):
+                bucket["token_renewal_off"] = True
             if isinstance(pb.get("accounts"), dict):
                 bucket["accounts"] = pb["accounts"]
             if isinstance(pb.get("ignored_server_ids"), list):
@@ -1290,6 +1293,107 @@ class NexusCliSubsPool:
             )
         return f"⏳ {title}: все {noun} на паузе по лимиту (ближайший {soonest.label} через {wait_txt})."
 
+    def _cli_env(self, acc: CliSubAccount, proxy: str) -> dict:
+        env = os.environ.copy()
+        env["NO_COLOR"] = "1"
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
+            env.pop(k, None)
+        if proxy:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env[k] = proxy
+        return self.prepare_env(acc, env)
+
+    _RENEW_MARGIN = 240.0
+    _RENEW_PAUSE = 900.0
+
+    def get_claude_renewal(self) -> bool:
+        return not self._load_registry()["claude"].get("token_renewal_off")
+
+    def set_claude_renewal(self, value: Optional[bool] = None) -> bool:
+        reg = self._load_registry()
+        new = bool(reg["claude"].get("token_renewal_off")) if value is None else bool(value)
+        reg["claude"]["token_renewal_off"] = not new
+        self._save_registry(reg)
+        return new
+
+    def _claude_oauth(self, acc: CliSubAccount) -> Optional[dict]:
+        root = self.home_dir if (acc.server_linked and acc.auth_kind == "oauth") else acc.profile_dir
+        try:
+            oauth = _read_json_file(os.path.join(root, ".claude", ".credentials.json"))["claudeAiOauth"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return oauth if isinstance(oauth, dict) else None
+
+    def claude_token_left(self, acc: CliSubAccount) -> Optional[float]:
+        oauth = self._claude_oauth(acc)
+        if not oauth or not oauth.get("refreshToken"):
+            return None
+        try:
+            return float(oauth.get("expiresAt") or 0.0) / 1000.0 - time.time()
+        except (TypeError, ValueError):
+            return None
+
+    def claim_claude_renewal(self) -> str:
+        if not self.get_claude_renewal():
+            return ""
+        for synced in (False, True):
+            if synced:
+                self.sync_server_claude()
+            acc = self.resolve_account_identifier("claude", "")
+            if not acc or not acc.enabled or not acc.logged_in or acc.auth_kind != "oauth":
+                return ""
+            left = self.claude_token_left(acc)
+            if left is None or left > self._RENEW_MARGIN:
+                return ""
+            if time.time() - self._renew_tried.get(acc.id, 0.0) < self._RENEW_PAUSE:
+                return ""
+        self._renew_tried[acc.id] = time.time()
+        return acc.id
+
+    def retry_claude_renewal_soon(self, acc_id: str) -> None:
+        acc = self.resolve_account_identifier("claude", acc_id)
+        if acc and (self.claude_token_left(acc) or 0.0) > 0:
+            self._renew_tried.pop(acc_id, None)
+
+    async def renew_claude_token(
+        self, acc_id: str, *, claude_bin: str = "claude", proxy: str = "", timeout: float = 60
+    ) -> Tuple[bool, str]:
+        acc = self.resolve_account_identifier("claude", acc_id)
+        if not acc:
+            return False, "аккаунт не найден"
+        chosen = self.resolve_account_identifier("claude", "")
+        if not (self.get_claude_renewal() and chosen and chosen.id == acc.id
+                and acc.enabled and acc.logged_in and acc.auth_kind == "oauth"):
+            return False, "выбор изменился, токен не трогаю"
+        proc = await asyncio.create_subprocess_exec(
+            claude_bin, "auth", "status", "--json",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=self._cli_env(acc, proxy),
+            cwd=self.home_dir if acc.server_linked else acc.profile_dir,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        left = self.claude_token_left(acc)
+        if left is not None and left > self._RENEW_MARGIN:
+            if acc.server_linked:
+                self.sync_server_claude()
+            return True, "токен обновлён"
+        oauth = self._claude_oauth(acc)
+        if oauth is not None and not oauth.get("refreshToken"):
+            reg = self._load_registry()
+            info = reg["claude"]["accounts"].get(acc.id)
+            if isinstance(info, dict):
+                info["logged_in"] = False
+                info["last_error"] = "вход отклонён сервером"
+                self._save_registry(reg)
+            return False, "вход отклонён - войдите в claude заново"
+        return False, "токен не обновился, повторю позже"
+
     def prepare_env(self, acc: CliSubAccount, base_env: Optional[dict] = None) -> dict:
         env = dict(base_env or os.environ)
         if acc.provider == "claude":
@@ -1502,12 +1606,7 @@ class NexusCliSubsPool:
         if not acc:
             raise RuntimeError(self.describe_unavailable_reason(prov))
 
-        env = os.environ.copy()
-        env["NO_COLOR"] = "1"
-        if proxy:
-            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                env[k] = proxy
-        env = self.prepare_env(acc, env)
+        env = self._cli_env(acc, proxy)
 
         note_parts = []
         info = self._load_registry()[prov]["accounts"].get(acc.id, {})
@@ -1562,7 +1661,10 @@ class NexusCliSubsPool:
             if os.path.isfile(creds_file):
                 with contextlib.suppress(Exception):
                     c_data = _read_json_file(creds_file)
-                    access_tok = str((c_data.get("claudeAiOauth") or {}).get("accessToken") or "").strip()
+                    oauth = c_data.get("claudeAiOauth") or {}
+                    access_tok = str(oauth.get("accessToken") or "").strip()
+                    if "claudeAiOauth" in c_data and not (access_tok or oauth.get("refreshToken")):
+                        logged_in = info["logged_in"] = False
 
             usage_ok = False
             if access_tok:

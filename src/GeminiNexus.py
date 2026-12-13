@@ -23,9 +23,9 @@
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 1)
+__version__ = (1, 1, 5)
 
-# meta banner: https://files.catbox.moe/wiad8s.mp4
+# meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
 
 #  .------. .------. .------. .------. .------. .------.
@@ -123,6 +123,7 @@ try:
     from gnx.bridge import web as gnx_part_bridge_web
     from gnx.cli import agy as gnx_part_cli_agy
     from gnx.cli import auth as gnx_part_cli_auth
+    from gnx.cli import cage as gnx_part_cli_cage
     from gnx.cli import claude_codex as gnx_part_cli_claude_codex
     from gnx.cli import isolation as gnx_part_cli_isolation
     from gnx.cli import models as gnx_part_cli_models
@@ -306,6 +307,7 @@ class GeminiNexus(
     gnx_part_bridge_web.BridgeWebMixin,
     gnx_part_cli_agy.CliAgyMixin,
     gnx_part_cli_auth.CliAuthMixin,
+    gnx_part_cli_cage.CliCageMixin,
     gnx_part_cli_claude_codex.CliClaudeCodexMixin,
     gnx_part_cli_isolation.CliIsolationMixin,
     gnx_part_cli_models.CliModelsMixin,
@@ -354,7 +356,7 @@ class GeminiNexus(
     loader.Module,
 ):
     "GeminiNexus - MULTIMODAL AI INTEGRATION SYSTEM (GNX-Core v1.0). Unified AI, Persistent Memory, Telegram Native MCP Bridge."
-    BANNER_URL = "https://files.catbox.moe/wiad8s.mp4"
+    BANNER_URL = "https://files.catbox.moe/kv80i7.mp4"
     strings = {
         "name": "GeminiNexus",
         "codex_tg_action_disabled": "<tg-emoji emoji-id=5938215362473496448>🚫</tg-emoji> <b>Telegram bridge выключен.</b>",
@@ -1352,6 +1354,14 @@ class GeminiNexus(
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue(
+                    "cli_cage", False,
+                    "Клетка для CLI-агентов (Claude Code, Codex, OpenCode, Copilot, Qwen): та же песочница, что у agy. "
+                    "Домашняя папка скрыта, система только для чтения, /run пуст. Агент видит свою рабочую папку "
+                    "(не папку бота), свой вход и файлы моста. Строже Landlock; после включения сделайте один "
+                    "запрос на каждый CLI.",
+                    validator=loader.validators.Boolean(),
+                ),
+                loader.ConfigValue(
                     "cli_yolo", ["agy"],
                     "CLI с авто-подтверждением действий (yolo: --dangerously-skip-permissions / --full-auto).",
                     validator=_gnx_multichoice(_GNX_CLI_NAMES),
@@ -1543,6 +1553,12 @@ class GeminiNexus(
                     "bridge_eval", False,
                     "Разрешить модели eval (Python внутри бота) в мосте. По умолчанию выкл: eval работает с правами бота. "
                     "Даже включённый - в песочнице (без сессии, ключей, shell): читает сразу, первое изменение в Telegram - по кнопке.",
+                    validator=loader.validators.Boolean(),
+                ),
+                loader.ConfigValue(
+                    "bridge_script", True,
+                    "Разрешить модели скрипты в мосте (session.script.run): урезанный eval без файлов, импортов и сети, "
+                    "только вызовы обычных действий моста с их проверками и кнопками. Linux/WSL.",
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full.", validator=loader.validators.Choice(["lookup", "send", "manage", "full"])),
@@ -1909,7 +1925,7 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             self._import_legacy_gemini_db()
         if hasattr(self, "__source__") and self.__source__:
-            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/wiad8s.mp4")
+            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
             if "# meta banner:" not in self.__source__:
                 self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
             else:
@@ -2115,6 +2131,8 @@ class GeminiNexus(
             self._legacy_db_cleanup_task = asyncio.create_task(self._cleanup_legacy_gemini_db_later())
         with contextlib.suppress(Exception):
             self._heap_trim_task = asyncio.create_task(self._heap_trim_loop())
+        with contextlib.suppress(Exception):
+            self._claude_token_task = asyncio.create_task(self._claude_token_loop())
 
     _WELCOME_DB_KEY = "welcome_v1"
     _WELCOME_TRIES_KEY = "welcome_tries"
@@ -2210,7 +2228,7 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             if self._history_writer_task:
                 self._history_writer_task.cancel()
-        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task"):
+        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task", "_claude_token_task"):
             with contextlib.suppress(Exception):
                 bg_task = getattr(self, task_attr, None)
                 if bg_task and not bg_task.done():
@@ -2354,7 +2372,7 @@ class GeminiNexus(
     async def ginfo(self, message: Message):
         """О модуле: возможности и основные команды."""
         ver = ".".join(map(str, __version__)) if isinstance(__version__, (list, tuple)) else str(__version__)
-        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/wiad8s.mp4")
+        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
         prefix = utils.escape_html(self.get_prefix())
 
         def c(cmd: str) -> str:

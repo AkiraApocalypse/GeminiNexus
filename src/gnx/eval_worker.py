@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -119,26 +120,29 @@ _CRITICAL_NAMES = {
     "AddUsernameRequest", "RemoveUsernameRequest",
     "DeleteChannelRequest", "DeleteChatRequest", "DeleteHistoryRequest", "LeaveChannelRequest",
 }
-CALLBACK_NAMES = {"GetBotCallbackAnswerRequest", "SendBotRequestedPeerRequest"}
+CALLBACK_NAMES = {"GetBotCallbackAnswerRequest", "SendBotRequestedPeerRequest", "GetBotWidgetQueryAnswerRequest"}
 _SERVICE_PEER_TYPES = {"InputPeerUser", "InputUser", "PeerUser", "InputPeerUserFromMessage", "InputUserFromMessage"}
 _CHANNEL_PEER_TYPES = {"InputPeerChannel", "InputChannel", "PeerChannel", "InputPeerChannelFromMessage",
                        "InputChannelFromMessage"}
+_CHAT_PEER_TYPES = {"InputPeerChat", "PeerChat"}
 
 
-def _walk(obj, visit, depth: int = 0, budget: Optional[list] = None):
+def _walk(obj, visit, depth: int = 0, budget: Optional[list] = None, deepest: int = 16, cut: Optional[list] = None):
     if budget is None:
         budget = [50000]
     budget[0] -= 1
-    if depth > 16 or budget[0] < 0:
+    if depth > deepest or budget[0] < 0:
+        if cut is not None and not cut:
+            cut.append(True)
         return
     visit(obj)
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            _walk(item, visit, depth + 1, budget)
+            _walk(item, visit, depth + 1, budget, deepest, cut)
     elif isinstance(obj, _tlobject_cls()):
         for key, val in list(vars(obj).items()):
             if not key.startswith("_"):
-                _walk(val, visit, depth + 1, budget)
+                _walk(val, visit, depth + 1, budget, deepest, cut)
 
 
 def _secret_in(value, known: Iterable[str]) -> bool:
@@ -164,6 +168,9 @@ def command_text_denied(request, prefixes: Iterable[str], is_command: Optional[C
         return f"{name}: scheduled forwards/inline results are not allowed from eval (they could carry a command)"
     if not (prefixes or is_command) or not (deferred or name == "EditMessageRequest"):
         return ""
+    if getattr(request, "rich_message", None) is not None:
+        return (f"{name}: a rich message can't be edited in or scheduled from eval (its text can't be checked for "
+                "userbot commands) - send it as a new message")
     texts = [getattr(request, "message", None)]
     for item in getattr(request, "multi_media", None) or []:
         texts.append(getattr(item, "message", None))
@@ -179,9 +186,32 @@ def command_text_denied(request, prefixes: Iterable[str], is_command: Optional[C
     return ""
 
 
+async def as_sent(client, request):
+    from herokutl import utils
+    from herokutl.tl.tlobject import TLRequest
+
+    if isinstance(request, TLRequest):
+        await request.resolve(client, utils)
+    return request
+
+
+def answer_options(kw: dict) -> dict:
+    out = {}
+    reply_to = kw.get("reply_to")
+    if not isinstance(reply_to, int):
+        reply_to = getattr(reply_to, "id", None)
+    if isinstance(reply_to, int) and not isinstance(reply_to, bool):
+        out["reply_to"] = reply_to
+    if "parse_mode" in kw and (kw["parse_mode"] is None or isinstance(kw["parse_mode"], str)):
+        out["parse_mode"] = kw["parse_mode"]
+    if isinstance(kw.get("link_preview"), bool):
+        out["link_preview"] = kw["link_preview"]
+    return out
+
+
 def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefixes: Iterable[str] = (),
                    is_command: Optional[Callable[[str], bool]] = None, blocked_peers: Optional[dict] = None,
-                   secret_shape: Optional[Callable[[object], bool]] = None, after: bytes = b"") -> str:
+                   secret_shape: Optional[Callable[[object], bool]] = None, after: bytes = b"", self_id: int = 0) -> str:
     from herokutl.tl.tlobject import TLRequest
 
     if not isinstance(request, TLRequest):
@@ -216,8 +246,12 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
             return
         kind = type(node).__name__
         uid = getattr(node, "user_id", None) if kind in _SERVICE_PEER_TYPES else None
+        if kind in ("InputPeerSelf", "InputUserSelf"):
+            uid = self_id or None
         if uid is None and kind in _CHANNEL_PEER_TYPES:
             uid = getattr(node, "channel_id", None)
+        if uid is None and (kind in _CHAT_PEER_TYPES or kind.endswith("Request")):
+            uid = getattr(node, "chat_id", None)
         if uid == SERVICE_USER_ID and kind in _SERVICE_PEER_TYPES:
             found.append("Telegram service notifications (login codes) are off-limits for eval")
         elif uid is not None and blocked_peers and uid in blocked_peers:
@@ -228,7 +262,10 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
             found.append("the request carries something shaped like an API key, token or session - keys never "
                          "leave through eval, not sent")
 
-    _walk(request, visit)
+    cut: list = []
+    _walk(request, visit, cut=cut)
+    if not found and cut:
+        found.append("the request is too large or too deeply nested to be checked - not sent")
     if not found and (carry or after) and (known or secret_shape is not None):
         data = getattr(request, "bytes", None)
         if isinstance(data, (bytes, bytearray)):
@@ -246,7 +283,10 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
 
 _READ_NAME = re.compile(r"^(Get|Search|Resolve|Check)(?![a-z])")
 _LOOKS_LIKE_READ_BUT_ACTS = {"GetBotCallbackAnswerRequest", "GetInlineBotResultsRequest", "GetWebPageRequest",
-                             "GetWebPagePreviewRequest"}
+                             "GetWebPagePreviewRequest",
+                             "GetBotWidgetQueryAnswerRequest",
+                             "GetLocatedRequest",
+                             "GetGroupCallStreamRtmpUrlRequest"}
 _READS_WITHOUT_THE_NAME = {"TranslateTextRequest"}
 _STAGING = {"SaveFilePartRequest", "SaveBigFilePartRequest"}
 
@@ -281,9 +321,59 @@ def request_changes_things(request) -> bool:
     return not _READ_NAME.match(base)
 
 
+YOLO_FREE_WRITES = 5
+_SIMPLE = {
+    "messages.SendReactionRequest", "messages.ReadHistoryRequest", "channels.ReadHistoryRequest",
+    "messages.ReadMentionsRequest", "messages.ReadReactionsRequest", "messages.ReadDiscussionRequest",
+}
+_SIMPLE_UNLESS = {
+    "messages.SendMessageRequest": ("schedule_date", "schedule_repeat_period", "send_as", "quick_reply_shortcut",
+                                    "reply_markup", "suggested_post", "rich_message", "clear_draft",
+                                    "allow_paid_stars", "allow_paid_floodskip"),
+    "messages.EditMessageRequest": ("schedule_date", "schedule_repeat_period", "quick_reply_shortcut_id",
+                                    "reply_markup", "media", "rich_message"),
+}
+_PLAIN_TYPING = {
+    "SendMessageTypingAction", "SendMessageCancelAction", "SendMessageChooseStickerAction",
+    "SendMessageRecordAudioAction", "SendMessageRecordVideoAction", "SendMessageRecordRoundAction",
+    "SendMessageUploadAudioAction", "SendMessageUploadVideoAction", "SendMessageUploadRoundAction",
+    "SendMessageUploadPhotoAction", "SendMessageUploadDocumentAction",
+}
+
+
+def simple_change_cost(request) -> Optional[int]:
+    name = f"{type(request).__module__.rsplit('.', 1)[-1]}.{type(request).__name__}"
+    if name == "messages.SetTypingRequest":
+        return 0 if type(getattr(request, "action", None)).__name__ in _PLAIN_TYPING else None
+    if name in _SIMPLE:
+        return 1
+    extras = _SIMPLE_UNLESS.get(name)
+    if extras is None or any(getattr(request, field, None) for field in extras):
+        return None
+    reply_to = getattr(request, "reply_to", None)
+    if reply_to is not None and (type(reply_to).__name__ != "InputReplyToMessage"
+                                 or getattr(reply_to, "reply_to_peer_id", None)
+                                 or getattr(reply_to, "monoforum_peer_id", None)):
+        return None
+    return 1
+
+
 def _short(value, limit: int = 300) -> str:
     text = " ".join(str(value or "").split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def target_of(request):
+    for name in ("peer", "to_peer", "channel", "user_id", "bot"):
+        value = getattr(request, name, None)
+        if value is not None:
+            return value
+    chat_id = getattr(request, "chat_id", None)
+    if isinstance(chat_id, int):
+        from herokutl.tl import types
+
+        return types.PeerChat(chat_id)
+    return None
 
 
 def describe_change(request, target: str = "") -> str:
@@ -324,18 +414,25 @@ async def callback_target_denied(client, request, blocked_peers: Optional[dict])
         message = None
     if message is None:
         return "the message with this button could not be checked - not pressed from eval"
+    from herokutl.utils import resolve_id
+
     for uid in (getattr(message, "via_bot_id", None), getattr(message, "sender_id", None)):
+        if isinstance(uid, int) and uid < 0:
+            uid = resolve_id(uid)[0]
         if uid in blocked_peers:
             return blocked_peers[uid]
     return ""
 
 
 def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int] = ()):
+    from herokutl.tl import types
+
     known = sorted({k for k in known if k}, key=len, reverse=True)
     hidden = set(hidden_peers or ())
 
     def hidden_peer(peer) -> bool:
-        return bool(hidden) and type(peer).__name__ == "PeerChannel" and getattr(peer, "channel_id", None) in hidden
+        field = {"PeerChannel": "channel_id", "PeerChat": "chat_id", "PeerUser": "user_id"}.get(type(peer).__name__)
+        return bool(hidden) and field is not None and getattr(peer, field, None) in hidden
 
     def visit(node):
         if hasattr(node, "message") and hasattr(node, "peer_id"):
@@ -346,7 +443,15 @@ def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int]
                     node.media = None
                     node.entities = None
                     node.reply_markup = None
+                    for field in ("rich_message", "reply_to", "fwd_from"):
+                        if getattr(node, field, None) is not None:
+                            setattr(node, field, None)
+                    if getattr(node, "action", None) is not None:
+                        node.action = types.MessageActionEmpty()
                 return
+        peer = getattr(node, "peer", None)
+        if getattr(node, "draft", None) is not None and (hidden_peer(peer) or _is_service_peer(peer)):
+            node.draft = types.DraftMessageEmpty()
         if known and isinstance(node, (list,)):
             for i, item in enumerate(node):
                 if isinstance(item, str) and any(k in item for k in known):
@@ -356,8 +461,11 @@ def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int]
                 if not key.startswith("_") and isinstance(val, str) and any(k in val for k in known):
                     with contextlib.suppress(Exception):
                         setattr(node, key, scrub_known(val, known))
+                elif not key.startswith("_") and isinstance(val, (bytes, bytearray)) and _secret_in(val, known):
+                    with contextlib.suppress(Exception):
+                        setattr(node, key, scrub_known_bytes(bytes(val), known))
 
-    _walk(result, visit)
+    _walk(result, visit, budget=[5_000_000], deepest=64)
     return result
 
 
@@ -396,6 +504,13 @@ class DownloadBudget:
             raise Denied(f"eval downloaded {self.used // (1024 * 1024)} MB already: the limit is "
                          f"{self.total // (1024 * 1024)} MB per run")
         self.used += size
+
+    def settle(self, planned: int, real: int) -> None:
+        planned, real = int(planned or 0), int(real or 0)
+        if real > self.each:
+            raise Denied(f"the file is {real // (1024 * 1024)} MB: eval downloads files up to {self.each // (1024 * 1024)} MB")
+        if real > planned:
+            self.take(real - planned)
 
 
 class Clock:
@@ -437,15 +552,29 @@ class Clock:
                     await task
 
 
+OWNER_CLOCK: contextvars.ContextVar = contextvars.ContextVar("gnx_owner_clock", default=None)
+
+
+def owner_wait():
+    clock = OWNER_CLOCK.get()
+    return clock.paused() if clock is not None else contextlib.nullcontext()
+
+
 class WriteGate:
 
-    def __init__(self, ask: Callable[[str], Awaitable[bool]], clock: Optional[Clock] = None):
+    def __init__(self, ask: Callable[[str, int], Awaitable[bool]], clock: Optional[Clock] = None, free: int = 0):
         self._ask = ask
         self._clock = clock
         self._lock = asyncio.Lock()
         self.allowed: Optional[bool] = None
+        self.free = free
+        self.used = 0
 
-    async def require(self, what: str) -> None:
+    async def require(self, what: str, cost: Optional[int] = None) -> None:
+        if (self.allowed is None and self.free and cost is not None and not self._lock.locked()
+                and self.used + cost <= self.free):
+            self.used += cost
+            return
         if self.allowed is None:
             async with self._lock:
                 if self.allowed is None:
@@ -457,7 +586,7 @@ class WriteGate:
     async def _decide(self, what: str) -> bool:
         with (self._clock.paused() if self._clock is not None else contextlib.nullcontext()):
             try:
-                return bool(await self._ask(what))
+                return bool(await self._ask(what, self.used))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -671,6 +800,76 @@ class Rpc:
         return dec(msg.get("res"))
 
 
+def install_seccomp():
+    import ctypes
+    import platform
+    import struct
+    machine = platform.machine()
+    if machine != "x86_64":
+        return "machine " + machine + " is not covered"
+    denied = (59, 322, 57, 58, 41,
+              101, 310, 311,
+              175, 313, 176, 246, 320, 169,
+              165, 166, 155, 161, 308, 272,
+              321, 298, 323, 167, 168,
+              425, 428, 429, 430, 431, 432, 433, 442,
+              434, 438, 312, 440)
+    clone, clone3, clone_thread = 56, 435, 0x10000
+    prog, labels = [], {}
+
+    def op(code, k=0, jt=0, jf=0):
+        prog.append([code, jt, jf, k])
+
+    op(0x20, 4)
+    op(0x15, 0xC000003E, 0, "kill")
+    op(0x20, 0)
+    op(0x45, 0x40000000, "deny", 0)
+    for nr in denied:
+        op(0x15, nr, "deny", 0)
+    op(0x15, clone, "clone", 0)
+    op(0x15, clone3, "enosys", 0)
+    op(0x06, 0x7FFF0000)
+    labels["clone"] = len(prog)
+    op(0x20, 16)
+    op(0x45, clone_thread, "allow", "deny")
+    labels["deny"] = len(prog)
+    op(0x06, 0x00050000 | 1)
+    labels["enosys"] = len(prog)
+    op(0x06, 0x00050000 | 38)
+    labels["kill"] = len(prog)
+    op(0x06, 0x80000000)
+    labels["allow"] = len(prog)
+    op(0x06, 0x7FFF0000)
+    raw = b""
+    for i, (code, jt, jf, k) in enumerate(prog):
+        jt = labels[jt] - i - 1 if isinstance(jt, str) else jt
+        jf = labels[jf] - i - 1 if isinstance(jf, str) else jf
+        raw += struct.pack("<HBBI", code, jt, jf, k)
+    libc = ctypes.CDLL(None, use_errno=True)
+    note = ""
+    for cap in range(64):
+        if libc.prctl(24, cap, 0, 0, 0) != 0 and ctypes.get_errno() == 22:
+            break
+    if libc.syscall(126, ctypes.create_string_buffer(struct.pack("<Ii", 0x20080522, 0), 8), ctypes.create_string_buffer(24)) != 0:
+        note = "capabilities were kept"
+    if libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise RuntimeError("no_new_privs failed (errno " + str(ctypes.get_errno()) + ")")
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    fprog = ctypes.create_string_buffer(struct.pack("<H6xQ", len(prog), ctypes.addressof(buf)), 16)
+    rc = libc.syscall(317, 1, 1, fprog)
+    if rc != 0:
+        raise RuntimeError("the filter was refused (" + ("thread " + str(rc) + " could not take it" if rc > 0
+                                                         else "errno " + str(ctypes.get_errno())) + ")")
+    return note
+
+
+def require_seccomp():
+    try:
+        install_seccomp()
+    except Exception as exc:
+        raise SystemExit("eval worker: the kernel filter was refused (" + str(exc) + "), eval does not run without it")
+
+
 def install_hook(start):
     name_re = re.compile(start.get("secret_name_re") or r"(?!)", re.I)
     dir_parts = tuple(start.get("secret_dir_parts") or ())
@@ -722,9 +921,27 @@ def install_hook(start):
                     return part.strip("/")
         return ""
 
+    def no_spawn(*_args, **_kwargs):
+        raise PermissionError("eval sandbox: starting a process is not available in eval (separate process, no network/shell)")
+
+    with contextlib.suppress(Exception):
+        import _posixsubprocess
+        import subprocess
+        _posixsubprocess.fork_exec = no_spawn
+        if hasattr(subprocess, "_fork_exec"):
+            subprocess._fork_exec = no_spawn
+    no_import = ("_posixsubprocess", "multiprocessing", "cffi", "_cffi_backend")
+    for loaded in [m for m in sys.modules if m.split(".", 1)[0] in ("cffi", "_cffi_backend")]:
+        del sys.modules[loaded]
+
     def hook(event, args):
         if event in blocked:
             raise PermissionError(f"eval sandbox: '{event}' is not available in eval (separate process, no network/shell)")
+        if event == "import":
+            name = str(args[0]) if args else ""
+            if name.split(".", 1)[0] in no_import:
+                raise PermissionError(f"eval sandbox: '{name}' is not available in eval (separate process, no network/shell)")
+            return
         positions = path_events.get(event)
         if not positions:
             return
@@ -847,6 +1064,7 @@ async def main():
     import herokutl
     from herokutl import functions, types, utils as tl_utils
     from herokutl.tl.custom import Message
+    require_seccomp()
     install_hook(start)
     rpc = Rpc(reader, writer)
     client = make_client(rpc)

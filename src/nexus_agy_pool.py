@@ -22,6 +22,7 @@ try:
 except ImportError:
     _gnx_paths = None
 from gnx import safe_fs as _safe_fs
+from gnx.providers.cli_subs_pool import _bucket_reset_ts, _fmt_reset_eta
 
 DEFAULT_SERVER_CLI_DIR = str(_gnx_paths.antigravity_cli_dir()) if _gnx_paths else os.path.expanduser("~/.gemini/antigravity-cli")
 DEFAULT_SERVER_TOKEN_FILE = str(_gnx_paths.antigravity_token_file()) if _gnx_paths else os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
@@ -29,6 +30,15 @@ DEFAULT_POOL_DIR = str(_gnx_paths.antigravity_pool_dir()) if _gnx_paths else os.
 DEFAULT_AGY_BIN = _gnx_paths.agy_bin_path() if _gnx_paths else (shutil.which("agy") or os.path.expanduser("~/.local/bin/agy"))
 
 API_KEY_PROFILE_DIRNAME = "apikey"
+
+
+def usage_bucket_view(bucket: dict) -> Tuple[float, str]:
+    pct = float(bucket.get("remaining_fraction", 0.0) or 0.0) * 100.0
+    reset_ts = _bucket_reset_ts({"resets_at": bucket.get("reset_time")})
+    if reset_ts and reset_ts <= time.time():
+        return 100.0, "↻ сброшен"
+    eta = "" if pct >= 99.5 else _fmt_reset_eta(reset_ts)
+    return pct, f"↻ {eta}" if eta else ""
 
 
 def parse_agy_models_output(text: str) -> List[str]:
@@ -431,7 +441,7 @@ class NexusAgyPool:
         self.profiles_dir = os.path.join(self.pool_dir, "profiles")
         self.registry_path = os.path.join(self.pool_dir, "pool.json")
         self.server_cli_dir = os.path.abspath(server_cli_dir)
-        self.server_token_file = os.path.abspath(server_token_file)
+        self._server_token_pinned = None if server_token_file == DEFAULT_SERVER_TOKEN_FILE else os.path.abspath(server_token_file)
         os.makedirs(self.profiles_dir, mode=0o700, exist_ok=True)
         with contextlib.suppress(Exception):
             os.chmod(self.pool_dir, 0o700)
@@ -570,7 +580,8 @@ class NexusAgyPool:
 
         self._link_server_mcp_config(profile_home)
         self._ensure_profile_identity(profile_home, profile_cli, profile_config)
-        token_path = os.path.join(profile_cli, "antigravity-oauth-token")
+        token_path = str(_gnx_paths.freshest_token_file(profile_cli)) if _gnx_paths else os.path.join(
+            profile_cli, "antigravity-oauth-token")
         return profile_home, token_path
 
     def supports_isolated_machine_id(self) -> bool:
@@ -720,8 +731,19 @@ class NexusAgyPool:
             reg["ignored_server_emails"] = [x for x in ign if x != em]
             self._save_registry(reg)
 
+    @property
+    def server_token_file(self) -> str:
+        if self._server_token_pinned:
+            return self._server_token_pinned
+        return str(_gnx_paths.antigravity_token_file()) if _gnx_paths else DEFAULT_SERVER_TOKEN_FILE
+
+    @server_token_file.setter
+    def server_token_file(self, value: str) -> None:
+        self._server_token_pinned = os.path.abspath(value) if value else None
+
     def sync_server_active_account(self, force: bool = False) -> Tuple[Optional[str], bool]:
-        token_data = self._read_token_file(self.server_token_file)
+        server_file = self.server_token_file
+        token_data = self._read_token_file(server_file)
         if not token_data:
             return None, False
         email_peek = str(token_data.get("id_token_email") or "").strip().lower()
@@ -733,7 +755,7 @@ class NexusAgyPool:
             reg_peek["ignored_server_emails"] = [x for x in ignored if x != email_peek]
             self._save_registry(reg_peek)
 
-        mtime = os.path.getmtime(self.server_token_file)
+        mtime = os.path.getmtime(server_file)
         fp = _token_fingerprint(token_data)
         email_raw = str(token_data.get("id_token_email") or "").strip().lower()
 
@@ -1438,8 +1460,8 @@ class NexusAgyPool:
             for b in g.get("buckets", []):
                 w = str(b.get("window") or "")
                 w_short = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                pct = int(round(float(b.get("remaining_fraction", 0.0) or 0.0) * 100))
-                b_strs.append(f"{w_short}: <code>{pct}%</code>")
+                pct, tail = usage_bucket_view(b)
+                b_strs.append(f"{w_short}: <code>{int(round(pct))}%</code>" + (f" {tail}" if tail else ""))
             if b_strs:
                 parts.append(f"<b>{label}</b> ({', '.join(b_strs)})")
         ts = float(usage_cache.get("ts") or 0)

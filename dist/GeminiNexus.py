@@ -21,9 +21,9 @@
 # SOFTWARE.
 
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 1)
+__version__ = (1, 1, 5)
 
-# meta banner: https://files.catbox.moe/wiad8s.mp4
+# meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
 
 #  .------. .------. .------. .------. .------. .------.
@@ -1101,6 +1101,9 @@ EOF
 while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" rw "$id"; done <<EOF
 ${GNX_SB_RW:-}
 EOF
+while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" ro "$id"; done <<EOF
+${GNX_SB_ROLATE:-}
+EOF
 while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" rw "$id"; done <<EOF
 ${GNX_SB_SOCK:-}
 EOF
@@ -1154,7 +1157,7 @@ done < /proc/self/mounts
 py=$GNX_SB_PY
 ports=$GNX_SB_PORTS
 netlock=$GNX_SB_NETLOCK
-unset GNX_SB_RO GNX_SB_RW GNX_SB_SOCK GNX_SB_HOME GNX_SB_HIDE GNX_SB_PY GNX_SB_PORTS GNX_SB_NETLOCK
+unset GNX_SB_RO GNX_SB_RW GNX_SB_ROLATE GNX_SB_SOCK GNX_SB_HOME GNX_SB_HIDE GNX_SB_PY GNX_SB_PORTS GNX_SB_NETLOCK
 exec unshare --user --map-root-user --mount "$py" -I -c "$netlock" "$ports" "$@"
 '''
 
@@ -1238,17 +1241,32 @@ def _pinned_lines(paths: Iterable[str], roots: Optional[List[str]] = None) -> st
     return "\n".join(f"{p}\t{pid}" for p, pid in out.items())
 
 
+def _resolver_target(path: str = "/etc/resolv.conf", run: str = "/run") -> str:
+    try:
+        if not os.path.islink(path):
+            return ""
+        real = os.path.realpath(path)
+        return real if os.path.isfile(real) and _inside(real, os.path.realpath(run)) else ""
+    except OSError:
+        return ""
+
+
 def wrap(cmd: List[str], env: dict, *, home: str = "", keep_ro: Iterable[str] = (), keep_rw: Iterable[str] = (),
          hide: Iterable[str] = (), sockets: Iterable[str] = (), tcp_ports: Iterable[int] = DEFAULT_TCP_PORTS,
-         python: str = "", rw_roots: Optional[Iterable[str]] = None) -> Tuple[List[str], dict]:
+         python: str = "", rw_roots: Optional[Iterable[str]] = None,
+         keep_ro_late: Iterable[str] = ()) -> Tuple[List[str], dict]:
     unshare = shutil.which("unshare") or "unshare"
     python = python or shutil.which("python3") or "/usr/bin/python3"
     keep_ro = [*list(keep_ro or ()), python, os.path.realpath(python)]
+    resolver = _resolver_target()
+    if resolver:
+        keep_ro.append(resolver)
     new_env = dict(env or {})
     new_env.update({
         "GNX_SB_HOME": str(home or ""),
         "GNX_SB_RO": _pinned_lines(keep_ro),
         "GNX_SB_RW": _pinned_lines(keep_rw, None if rw_roots is None else [str(r) for r in rw_roots if r]),
+        "GNX_SB_ROLATE": _pinned_lines(keep_ro_late),
         "GNX_SB_SOCK": _pinned_lines(sockets),
         "GNX_SB_HIDE": _lines(hide),
         "GNX_SB_PY": python,
@@ -1289,12 +1307,488 @@ def probe_error() -> str:
 def known() -> Optional[bool]:
     return _probe_result
 """)
+    _bundle['gnx.eval_lite'] = (False, r"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from typing import Awaitable, Callable, Optional
+
+from . import eval_worker as W
+
+MAX_CODE = 12000
+TRACE_CAP = 300
+TEXT_CAP = 6000
+DATA_CAP = 600_000
+ARGS_CAP = 200_000
+
+BLOCKED_ACTIONS = frozenset({
+    "telegram_script", "telegram_eval", "telegram_smart_flow", "telegram_agent_context_clear",
+    "telegram_agent_context_prune", "telegram_agent_session_new", "telegram_agent_session_use",
+    "session.script.run", "session.command.eval", "session.flow.run",
+})
+
+LITE_CORE_SRC = r'''
+import ast
+
+MAX_SOURCE = 12000
+MAX_DEPTH = 90
+
+
+class ScriptError(Exception):
+    pass
+
+
+EXCEPTIONS = ("Exception ValueError TypeError KeyError IndexError RuntimeError StopIteration ArithmeticError "
+              "ZeroDivisionError OverflowError AttributeError LookupError PermissionError").split()
+BUILTIN_NAMES = frozenset(("abs all any bool chr dict divmod enumerate filter float frozenset int isinstance iter len "
+                           "list map max min next ord pow print range repr reversed round set slice sorted str sum "
+                           "tuple zip").split() + EXCEPTIONS)
+GLOBAL_NAMES = frozenset("tg chat_id re json math datetime timedelta timezone Counter defaultdict".split())
+
+ATTRS = frozenset((
+    "capitalize casefold center count endswith expandtabs find index isalnum isalpha isascii isdecimal isdigit "
+    "isidentifier islower isnumeric isprintable isspace istitle isupper join ljust lower lstrip maketrans partition "
+    "removeprefix removesuffix replace rfind rindex rjust rpartition rsplit rstrip split splitlines startswith strip "
+    "swapcase title translate upper zfill "
+    "append clear copy extend insert pop remove reverse sort fromkeys get items keys popitem setdefault update values "
+    "add difference difference_update discard intersection intersection_update isdisjoint issubset issuperset "
+    "symmetric_difference symmetric_difference_update union is_integer bit_length "
+    "fromtimestamp fromisoformat strptime now utc isoformat strftime timestamp year month day hour minute second "
+    "microsecond weekday isoweekday date time astimezone total_seconds days seconds "
+    "compile match search fullmatch findall finditer sub subn escape IGNORECASE I MULTILINE M DOTALL S VERBOSE X "
+    "ASCII A group groups groupdict start end span lastindex lastgroup pattern flags loads dumps "
+    "ceil floor sqrt log log2 log10 exp sin cos tan atan atan2 hypot fabs fsum gcd lcm isfinite isnan isinf trunc pi e "
+    "tau inf nan most_common elements subtract total"
+).split())
+
+ALLOWED = frozenset((
+    "Module Expr Assign AugAssign AnnAssign For While If Return Break Continue Pass Raise Try ExceptHandler Assert "
+    "Delete FunctionDef Lambda arguments arg keyword BoolOp NamedExpr BinOp UnaryOp IfExp Dict Set ListComp SetComp "
+    "DictComp GeneratorExp comprehension Compare Call FormattedValue JoinedStr Constant Attribute Subscript Starred "
+    "Name List Tuple Slice Load Store Del And Or Add Sub Mult Div FloorDiv Mod Pow LShift RShift BitOr BitXor BitAnd "
+    "Invert Not UAdd USub Eq NotEq Lt LtE Gt GtE Is IsNot In NotIn"
+).split())
+
+HINTS = {
+    "Import": "import is not available: re, json, math, datetime, timedelta, timezone, Counter and defaultdict are "
+              "already there, Telegram is tg('<action>', ...)",
+    "ImportFrom": "import is not available: re, json, math, datetime, timedelta, timezone, Counter and defaultdict are "
+                  "already there, Telegram is tg('<action>', ...)",
+    "ClassDef": "class is not available: use dicts and functions",
+    "With": "with is not available: a script has no files and no network",
+    "AsyncWith": "async is not available: tg(...) is an ordinary call that waits for its answer",
+    "AsyncFor": "async is not available: tg(...) is an ordinary call that waits for its answer",
+    "AsyncFunctionDef": "async is not available: tg(...) is an ordinary call that waits for its answer",
+    "Await": "await is not available: tg(...) is an ordinary call that waits for its answer",
+    "Global": "global is not available: keep values in variables of the script",
+    "Nonlocal": "nonlocal is not available: keep values in variables of the script",
+    "Yield": "generators are not available: build a list instead",
+    "YieldFrom": "generators are not available: build a list instead",
+    "Match": "match is not available: use if / elif",
+    "TryStar": "except* is not available: use except",
+}
+
+
+def fail(message, node=None):
+    line = getattr(node, "lineno", None) or 1
+    raise ScriptError(f"{message} (line {line})")
+
+
+def check(source):
+    if not isinstance(source, str):
+        raise ScriptError("the script must be text")
+    if len(source) > MAX_SOURCE:
+        raise ScriptError(f"the script is longer than {MAX_SOURCE} characters")
+    if "\x00" in source:
+        raise ScriptError("the script contains a null character")
+    try:
+        tree = ast.parse(source, "<script>", "exec")
+    except SyntaxError as exc:
+        raise ScriptError(f"SyntaxError: {exc.msg} (line {exc.lineno or 1})") from None
+    except (RecursionError, MemoryError, ValueError, OverflowError):
+        raise ScriptError("the script is nested too deeply or can not be read") from None
+    bound = set()
+    loads = []
+    stack = [(tree, 0)]
+    while stack:
+        node, depth = stack.pop()
+        kind = type(node).__name__
+        if depth > MAX_DEPTH:
+            fail("the script is nested too deeply", node)
+        if kind not in ALLOWED:
+            fail(HINTS.get(kind) or f"{kind} is not available in a script", node)
+        if kind == "Name":
+            if node.id.startswith("_"):
+                fail("names starting with an underscore are not available", node)
+            if type(node.ctx).__name__ == "Load":
+                loads.append((node.id, node))
+            else:
+                bound.add(node.id)
+        elif kind == "Attribute":
+            if node.attr.startswith("_"):
+                fail("attributes starting with an underscore are not available", node)
+            if node.attr in ("format", "format_map"):
+                fail("str.format is not available: use an f-string, f\"{value}\"", node)
+            if node.attr not in ATTRS:
+                fail(f"attribute '{node.attr}' is not available in a script", node)
+            if type(node.ctx).__name__ != "Load":
+                fail("attributes can be read in a script, not assigned or deleted", node)
+        elif kind == "arg":
+            if node.arg.startswith("_"):
+                fail("names starting with an underscore are not available", node)
+            bound.add(node.arg)
+        elif kind == "keyword":
+            if node.arg and node.arg.startswith("_"):
+                fail("names starting with an underscore are not available", node)
+        elif kind == "FunctionDef":
+            if node.name.startswith("_"):
+                fail("names starting with an underscore are not available", node)
+            if node.decorator_list:
+                fail("decorators are not available", node)
+            bound.add(node.name)
+        elif kind == "ExceptHandler":
+            if node.type is None:
+                fail("a bare except is not available: name the error, except Exception", node)
+            if node.name:
+                if node.name.startswith("_"):
+                    fail("names starting with an underscore are not available", node)
+                bound.add(node.name)
+        elif kind == "comprehension":
+            if node.is_async:
+                fail("async is not available: tg(...) is an ordinary call that waits for its answer", node)
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, depth + 1))
+    known = bound | GLOBAL_NAMES | BUILTIN_NAMES
+    for name, node in loads:
+        if name not in known:
+            fail(f"name '{name}' is not defined: a script has no files, no network and no Telegram client, only "
+                 "tg('<action>', ...), print, re, json, math, datetime, timedelta, timezone, Counter, defaultdict "
+                 "and the plain builtins", node)
+    wrapper = ast.parse("def lite_main():\n    pass\n", "<script>").body[0]
+    wrapper.body = tree.body or [ast.Pass()]
+    module = ast.Module(body=[wrapper], type_ignores=[])
+    ast.fix_missing_locations(module)
+    return module
+'''
+
+_PRELUDE = r'''
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+import base64, collections, contextlib, datetime, json, math, os, re, socket, struct, time, traceback
+
+MAX_FRAME = 48 * 1024 * 1024
+OUT_LIMIT = 32000
+RESULT_LIMIT = 20000
+'''
+
+_MAIN = r'''
+
+SOCK = None
+_dumps = json.dumps
+_loads = json.loads
+_pack = struct.pack
+_unpack = struct.unpack
+
+
+def read_exact(size):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = SOCK.recv(min(65536, size - len(buf)))
+        if not chunk:
+            raise SystemExit("eval-lite: the userbot closed the connection")
+        buf += chunk
+    return bytes(buf)
+
+
+def read_frame():
+    (size,) = _unpack(">I", read_exact(4))
+    if size > MAX_FRAME:
+        raise SystemExit("eval-lite: frame too large")
+    return _loads(read_exact(size).decode("utf-8"))
+
+
+def send_frame(msg):
+    body = _dumps(msg, ensure_ascii=False, default=str).encode("utf-8")
+    if len(body) > MAX_FRAME:
+        raise ValueError("the request is too large")
+    SOCK.sendall(_pack(">I", len(body)) + body)
+
+
+def dec(value):
+    if not isinstance(value, dict):
+        return value
+    if "j" in value:
+        return value["j"]
+    if "b" in value:
+        return base64.b64decode(value["b"])
+    if "l" in value:
+        return [dec(v) for v in value["l"]]
+    if "d" in value:
+        return {k: dec(v) for k, v in value["d"].items()}
+    return None
+
+
+CALLS = [0]
+
+
+def call_tool(name, args):
+    CALLS[0] += 1
+    mid = CALLS[0]
+    send_frame({"op": "tool", "id": mid, "name": name, "args": args})
+    while True:
+        msg = read_frame()
+        if msg.get("id") == mid:
+            break
+    err = msg.get("err")
+    if err:
+        text = str(err.get("msg") or "")
+        if err.get("type") == "PermissionError":
+            raise PermissionError(text)
+        raise RuntimeError(f"{err.get('type')}: {text}")
+    return dec(msg.get("res"))
+
+
+def tg(action, arguments=None, /, **args):
+    if not isinstance(action, str) or not action.strip():
+        raise TypeError("tg(): the first argument is the action name, a string")
+    payload = {}
+    if arguments is not None:
+        if not isinstance(arguments, dict):
+            raise TypeError("tg(): the second argument is a dict of arguments")
+        payload.update(arguments)
+    payload.update(args)
+    return call_tool(action, payload)
+
+
+def describe(exc):
+    lines = []
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == "<script>":
+            lines.append(tb.tb_lineno)
+        tb = tb.tb_next
+    text = f"{type(exc).__name__}: {str(exc)[:600]}"
+    if lines and "(line " not in text:
+        text += f" (line {lines[-1]})"
+    return text, [f"line {n}" for n in lines[-6:]]
+
+
+LITE_IMPORTS = frozenset(("time", "_strptime", "_datetime", "datetime", "locale", "_locale"))
+
+
+def make_scope(start, out):
+    import builtins
+    chunks, state = out
+
+    def lite_print(*values, sep=" ", end="\n", file=None, flush=False):
+        text = (" " if sep is None else str(sep)).join(str(v) for v in values) + ("\n" if end is None else str(end))
+        left = max(0, OUT_LIMIT - state[0])
+        state[1] = state[1] or len(text) > left
+        if left:
+            chunks.append(text[:left])
+            state[0] += min(len(text), left)
+
+    real_import = builtins.__import__
+
+    def lite_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level != 0 or name not in LITE_IMPORTS or name not in sys.modules:
+            raise ImportError("imports are not available in a script")
+        return real_import(name, globals, locals, fromlist, level)
+
+    allowed = {n: getattr(builtins, n) for n in BUILTIN_NAMES if n != "print" and hasattr(builtins, n)}
+    allowed["print"] = lite_print
+    allowed["__import__"] = lite_import
+    return {
+        "__builtins__": allowed, "tg": tg, "chat_id": start.get("chat_id"), "re": re, "json": json, "math": math,
+        "datetime": datetime.datetime, "timedelta": datetime.timedelta, "timezone": datetime.timezone,
+        "Counter": collections.Counter, "defaultdict": collections.defaultdict,
+    }
+
+
+def result_text(value):
+    if value is None:
+        return None
+    try:
+        text = _dumps(value, default=str, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        text = repr(value)
+    return text[:RESULT_LIMIT]
+
+
+def main():
+    global SOCK
+    SOCK = socket.socket(fileno=int(os.environ.pop("GNX_EVAL_FD")))
+    SOCK.settimeout(None)
+    start = read_frame()
+    set_limits(start)
+    with contextlib.suppress(Exception):
+        import _strptime  # noqa: F401
+    require_seccomp()
+    install_hook(start)
+    chunks, state = [], [0, False]
+    result, error, trace = None, None, []
+    try:
+        tree = check(start.get("source"))
+        code = compile(tree, "<script>", "exec")
+        scope = make_scope(start, (chunks, state))
+        exec(code, scope)
+        result = result_text(scope["lite_main"]())
+    except ScriptError as exc:
+        error = f"ScriptError: {exc}"
+    except Exception as exc:
+        error, trace = describe(exc)
+    send_frame({"op": "done", "result": result, "error": error, "trace": trace, "stdout": "".join(chunks),
+                "stdout_truncated": state[1]})
+
+
+main()
+'''
+
+
+def _hardening() -> str:
+    src = W.WORKER_SRC
+    return src[src.index("def install_seccomp():"):src.index("class Unavailable:")]
+
+
+LITE_WORKER_SRC = _PRELUDE + LITE_CORE_SRC + "\n\n" + _hardening() + _MAIN
+
+
+def load_core() -> dict:
+    namespace: dict = {"__name__": "gnx_eval_lite_core"}
+    exec(compile(LITE_CORE_SRC, "<eval-lite-core>", "exec"), namespace)
+    return namespace
+
+
+def child_command(python: str = "") -> list:
+    return [python or sys.executable or "python3", "-I", "-c", LITE_WORKER_SRC]
+
+
+Invoke = Callable[[str, dict], Awaitable[dict]]
+
+
+class Gate:
+
+    def __init__(self, invoke: Invoke, *, canonical: Optional[Callable[[str], str]] = None,
+                 effect_of: Optional[Callable[[str], str]] = None, max_calls: int = 300, max_changes: int = 100,
+                 call_timeout: float = 900.0):
+        self._invoke = invoke
+        self._canonical = canonical or (lambda name: str(name).strip().lower())
+        self._effect_of = effect_of or (lambda name: "execute")
+        self.max_calls, self.max_changes, self.call_timeout = max_calls, max_changes, call_timeout
+        self.calls = 0
+        self.changes = 0
+        self.declined = False
+        self.trace: list = []
+        self.clock: Optional[W.Clock] = None
+
+    def _refuse(self, key: str, why: str):
+        self.trace.append({"action": key, "ok": False})
+        raise W.Denied(why)
+
+    @staticmethod
+    def _failure(action: str, code: str, message: str, effect: str = "") -> dict:
+        return {"ok": False, "status": "error", "error": {"code": code, "message": message}, "data": None,
+                "result_text": message, "effect": effect, "action": action}
+
+    def _slim(self, obs, action: str, effect: str) -> dict:
+        if not isinstance(obs, dict):
+            obs = self._failure(action, "BAD_ANSWER", "the bridge answered with something that is not an observation",
+                                effect)
+        text = obs.get("result_text")
+        if not isinstance(text, str):
+            text = obs.get("text") if isinstance(obs.get("text"), str) else ""
+        data = obs.get("data")
+        try:
+            size = len(json.dumps(data, default=str, ensure_ascii=False))
+        except (TypeError, ValueError, RecursionError):
+            size = DATA_CAP + 1
+        if size > DATA_CAP:
+            data = {"truncated": True, "note": f"the answer carried {size // 1024} KB of data: narrow the request "
+                                               "(smaller limit, filters) and call again"}
+        return {"ok": bool(obs.get("ok")), "status": obs.get("status"), "error": obs.get("error"), "data": data,
+                "text": text[:TEXT_CAP], "action": obs.get("action") or action, "effect": obs.get("effect") or effect}
+
+    async def handle(self, msg: dict):
+        name = msg.get("name")
+        args = msg.get("args")
+        if not isinstance(name, str) or not name.strip():
+            raise W.Denied("tg(): the first argument is the action name, a string")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise W.Denied("tg(): the arguments are a dict")
+        raw = name.strip().lower()
+        key = str(self._canonical(name) or raw).strip().lower()
+        if (key in BLOCKED_ACTIONS or raw in BLOCKED_ACTIONS or key.startswith("custom.") or raw.startswith("custom.")):
+            self._refuse(key, f"'{name.strip()}' can not be called from a script: eval, scripts, flows, session "
+                              "changes and custom tools are not available inside one")
+        try:
+            too_big = len(json.dumps(args, default=str, ensure_ascii=False)) > ARGS_CAP
+        except (TypeError, ValueError, RecursionError):
+            too_big = True
+        if too_big:
+            self._refuse(key, f"the arguments of tg('{name.strip()}') are too large")
+        self.calls += 1
+        if self.calls > self.max_calls:
+            self._refuse(key, f"a script may make {self.max_calls} calls at most: split the work")
+        effect = str(self._effect_of(key) or "execute")
+        if effect != "read":
+            if self.declined:
+                self._refuse(key, "the owner declined a change earlier in this script: no more changes in this run, "
+                                  "report what was found and what was not done")
+            self.changes += 1
+            if self.changes > self.max_changes:
+                self._refuse(key, f"a script may make {self.max_changes} changes at most: split the work")
+        token = W.OWNER_CLOCK.set(self.clock)
+        try:
+            obs = await asyncio.wait_for(self._invoke(name.strip(), dict(args)), self.call_timeout)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            obs = self._failure(key, "CALL_TIMEOUT", f"the call did not finish in {int(self.call_timeout)} s", effect)
+        except Exception as exc:
+            obs = self._failure(key, "CALL_FAILED", f"{type(exc).__name__}: {str(exc)[:300]}", effect)
+        finally:
+            W.OWNER_CLOCK.reset(token)
+        error = obs.get("error") if isinstance(obs, dict) else None
+        if isinstance(error, dict) and error.get("code") == "CONFIRMATION_DENIED":
+            self.declined = True
+        slim = self._slim(obs, key, effect)
+        self.trace.append({"action": key, "ok": slim["ok"]})
+        return slim
+
+
+async def run_script(code: str, gate: Gate, *, timeout: float, workspace: str, chat_id=0,
+                     start_extra: Optional[dict] = None, wrap: Optional[Callable] = None) -> dict:
+    start = {"source": code, "chat_id": chat_id, "workspace": workspace, "secret_name_re": "", "secret_dir_parts": [],
+             "deny_roots": [], "mem_mb": 512, "cpu_s": int(timeout) + 10}
+    start.update(start_extra or {})
+    cmd, env = child_command(), W.child_env()
+    if wrap is not None:
+        cmd, env = wrap(cmd, env)
+    clock = W.Clock(timeout + 5)
+    gate.clock = clock
+    try:
+        outcome = await W.run(cmd=cmd, env=env, start=start, handlers={"tool": gate.handle}, timeout=timeout + 5,
+                              cwd=workspace, clock=clock)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        outcome = {"error": f"the script runner failed: {type(exc).__name__}: {str(exc)[:300]}", "timed_out": False}
+    outcome = dict(outcome or {})
+    outcome.setdefault("timed_out", False)
+    outcome["calls"] = list(gate.trace)
+    return outcome
+""")
     _bundle['gnx.eval_worker'] = (False, r"""
 from __future__ import annotations
 
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -1409,26 +1903,29 @@ _CRITICAL_NAMES = {
     "AddUsernameRequest", "RemoveUsernameRequest",
     "DeleteChannelRequest", "DeleteChatRequest", "DeleteHistoryRequest", "LeaveChannelRequest",
 }
-CALLBACK_NAMES = {"GetBotCallbackAnswerRequest", "SendBotRequestedPeerRequest"}
+CALLBACK_NAMES = {"GetBotCallbackAnswerRequest", "SendBotRequestedPeerRequest", "GetBotWidgetQueryAnswerRequest"}
 _SERVICE_PEER_TYPES = {"InputPeerUser", "InputUser", "PeerUser", "InputPeerUserFromMessage", "InputUserFromMessage"}
 _CHANNEL_PEER_TYPES = {"InputPeerChannel", "InputChannel", "PeerChannel", "InputPeerChannelFromMessage",
                        "InputChannelFromMessage"}
+_CHAT_PEER_TYPES = {"InputPeerChat", "PeerChat"}
 
 
-def _walk(obj, visit, depth: int = 0, budget: Optional[list] = None):
+def _walk(obj, visit, depth: int = 0, budget: Optional[list] = None, deepest: int = 16, cut: Optional[list] = None):
     if budget is None:
         budget = [50000]
     budget[0] -= 1
-    if depth > 16 or budget[0] < 0:
+    if depth > deepest or budget[0] < 0:
+        if cut is not None and not cut:
+            cut.append(True)
         return
     visit(obj)
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            _walk(item, visit, depth + 1, budget)
+            _walk(item, visit, depth + 1, budget, deepest, cut)
     elif isinstance(obj, _tlobject_cls()):
         for key, val in list(vars(obj).items()):
             if not key.startswith("_"):
-                _walk(val, visit, depth + 1, budget)
+                _walk(val, visit, depth + 1, budget, deepest, cut)
 
 
 def _secret_in(value, known: Iterable[str]) -> bool:
@@ -1454,6 +1951,9 @@ def command_text_denied(request, prefixes: Iterable[str], is_command: Optional[C
         return f"{name}: scheduled forwards/inline results are not allowed from eval (they could carry a command)"
     if not (prefixes or is_command) or not (deferred or name == "EditMessageRequest"):
         return ""
+    if getattr(request, "rich_message", None) is not None:
+        return (f"{name}: a rich message can't be edited in or scheduled from eval (its text can't be checked for "
+                "userbot commands) - send it as a new message")
     texts = [getattr(request, "message", None)]
     for item in getattr(request, "multi_media", None) or []:
         texts.append(getattr(item, "message", None))
@@ -1469,9 +1969,32 @@ def command_text_denied(request, prefixes: Iterable[str], is_command: Optional[C
     return ""
 
 
+async def as_sent(client, request):
+    from herokutl import utils
+    from herokutl.tl.tlobject import TLRequest
+
+    if isinstance(request, TLRequest):
+        await request.resolve(client, utils)
+    return request
+
+
+def answer_options(kw: dict) -> dict:
+    out = {}
+    reply_to = kw.get("reply_to")
+    if not isinstance(reply_to, int):
+        reply_to = getattr(reply_to, "id", None)
+    if isinstance(reply_to, int) and not isinstance(reply_to, bool):
+        out["reply_to"] = reply_to
+    if "parse_mode" in kw and (kw["parse_mode"] is None or isinstance(kw["parse_mode"], str)):
+        out["parse_mode"] = kw["parse_mode"]
+    if isinstance(kw.get("link_preview"), bool):
+        out["link_preview"] = kw["link_preview"]
+    return out
+
+
 def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefixes: Iterable[str] = (),
                    is_command: Optional[Callable[[str], bool]] = None, blocked_peers: Optional[dict] = None,
-                   secret_shape: Optional[Callable[[object], bool]] = None, after: bytes = b"") -> str:
+                   secret_shape: Optional[Callable[[object], bool]] = None, after: bytes = b"", self_id: int = 0) -> str:
     from herokutl.tl.tlobject import TLRequest
 
     if not isinstance(request, TLRequest):
@@ -1506,8 +2029,12 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
             return
         kind = type(node).__name__
         uid = getattr(node, "user_id", None) if kind in _SERVICE_PEER_TYPES else None
+        if kind in ("InputPeerSelf", "InputUserSelf"):
+            uid = self_id or None
         if uid is None and kind in _CHANNEL_PEER_TYPES:
             uid = getattr(node, "channel_id", None)
+        if uid is None and (kind in _CHAT_PEER_TYPES or kind.endswith("Request")):
+            uid = getattr(node, "chat_id", None)
         if uid == SERVICE_USER_ID and kind in _SERVICE_PEER_TYPES:
             found.append("Telegram service notifications (login codes) are off-limits for eval")
         elif uid is not None and blocked_peers and uid in blocked_peers:
@@ -1518,7 +2045,10 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
             found.append("the request carries something shaped like an API key, token or session - keys never "
                          "leave through eval, not sent")
 
-    _walk(request, visit)
+    cut: list = []
+    _walk(request, visit, cut=cut)
+    if not found and cut:
+        found.append("the request is too large or too deeply nested to be checked - not sent")
     if not found and (carry or after) and (known or secret_shape is not None):
         data = getattr(request, "bytes", None)
         if isinstance(data, (bytes, bytearray)):
@@ -1536,7 +2066,10 @@ def request_denied(request, known: Iterable[str] = (), carry: bytes = b"", prefi
 
 _READ_NAME = re.compile(r"^(Get|Search|Resolve|Check)(?![a-z])")
 _LOOKS_LIKE_READ_BUT_ACTS = {"GetBotCallbackAnswerRequest", "GetInlineBotResultsRequest", "GetWebPageRequest",
-                             "GetWebPagePreviewRequest"}
+                             "GetWebPagePreviewRequest",
+                             "GetBotWidgetQueryAnswerRequest",
+                             "GetLocatedRequest",
+                             "GetGroupCallStreamRtmpUrlRequest"}
 _READS_WITHOUT_THE_NAME = {"TranslateTextRequest"}
 _STAGING = {"SaveFilePartRequest", "SaveBigFilePartRequest"}
 
@@ -1571,9 +2104,59 @@ def request_changes_things(request) -> bool:
     return not _READ_NAME.match(base)
 
 
+YOLO_FREE_WRITES = 5
+_SIMPLE = {
+    "messages.SendReactionRequest", "messages.ReadHistoryRequest", "channels.ReadHistoryRequest",
+    "messages.ReadMentionsRequest", "messages.ReadReactionsRequest", "messages.ReadDiscussionRequest",
+}
+_SIMPLE_UNLESS = {
+    "messages.SendMessageRequest": ("schedule_date", "schedule_repeat_period", "send_as", "quick_reply_shortcut",
+                                    "reply_markup", "suggested_post", "rich_message", "clear_draft",
+                                    "allow_paid_stars", "allow_paid_floodskip"),
+    "messages.EditMessageRequest": ("schedule_date", "schedule_repeat_period", "quick_reply_shortcut_id",
+                                    "reply_markup", "media", "rich_message"),
+}
+_PLAIN_TYPING = {
+    "SendMessageTypingAction", "SendMessageCancelAction", "SendMessageChooseStickerAction",
+    "SendMessageRecordAudioAction", "SendMessageRecordVideoAction", "SendMessageRecordRoundAction",
+    "SendMessageUploadAudioAction", "SendMessageUploadVideoAction", "SendMessageUploadRoundAction",
+    "SendMessageUploadPhotoAction", "SendMessageUploadDocumentAction",
+}
+
+
+def simple_change_cost(request) -> Optional[int]:
+    name = f"{type(request).__module__.rsplit('.', 1)[-1]}.{type(request).__name__}"
+    if name == "messages.SetTypingRequest":
+        return 0 if type(getattr(request, "action", None)).__name__ in _PLAIN_TYPING else None
+    if name in _SIMPLE:
+        return 1
+    extras = _SIMPLE_UNLESS.get(name)
+    if extras is None or any(getattr(request, field, None) for field in extras):
+        return None
+    reply_to = getattr(request, "reply_to", None)
+    if reply_to is not None and (type(reply_to).__name__ != "InputReplyToMessage"
+                                 or getattr(reply_to, "reply_to_peer_id", None)
+                                 or getattr(reply_to, "monoforum_peer_id", None)):
+        return None
+    return 1
+
+
 def _short(value, limit: int = 300) -> str:
     text = " ".join(str(value or "").split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def target_of(request):
+    for name in ("peer", "to_peer", "channel", "user_id", "bot"):
+        value = getattr(request, name, None)
+        if value is not None:
+            return value
+    chat_id = getattr(request, "chat_id", None)
+    if isinstance(chat_id, int):
+        from herokutl.tl import types
+
+        return types.PeerChat(chat_id)
+    return None
 
 
 def describe_change(request, target: str = "") -> str:
@@ -1614,18 +2197,25 @@ async def callback_target_denied(client, request, blocked_peers: Optional[dict])
         message = None
     if message is None:
         return "the message with this button could not be checked - not pressed from eval"
+    from herokutl.utils import resolve_id
+
     for uid in (getattr(message, "via_bot_id", None), getattr(message, "sender_id", None)):
+        if isinstance(uid, int) and uid < 0:
+            uid = resolve_id(uid)[0]
         if uid in blocked_peers:
             return blocked_peers[uid]
     return ""
 
 
 def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int] = ()):
+    from herokutl.tl import types
+
     known = sorted({k for k in known if k}, key=len, reverse=True)
     hidden = set(hidden_peers or ())
 
     def hidden_peer(peer) -> bool:
-        return bool(hidden) and type(peer).__name__ == "PeerChannel" and getattr(peer, "channel_id", None) in hidden
+        field = {"PeerChannel": "channel_id", "PeerChat": "chat_id", "PeerUser": "user_id"}.get(type(peer).__name__)
+        return bool(hidden) and field is not None and getattr(peer, field, None) in hidden
 
     def visit(node):
         if hasattr(node, "message") and hasattr(node, "peer_id"):
@@ -1636,7 +2226,15 @@ def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int]
                     node.media = None
                     node.entities = None
                     node.reply_markup = None
+                    for field in ("rich_message", "reply_to", "fwd_from"):
+                        if getattr(node, field, None) is not None:
+                            setattr(node, field, None)
+                    if getattr(node, "action", None) is not None:
+                        node.action = types.MessageActionEmpty()
                 return
+        peer = getattr(node, "peer", None)
+        if getattr(node, "draft", None) is not None and (hidden_peer(peer) or _is_service_peer(peer)):
+            node.draft = types.DraftMessageEmpty()
         if known and isinstance(node, (list,)):
             for i, item in enumerate(node):
                 if isinstance(item, str) and any(k in item for k in known):
@@ -1646,8 +2244,11 @@ def redact_result(result, known: Iterable[str] = (), hidden_peers: Iterable[int]
                 if not key.startswith("_") and isinstance(val, str) and any(k in val for k in known):
                     with contextlib.suppress(Exception):
                         setattr(node, key, scrub_known(val, known))
+                elif not key.startswith("_") and isinstance(val, (bytes, bytearray)) and _secret_in(val, known):
+                    with contextlib.suppress(Exception):
+                        setattr(node, key, scrub_known_bytes(bytes(val), known))
 
-    _walk(result, visit)
+    _walk(result, visit, budget=[5_000_000], deepest=64)
     return result
 
 
@@ -1686,6 +2287,13 @@ class DownloadBudget:
             raise Denied(f"eval downloaded {self.used // (1024 * 1024)} MB already: the limit is "
                          f"{self.total // (1024 * 1024)} MB per run")
         self.used += size
+
+    def settle(self, planned: int, real: int) -> None:
+        planned, real = int(planned or 0), int(real or 0)
+        if real > self.each:
+            raise Denied(f"the file is {real // (1024 * 1024)} MB: eval downloads files up to {self.each // (1024 * 1024)} MB")
+        if real > planned:
+            self.take(real - planned)
 
 
 class Clock:
@@ -1727,15 +2335,29 @@ class Clock:
                     await task
 
 
+OWNER_CLOCK: contextvars.ContextVar = contextvars.ContextVar("gnx_owner_clock", default=None)
+
+
+def owner_wait():
+    clock = OWNER_CLOCK.get()
+    return clock.paused() if clock is not None else contextlib.nullcontext()
+
+
 class WriteGate:
 
-    def __init__(self, ask: Callable[[str], Awaitable[bool]], clock: Optional[Clock] = None):
+    def __init__(self, ask: Callable[[str, int], Awaitable[bool]], clock: Optional[Clock] = None, free: int = 0):
         self._ask = ask
         self._clock = clock
         self._lock = asyncio.Lock()
         self.allowed: Optional[bool] = None
+        self.free = free
+        self.used = 0
 
-    async def require(self, what: str) -> None:
+    async def require(self, what: str, cost: Optional[int] = None) -> None:
+        if (self.allowed is None and self.free and cost is not None and not self._lock.locked()
+                and self.used + cost <= self.free):
+            self.used += cost
+            return
         if self.allowed is None:
             async with self._lock:
                 if self.allowed is None:
@@ -1747,7 +2369,7 @@ class WriteGate:
     async def _decide(self, what: str) -> bool:
         with (self._clock.paused() if self._clock is not None else contextlib.nullcontext()):
             try:
-                return bool(await self._ask(what))
+                return bool(await self._ask(what, self.used))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1961,6 +2583,76 @@ class Rpc:
         return dec(msg.get("res"))
 
 
+def install_seccomp():
+    import ctypes
+    import platform
+    import struct
+    machine = platform.machine()
+    if machine != "x86_64":
+        return "machine " + machine + " is not covered"
+    denied = (59, 322, 57, 58, 41,
+              101, 310, 311,
+              175, 313, 176, 246, 320, 169,
+              165, 166, 155, 161, 308, 272,
+              321, 298, 323, 167, 168,
+              425, 428, 429, 430, 431, 432, 433, 442,
+              434, 438, 312, 440)
+    clone, clone3, clone_thread = 56, 435, 0x10000
+    prog, labels = [], {}
+
+    def op(code, k=0, jt=0, jf=0):
+        prog.append([code, jt, jf, k])
+
+    op(0x20, 4)
+    op(0x15, 0xC000003E, 0, "kill")
+    op(0x20, 0)
+    op(0x45, 0x40000000, "deny", 0)
+    for nr in denied:
+        op(0x15, nr, "deny", 0)
+    op(0x15, clone, "clone", 0)
+    op(0x15, clone3, "enosys", 0)
+    op(0x06, 0x7FFF0000)
+    labels["clone"] = len(prog)
+    op(0x20, 16)
+    op(0x45, clone_thread, "allow", "deny")
+    labels["deny"] = len(prog)
+    op(0x06, 0x00050000 | 1)
+    labels["enosys"] = len(prog)
+    op(0x06, 0x00050000 | 38)
+    labels["kill"] = len(prog)
+    op(0x06, 0x80000000)
+    labels["allow"] = len(prog)
+    op(0x06, 0x7FFF0000)
+    raw = b""
+    for i, (code, jt, jf, k) in enumerate(prog):
+        jt = labels[jt] - i - 1 if isinstance(jt, str) else jt
+        jf = labels[jf] - i - 1 if isinstance(jf, str) else jf
+        raw += struct.pack("<HBBI", code, jt, jf, k)
+    libc = ctypes.CDLL(None, use_errno=True)
+    note = ""
+    for cap in range(64):
+        if libc.prctl(24, cap, 0, 0, 0) != 0 and ctypes.get_errno() == 22:
+            break
+    if libc.syscall(126, ctypes.create_string_buffer(struct.pack("<Ii", 0x20080522, 0), 8), ctypes.create_string_buffer(24)) != 0:
+        note = "capabilities were kept"
+    if libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise RuntimeError("no_new_privs failed (errno " + str(ctypes.get_errno()) + ")")
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    fprog = ctypes.create_string_buffer(struct.pack("<H6xQ", len(prog), ctypes.addressof(buf)), 16)
+    rc = libc.syscall(317, 1, 1, fprog)
+    if rc != 0:
+        raise RuntimeError("the filter was refused (" + ("thread " + str(rc) + " could not take it" if rc > 0
+                                                         else "errno " + str(ctypes.get_errno())) + ")")
+    return note
+
+
+def require_seccomp():
+    try:
+        install_seccomp()
+    except Exception as exc:
+        raise SystemExit("eval worker: the kernel filter was refused (" + str(exc) + "), eval does not run without it")
+
+
 def install_hook(start):
     name_re = re.compile(start.get("secret_name_re") or r"(?!)", re.I)
     dir_parts = tuple(start.get("secret_dir_parts") or ())
@@ -2012,9 +2704,27 @@ def install_hook(start):
                     return part.strip("/")
         return ""
 
+    def no_spawn(*_args, **_kwargs):
+        raise PermissionError("eval sandbox: starting a process is not available in eval (separate process, no network/shell)")
+
+    with contextlib.suppress(Exception):
+        import _posixsubprocess
+        import subprocess
+        _posixsubprocess.fork_exec = no_spawn
+        if hasattr(subprocess, "_fork_exec"):
+            subprocess._fork_exec = no_spawn
+    no_import = ("_posixsubprocess", "multiprocessing", "cffi", "_cffi_backend")
+    for loaded in [m for m in sys.modules if m.split(".", 1)[0] in ("cffi", "_cffi_backend")]:
+        del sys.modules[loaded]
+
     def hook(event, args):
         if event in blocked:
             raise PermissionError(f"eval sandbox: '{event}' is not available in eval (separate process, no network/shell)")
+        if event == "import":
+            name = str(args[0]) if args else ""
+            if name.split(".", 1)[0] in no_import:
+                raise PermissionError(f"eval sandbox: '{name}' is not available in eval (separate process, no network/shell)")
+            return
         positions = path_events.get(event)
         if not positions:
             return
@@ -2137,6 +2847,7 @@ async def main():
     import herokutl
     from herokutl import functions, types, utils as tl_utils
     from herokutl.tl.custom import Message
+    require_seccomp()
     install_hook(start)
     rpc = Rpc(reader, writer)
     client = make_client(rpc)
@@ -3123,8 +3834,24 @@ def antigravity_cli_dir() -> Path:
     return home_dir() / ".gemini" / "antigravity-cli"
 
 
+ANTIGRAVITY_TOKEN_NAMES = ("antigravity-oauth-token", "antigravity-oauth-token-unified")
+
+
+def freshest_token_file(directory) -> Path:
+    base = Path(directory)
+    found = []
+    for rank, name in enumerate(ANTIGRAVITY_TOKEN_NAMES):
+        try:
+            info = (base / name).stat()
+        except OSError:
+            continue
+        if (base / name).is_file() and info.st_size > 0:
+            found.append((info.st_mtime_ns, rank, base / name))
+    return max(found)[2] if found else base / ANTIGRAVITY_TOKEN_NAMES[0]
+
+
 def antigravity_token_file() -> Path:
-    return antigravity_cli_dir() / "antigravity-oauth-token"
+    return freshest_token_file(antigravity_cli_dir())
 
 
 def antigravity_pool_dir() -> Path:
@@ -4766,8 +5493,8 @@ def validate_action_requirements(
     topic_ref = str(fields["topic_id"] or "").strip()
     reactions_mode = str(fields["reactions_mode"] or "").strip().lower()
 
-    if action_name == "telegram_eval" and not code:
-        raise ValueError("telegram_eval action requires non-empty code")
+    if action_name in {"telegram_eval", "telegram_script"} and not code:
+        raise ValueError(f"{action_name} action requires non-empty code")
     if (
         action_name == "telegram_send"
         and not text_value
@@ -7628,6 +8355,7 @@ import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl import types as tg_types
+from gnx import eval_worker as gnx_eval_worker
 from gnx.bridge.catalog import BRIDGE_PREVIEW_FIELD_CHARS, BridgeActionError, BridgeResult, _BRIDGE_REQUEST
 from ..base import _IPC_PEER_ALIVE, _PictureB64, _spawn, logger
 
@@ -7707,14 +8435,20 @@ class BridgeAskUserMixin:
         if action_name == "telegram_eval":
             write = str(action.get("_eval_write") or "").strip()
             if write:
+                done = int(action.get("_eval_free_done") or 0)
+                before = (f"Без вопроса уже разрешено простых действий: {done}." if done
+                          else "Читать он уже начал без вопросов, это первая запись.")
                 lines += [
                     f"<b>Хочет изменить:</b> {esc(write[:500])}",
                     "",
                     "🛡 <b>Код идёт в песочнице</b>: отдельный процесс без сессии, ключей и файлов бота, без сети и shell. "
                     "Вход в аккаунт, платежи (звёзды, подарки, TON), критичные действия и отложенные команды закрыты.",
-                    "⚠️ <b>Читать он уже начал без вопросов, это первая запись.</b> Если разрешишь, до конца этого "
+                    f"⚠️ <b>{before}</b> Если разрешишь, до конца этого "
                     "запуска код сможет менять Telegram от твоего аккаунта без новых вопросов. Посмотри код и реши.",
                 ]
+                if action.get("_eval_yolo"):
+                    lines.append("⚡️ <i>С YOLO без карточки идут только сообщение, правка, реакция и «прочитано», "
+                                 "не больше 5 за запуск («печатает» не считается).</i>")
             else:
                 lines += [
                     "",
@@ -7795,7 +8529,8 @@ class BridgeAskUserMixin:
                                               force_me=True, reply_to=None)
             if not form:
                 return False
-            return bool(await asyncio.wait_for(future, timeout=timeout))
+            with gnx_eval_worker.owner_wait():
+                return bool(await asyncio.wait_for(future, timeout=timeout))
         except asyncio.TimeoutError:
             return False
         except Exception:
@@ -7955,31 +8690,32 @@ class BridgeAskUserMixin:
             else:
                 logger.info("bridge: ask_user shown in the live message")
             deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    status = "timeout"
-                    break
-                if live_state is not None and form is None and live_state.get("rich_failed") and not live_state.get("stopped"):
-                    if (live_state.get("ask") or {}).get("token") == token:
-                        live_state.pop("ask", None)
-                    waiter.pop("live_state", None)
-                    live_state = None
-                    form = await open_form()
-                    if not form:
-                        return "unavailable", None
-                    logger.info("bridge: ask_user moved to a message of its own (the live message refused it)")
-                done, _ = await asyncio.wait({future}, timeout=min(2.0, left))
-                if done:
-                    status, answer = future.result()
-                    break
-                if peer_alive is not None and not peer_alive():
-                    status = "agent_gone"
-                    break
-                task = (session or {}).get("task")
-                if task is not None and task.done():
-                    status = "agent_gone"
-                    break
+            with gnx_eval_worker.owner_wait():
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        status = "timeout"
+                        break
+                    if live_state is not None and form is None and live_state.get("rich_failed") and not live_state.get("stopped"):
+                        if (live_state.get("ask") or {}).get("token") == token:
+                            live_state.pop("ask", None)
+                        waiter.pop("live_state", None)
+                        live_state = None
+                        form = await open_form()
+                        if not form:
+                            return "unavailable", None
+                        logger.info("bridge: ask_user moved to a message of its own (the live message refused it)")
+                    done, _ = await asyncio.wait({future}, timeout=min(2.0, left))
+                    if done:
+                        status, answer = future.result()
+                        break
+                    if peer_alive is not None and not peer_alive():
+                        status = "agent_gone"
+                        break
+                    task = (session or {}).get("task")
+                    if task is not None and task.done():
+                        status = "agent_gone"
+                        break
             return status, answer
         except asyncio.CancelledError:
             status = "agent_gone"
@@ -8338,6 +9074,38 @@ BRIDGE_ACTION_METADATA.setdefault(
         "confirmation": "",
     },
 )
+BRIDGE_ACTION_METADATA.setdefault(
+    "telegram_script",
+    {
+        "name": "session.script.run",
+        "description": "Run a short script that calls other bridge actions with tg('<action>', key=value) and processes their "
+                       "results (loops, filters, counts, dates, text). It has no imports, files, network, classes or eval; every tg() "
+                       "call inside is an ordinary bridge call with its usual checks and owner buttons. Use it when a task needs "
+                       "many calls or work on their results, not for a single call.",
+        "parameters": ["code", "timeout", "summary"],
+        "effect": "mixed",
+        "confirmation": "",
+    },
+)
+BRIDGE_ACTION_SCHEMAS.setdefault(
+    "telegram_script",
+    {
+        "description": "Script (a restricted subset of Python) that calls bridge actions through tg(action, key=value) and returns "
+                       "a value. tg returns the observation dict {ok, status, data, text, error}. Allowed: variables, if/for/while, "
+                       "def/lambda, comprehensions, f-strings, try/except, str/list/dict/set methods, and the names re, json, math, "
+                       "datetime, timedelta, timezone, Counter, defaultdict, print, chat_id. Not allowed: import, open, class, "
+                       "with, await, names or attributes starting with an underscore, str.format (use f-strings), eval, nested "
+                       "scripts or flows. Use `return` for the result. Calls inside keep the bridge mode, chat limits and "
+                       "confirmations; after the owner declines one change, further changes in the run are refused.",
+        "properties": {
+            "code": {"type": "string", "description": "The script body. Up to 12000 characters; `return value` ends it."},
+            "timeout": {"type": "integer", "description": "Seconds for the script itself, 1..300 (default 60); time spent waiting for the owner's buttons is not counted."},
+            "summary": {"type": "string", "description": "One short line: what the script does (shown to the owner)."},
+        },
+        "required": ["code"],
+        "examples": [{"action": "telegram_script", "code": "r = tg('session.dialogs.list', limit=50)\nrows = [d for d in r['data'].get('dialogs', []) if d.get('unread_count', 0) > 0]\nreturn [d['title'] for d in rows]"}],
+    },
+)
 BRIDGE_ACTION_SCHEMAS.setdefault(
     "telegram_ask_user",
     {
@@ -8534,6 +9302,7 @@ CODEX_TG_META_ACTIONS = frozenset(
         'telegram_skill_clear',
         'telegram_memory_search',
         'telegram_ask_user',
+        'telegram_script',
         'telegram_web_search',
         'telegram_web_fetch',
         'telegram_media_download',
@@ -8769,6 +9538,12 @@ CODEX_TG_ACTION_ALIASES = {
     "utility.ask_user": "telegram_ask_user",
     "ask_user": "telegram_ask_user",
     "telegram_ask_user": "telegram_ask_user",
+    "session.script.run": "telegram_script",
+    "session.script": "telegram_script",
+    "tg_script": "telegram_script",
+    "eval_lite": "telegram_script",
+    "telegram_eval_lite": "telegram_script",
+    "telegram_script": "telegram_script",
     "session.chat.interact": "telegram_chat_interact",
     "session.chat.dialogue": "telegram_chat_interact",
     "session.chat.talk": "telegram_chat_interact",
@@ -8901,6 +9676,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.stats.peer",
         "session.stats.messages",
         "session.flow.run",
+        "session.script.run",
         "session.message.get",
         "session.message.link",
         "session.message.replies",
@@ -10764,6 +11540,7 @@ class BridgeContextMixin:
     _bundle['gnx.bridge.execute'] = (False, r'''
 import re
 import os
+import sys
 import asyncio
 import contextlib
 import copy
@@ -10825,6 +11602,10 @@ class BridgeExecuteMixin:
 
     def _bridge_not_allowed(self, action_name: str) -> BridgeActionError:
         needed = self._bridge_eval_blockers() if action_name == "telegram_eval" else []
+        if action_name == "telegram_script":
+            needed = ["включить «скрипты в мосте» (bridge_script)"] if not self.config.get("bridge_script", True) else []
+            if sys.platform in ("win32", "cygwin"):
+                needed.append("Linux или WSL: на чистой Windows скрипты не работают")
         hint = f". Что нужно владельцу: {', '.join(needed)}" if needed else ""
         return BridgeActionError("ACTION_UNAVAILABLE",
                                  f"{action_name} is not allowed in the current bridge mode{hint}")
@@ -11015,6 +11796,7 @@ class BridgeExecuteMixin:
             "telegram_self_username_set",
             "telegram_global_search",
             "telegram_smart_flow",
+            "telegram_script",
             "telegram_account_emoji_status_set",
             "telegram_account_emoji_status_clear",
             "telegram_account_color_set",
@@ -12248,6 +13030,7 @@ from heroku.inline.types import InlineCall
 from herokutl.utils import get_peer_id
 from urllib.parse import urlparse
 from gnx import eval_worker as gnx_eval_worker
+from gnx.paths import ANTIGRAVITY_TOKEN_NAMES
 from gnx.bridge.catalog import (
     BRIDGE_BOTFATHER_ID,
     BRIDGE_CHAT_REF_KEYS,
@@ -12316,8 +13099,11 @@ class BridgeGuardsMixin:
         agy = getattr(self, "agy_pool", None)
         if agy is not None:
             files.append(agy.server_token_file)
+            server_dir = os.path.dirname(agy.server_token_file)
+            files += [os.path.join(server_dir, name)
+                      for name in ANTIGRAVITY_TOKEN_NAMES]
             files += glob.glob(os.path.join(glob.escape(agy.profiles_dir), "*", ".gemini", "antigravity-cli",
-                                            "antigravity-oauth-token"))
+                                            "antigravity-oauth-token*"))
         signature = []
         for path in files:
             with contextlib.suppress(OSError):
@@ -12589,7 +13375,7 @@ class BridgeGuardsMixin:
     async def _bridge_eval_limits(self) -> tuple:
         guarded = await self._bridge_guarded_peers()
         blocked = {uid: why for uid, (_kind, why) in guarded.items()}
-        hidden = {uid for uid, (kind, _why) in guarded.items() if kind == "secret"}
+        hidden = set(guarded)
         for key in self._bridge_parse_chat_list(self.config["bridge_blocked_chats"])[0]:
             blocked.setdefault(key, "this chat is closed for the Telegram bridge")
             hidden.add(key)
@@ -14379,7 +15165,9 @@ class BridgeLoopsMixin:
                     name,
                     BridgeActionError(
                         "BRIDGE_NOT_PERMITTED",
-                        "Code execution is disabled for this provider (privacy mode). Use the regular bridge actions.",
+                        "Code execution is disabled for this provider (privacy mode). Use the regular bridge actions: "
+                        "call telegram_bridge_actions_list for the full list and telegram_agent_tool_help for one "
+                        "action's arguments (telegram_agent_tools_list shows only other modules' tools, not these).",
                     ),
                 )
             return _scrub_secrets_deep(await self._bridge_native_call(chat_id, {
@@ -17187,6 +17975,8 @@ class BridgeProtocolMixin:
         )
         if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
+        if not self.config.get("bridge_script", True) or sys.platform in ("win32", "cygwin"):
+            allowed.discard("telegram_script")
         return {
             name
             for name in allowed
@@ -17707,11 +18497,23 @@ class BridgeProtocolMixin:
             shown = [f"{name}({args})" for name, args in common if name in allowed]
             if shown:
                 prompt += " Common: " + "; ".join(shown) + " - exact names, check utility.tool_help for the full schema."
+        if self._is_codex_tg_action_allowed("telegram_script"):
+            prompt += (
+                " For many calls or for processing their results (loops, filters, counts, dates) use session.script.run "
+                "(args: code, timeout=1..300; check utility.tool_help('session.script.run') first): a short script that calls "
+                "tg('<action>', key=value) for any bridge action and returns what it computed. It has no imports, files, "
+                "network, classes or eval; every tg call is an ordinary bridge call with its usual checks and owner buttons, "
+                "and once the owner declines a change, no further changes run in it."
+            )
         if self._is_codex_tg_action_allowed("telegram_eval"):
+            writes = ("a few plain writes (message, edit, reaction, mark read; up to 5 per run) also run at once, "
+                      "anything else asks the owner for a button" if self._is_yolo_active()
+                      else "the first write asks the owner for a button")
             prompt += (
                 " For custom Telegram tasks use tg_eval (session.command.eval, args: code, timeout=1..300; check utility.tool_help('tg_eval') first); "
-                "respect confirmations and do not repeat completed writes. Reads inside tg_eval run at once; the first write "
-                "asks the owner for a button, and if it is declined do not retry it - report what you found."
+                "a single send, reply or reaction goes through the ordinary tools above, not tg_eval; "
+                "respect confirmations and do not repeat completed writes. Reads inside tg_eval run at once; "
+                f"{writes}, and if it is declined do not retry it - report what you found."
             )
         return prompt
 ''')
@@ -22271,6 +23073,7 @@ import json
 import contextlib
 from datetime import datetime, timezone
 from heroku import utils
+from gnx import eval_lite as gnx_eval_lite
 from gnx import eval_worker as gnx_eval_worker
 from gnx.bridge import flow_values
 from gnx.bridge.catalog import (
@@ -22281,7 +23084,7 @@ from gnx.bridge.catalog import (
     CODEX_TG_FLOW_PARALLEL_LIMIT,
     _BRIDGE_REQUEST,
 )
-from ..base import AI_SKILLS_FILE, _has_secret_shape, _scrub_secrets, logger
+from ..base import AI_SKILLS_FILE, _BRIDGE_PRIVATE, _has_secret_shape, _scrub_secrets, _scrub_secrets_deep, logger
 
 
 class BridgeTgAgentMixin:
@@ -22423,15 +23226,18 @@ class BridgeTgAgentMixin:
         if memory_problem:
             return fail("EVAL_MEMORY", memory_problem)
         ask_write = None
+        free_writes = gnx_eval_worker.YOLO_FREE_WRITES if self._is_yolo_active() else 0
         if self._eval_sandbox_ready():
-            async def ask_write(what):
-                card = {"action": "telegram_eval", "code": code, "_eval_write": what}
+            async def ask_write(what, done=0):
+                card = {"action": "telegram_eval", "code": code, "_eval_write": what,
+                        "_eval_yolo": bool(free_writes), "_eval_free_done": done}
                 return await self._confirm_agent_tool_action(getattr(ctx, "status_entity", None), "telegram_eval", card)
 
         outcome = await self._run_bridge_eval_worker(
             code, timeout=timeout, current_chat_id=current_chat_id, workspace=workspace, action=action,
             source_message=source_message, reply_message=reply_message, reply_user_id=reply_user_id,
             target_peer=target_peer, resolve_peer=resolve_peer, answer=answer, ask_write=ask_write,
+            free_writes=free_writes,
         )
         known = outcome.pop("_known", [])
 
@@ -22503,10 +23309,10 @@ class BridgeTgAgentMixin:
 
     async def _run_bridge_eval_worker(self, code, *, timeout, current_chat_id, workspace, action, source_message,
                                       reply_message, reply_user_id, target_peer, resolve_peer, answer,
-                                      ask_write=None) -> dict:
+                                      ask_write=None, free_writes: int = 0) -> dict:
         worker = gnx_eval_worker
         clock = worker.Clock(timeout + 8)
-        gate = worker.WriteGate(ask_write, clock) if ask_write is not None else None
+        gate = worker.WriteGate(ask_write, clock, free=free_writes) if ask_write is not None else None
         downloads = worker.DownloadBudget(each=64 * 1024 * 1024)
         known = self._bridge_known_secrets()
         blocked, secret_chats = await self._bridge_eval_limits()
@@ -22519,7 +23325,7 @@ class BridgeTgAgentMixin:
             return value if isinstance(value, TLObject) else None
 
         async def h_call(msg):
-            req = worker.dec(msg.get("req"))
+            req = await worker.as_sent(self.client, worker.dec(msg.get("req")))
             fid = getattr(req, "file_id", None)
             number = getattr(req, "file_part", None)
             seen = upload_parts.get(fid, {}) if fid is not None and isinstance(number, int) else {}
@@ -22527,7 +23333,8 @@ class BridgeTgAgentMixin:
             after = seen.get(number + 1, (b"", b""))[0] if seen else b""
             why = worker.request_denied(req, known, carry, prefixes=self._bridge_command_prefixes(),
                                         is_command=self._bridge_text_is_command, blocked_peers=blocked,
-                                        secret_shape=_has_secret_shape, after=after)
+                                        secret_shape=_has_secret_shape, after=after,
+                                        self_id=int(getattr(self, "tg_id", 0) or 0))
             if not why:
                 why = await worker.callback_target_denied(self.client, req, blocked)
             if why:
@@ -22536,8 +23343,8 @@ class BridgeTgAgentMixin:
                 label = ""
                 if gate.allowed is None:
                     with contextlib.suppress(Exception):
-                        label = await self._bridge_target_label(getattr(req, "peer", None))
-                await gate.require(worker.describe_change(req, label))
+                        label = await self._bridge_target_label(worker.target_of(req))
+                await gate.require(worker.describe_change(req, label), worker.simple_change_cost(req))
             data = getattr(req, "bytes", None)
             if fid is not None and isinstance(number, int) and isinstance(data, (bytes, bytearray)):
                 if fid not in upload_parts and len(upload_parts) >= 32:
@@ -22565,9 +23372,9 @@ class BridgeTgAgentMixin:
                 media, dl_dir, self._eval_download_name(media), workspace, thumb=thumb,
                 scrub=(lambda data: worker.scrub_known_bytes(data, known)) if known else None,
             )
-            if path and not planned and _size:
+            if path and _size:
                 try:
-                    downloads.take(_size)
+                    downloads.settle(planned, _size)
                 except worker.Denied:
                     with contextlib.suppress(OSError):
                         os.remove(path)
@@ -22577,13 +23384,13 @@ class BridgeTgAgentMixin:
         async def h_answer(msg):
             text = str(worker.dec(msg.get("text")) or "")
             kw = worker.dec(msg.get("kw")) or {}
-            kw = {k: v for k, v in kw.items() if k in ("reply_to", "parse_mode", "link_preview")}
+            kw = worker.answer_options(kw)
             if worker._secret_in(text, known):
                 raise worker.Denied("the text carries a secret of this userbot (API key, token) - not sent")
             if _has_secret_shape(text):
                 raise worker.Denied("the text is shaped like an API key, token or session - keys never leave through eval")
             if gate is not None:
-                await gate.require(worker.describe_answer(text))
+                await gate.require(worker.describe_answer(text), 1)
             sent = await answer(text, **kw)
             return tl(sent)
 
@@ -22644,6 +23451,116 @@ class BridgeTgAgentMixin:
                            " | ".join(l for l in outcome["stderr"].splitlines() if "[landlock]" in l)[:500])
         outcome["_known"] = known
         return outcome
+
+    async def _tg_act_script(self, ctx) -> BridgeResult:
+        current_chat_id = ctx.current_chat_id
+        action = ctx.action
+        request_text = str(getattr(ctx, "request_text", "") or "")
+
+        def fail(code_name: str, text: str, **data):
+            return BridgeResult(
+                f"<b>Script:</b> {utils.escape_html(text)}", ok=False, effect="read",
+                data=data, error={"code": code_name, "message": text},
+            )
+
+        if not self.config.get("bridge_script", True):
+            return fail("SCRIPT_OFF", "scripts are switched off (bridge_script); call the actions one by one.")
+        if not sys.platform.startswith("linux"):
+            return fail("SCRIPT_UNAVAILABLE", "scripts run on Linux only; call the actions one by one.")
+        code = self._cleanup_codex_bridge_eval_code(action.get("code") or "")
+        if not code:
+            raise RuntimeError("telegram_script requires non-empty code")
+        if len(code) > gnx_eval_lite.MAX_CODE:
+            raise RuntimeError("telegram_script code is too large")
+        memory_problem = self._eval_memory_problem()
+        if memory_problem:
+            return fail("SCRIPT_MEMORY", memory_problem)
+        try:
+            timeout = int(action.get("timeout")) if action.get("timeout") is not None else 60
+        except Exception:
+            timeout = 60
+        timeout = max(1, min(timeout, 300))
+        workspace = await utils.run_sync(self._get_chat_workspace, current_chat_id, "gemini")
+        known = self._bridge_known_secrets()
+        specs = self._bridge_action_specs()
+        private = bool(_BRIDGE_PRIVATE.get())
+
+        async def invoke(name, arguments):
+            obs = await self._bridge_call(current_chat_id, request_text, {**arguments, "action": name})
+            return _scrub_secrets_deep(obs) if private else obs
+
+        def effect_of(name):
+            return str((specs.get(name) or {}).get("effect") or "execute")
+
+        gate = gnx_eval_lite.Gate(invoke, canonical=self._normalize_codex_tg_action_name, effect_of=effect_of)
+        light = self._memory_light()
+        outcome = await gnx_eval_lite.run_script(
+            code, gate, timeout=timeout, workspace=workspace, chat_id=current_chat_id,
+            start_extra={"secret_name_re": self._BRIDGE_SECRET_NAME_RE.pattern,
+                         "secret_dir_parts": list(self._BRIDGE_SECRET_DIR_PARTS),
+                         "deny_roots": self._eval_deny_roots(), "mem_mb": 384 if light else 768},
+            wrap=lambda cmd, env: self._eval_isolation_wrap(cmd, env, workspace, read_only=True),
+        )
+        if "[landlock]" in (outcome.get("stderr") or ""):
+            logger.warning("Gemini: script worker isolation: %s",
+                           " | ".join(l for l in outcome["stderr"].splitlines() if "[landlock]" in l)[:500])
+
+        def clean(text) -> str:
+            text = "" if text is None else str(text)
+            return _scrub_secrets(gnx_eval_worker.scrub_known(text, known))
+
+        calls = [dict(c) for c in outcome.get("calls") or []][:gnx_eval_lite.TRACE_CAP]
+        raw_stdout = clean(outcome.get("stdout")).strip()
+        stdout_truncated = bool(outcome.get("stdout_truncated"))
+        partial = {"stdout": raw_stdout[:8000], "stdout_truncated": stdout_truncated or len(raw_stdout) > 8000, "calls": calls}
+        if outcome.get("timed_out"):
+            text = (f"the script timed out after {timeout}s. Inspect state before retrying: "
+                    f"the calls it already made ({len(calls)}) may have changed things.")
+            return BridgeResult(
+                f"<b>Script:</b> {utils.escape_html(text)}", ok=False, status="unknown", effect="mixed",
+                data={**partial, "outcome_unknown": True}, error={"code": "SCRIPT_TIMEOUT", "message": text},
+            )
+        if outcome.get("error"):
+            error_text = clean(outcome.get("error"))
+            if "exited without an answer" in error_text and outcome.get("stderr"):
+                error_text += " - " + clean(outcome.get("stderr"))[-600:]
+            rejected = error_text.startswith("ScriptError:")
+            shown = self._format_codex_eval_value(raw_stdout, limit=2200)
+            lines = ["<b>Script:</b>"]
+            if shown:
+                lines.append(f"<blockquote expandable><b>stdout</b>\n<code>{utils.escape_html(shown)}</code></blockquote>")
+            lines.append(f"• error: <code>{utils.escape_html(error_text[:1200])}</code>")
+            return BridgeResult(
+                "\n".join(lines), ok=False, effect="mixed" if calls else "read",
+                data={**partial, "error": error_text[:1200], "outcome_unknown": bool(calls)},
+                error={"code": "SCRIPT_REJECTED" if rejected else "SCRIPT_ERROR", "message": error_text[:1200],
+                       "instruction": ("Rewrite the script: it uses something the script runner does not allow."
+                                       if rejected else
+                                       "Inspect state and partial output before retrying: earlier calls may have changed things.")},
+            )
+        result = outcome.get("result")
+        result = None if result is None else clean(result)
+        stdout_text = self._format_codex_eval_value(raw_stdout, limit=2200)
+        result_text = self._format_codex_eval_value(result, limit=2200)
+        lines = ["<b>Script:</b>"]
+        if stdout_text:
+            lines.append(f"<blockquote expandable><b>stdout</b>\n<code>{utils.escape_html(stdout_text)}</code></blockquote>")
+        if result_text:
+            lines.append(f"<blockquote expandable><b>result</b>\n<code>{utils.escape_html(result_text)}</code></blockquote>")
+        if len(lines) == 1:
+            lines.append("• ok")
+        raw_result = "" if result is None else str(result)
+        declined = {}
+        if gate.declined:
+            note = "Вы не подтвердили изменение, после этого скрипт больше ничего не менял."
+            lines.append(f"• {note}")
+            declined = {"ok": False, "error": {
+                "code": "CONFIRMATION_DENIED", "message": note,
+                "instruction": "The owner did not confirm a change. Do not repeat it; say what was and was not done."}}
+            partial = {**partial, "declined": True}
+        return BridgeResult("\n".join(lines), **declined, data={**partial, "result": raw_result[:8000],
+                                                      "result_truncated": len(raw_result) > 8000},
+                            effect="mixed" if gate.changes else "read")
 
     async def _tg_act_smart_flow(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
@@ -28621,6 +29538,7 @@ class TelegramToolsMixin:
     _CODEX_TG_ACTION_DISPATCH = {
         "telegram_chat_interact": Send._tg_act_chat_interact,
         "telegram_eval": Agent._tg_act_eval,
+        "telegram_script": Agent._tg_act_script,
         "telegram_scheduled_send": Send._tg_act_scheduled_send,
         "telegram_send": Send._tg_act_send,
         "telegram_found_module_send": Send._tg_act_found_module_send,
@@ -29814,6 +30732,297 @@ class CliAuthMixin:
         with contextlib.suppress(Exception):
             await call.answer(("Вход: API-ключ" if mode == "api_key" else "Вход: подписка") + note)
 ''')
+    _bundle['gnx.cli.cage'] = (False, r'''
+import os
+import sys
+import shutil
+import contextlib
+from urllib.parse import urlparse
+
+from heroku import utils
+from gnx import cli_sandbox as gnx_cli_sandbox, landlock as gnx_landlock, paths as gnx_paths
+from ..base import _ORCH_TURN, logger
+
+CAGE_PROVIDERS = frozenset({"claude_code", "codex", "opencode", "gh_copilot", "qwen_cli"})
+
+_CAGE_HOME = {
+    "claude_code": {
+        "rw": (".claude",),
+        "ro": (".local/share/claude", ".claude.json"),
+        "guard": (".claude/settings.json", ".claude/settings.local.json", ".claude/plugins", ".claude/skills",
+                  ".claude/commands", ".claude/agents", ".claude/hooks"),
+    },
+    "codex": {
+        "rw": (".codex",),
+        "ro": (".codex/packages",),
+        "guard": (".codex/config.toml", ".codex/plugins", ".codex/hooks.json"),
+    },
+    "opencode": {
+        "rw": (".local/share/opencode", ".local/state/opencode", ".cache/opencode"),
+        "ro": (".config/opencode",),
+        "make": (".config/opencode",),
+        "guard": (),
+    },
+    "gh_copilot": {"rw": (".copilot",), "ro": (".config/gh",), "guard": ()},
+    "qwen_cli": {"rw": (".qwen",), "ro": (), "guard": (".qwen/settings.json",)},
+}
+
+_CAGE_SEED = {
+    ".config/opencode": {
+        ".gitignore": "node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore",
+        "opencode.jsonc": '{\n  "$schema": "https://opencode.ai/config.json"\n}',
+    },
+}
+
+_SYSTEM_TREES = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/dev", "/proc", "/sys", "/run",
+                 "/var/spool", "/var/lib", "/var/backups", "/var/log")
+_SYSTEM_FOLDERS = frozenset(_SYSTEM_TREES) | {"/var", "/opt", "/srv", "/mnt", "/media", "/tmp", "/home", "/root"}
+
+
+class CliCageMixin:
+    def _cli_cage_wanted(self, provider: str) -> bool:
+        return bool(self.config.get("cli_cage", False)) and self.config.get("cli_isolation", True) \
+            and str(provider or "") in CAGE_PROVIDERS
+
+    @staticmethod
+    def _cli_cage_alt_state(provider: str, env: dict, home: str) -> str:
+        profile = os.path.realpath(str((env or {}).get("HOME") or home))
+        if profile != home:
+            return profile
+        codex_home = str((env or {}).get("CODEX_HOME") or "").strip()
+        if provider == "codex" and codex_home and os.path.realpath(codex_home) != os.path.realpath(os.path.join(home, ".codex")):
+            return os.path.realpath(codex_home)
+        return ""
+
+    def _cli_orch_roots(self):
+        ws = str((_ORCH_TURN.get() or {}).get("workspace") or "")
+        if not ws or not os.path.isdir(ws):
+            return [], []
+        role = self._orch_role()
+        return ([ws], []) if role == "worker" else ([], [ws] if role == "master" else [])
+
+    @staticmethod
+    def _cli_install_roots(program: str, env: dict, home: str) -> list:
+        found = []
+
+        def below_home(path: str, depth: int = 2) -> bool:
+            rel = os.path.relpath(path, home)
+            return not rel.startswith("..") and len(rel.split(os.sep)) >= depth
+
+        real = os.path.realpath(program) if program else ""
+        if real and below_home(real):
+            here = os.path.dirname(real)
+            for _ in range(8):
+                if not below_home(here):
+                    break
+                if os.path.isfile(os.path.join(here, "package.json")):
+                    found.append(here)
+                    break
+                here = os.path.dirname(here)
+        node = shutil.which("node", path=str((env or {}).get("PATH") or "")) or ""
+        node = os.path.realpath(node) if node else ""
+        if node and below_home(node):
+            prefix = os.path.dirname(os.path.dirname(node))
+            whole = below_home(prefix) and any(os.path.isdir(os.path.join(prefix, rel))
+                                              for rel in ("lib/node_modules", "include/node"))
+            found.append(prefix if whole else node)
+        return found
+
+    def _cli_cage_plan(self, provider: str, cmd: list, env: dict, workdir: str, chat_id=None, file_paths=None,
+                       extra_roots=(), ro_roots=()) -> dict:
+        home = os.path.realpath(os.path.expanduser("~"))
+        profile = os.path.realpath(str((env or {}).get("HOME") or home))
+        own_root = str(gnx_paths.heroku_root()) if gnx_paths else os.getcwd()
+        installs = gnx_landlock.find_heroku_installs(home, [own_root]) if gnx_landlock else [os.path.realpath(own_root)]
+        table = _CAGE_HOME.get(provider, {"rw": (), "ro": (), "guard": ()})
+        ro, rw, ro_late, hide = [], [], [], []
+
+        program = str(cmd[0]) if cmd else ""
+        for p in (program, os.path.realpath(program) if program else ""):
+            if p and os.path.exists(p):
+                ro.append(p)
+        ro += self._cli_install_roots(program, env, home)
+        for p in (sys.prefix, getattr(sys, "base_prefix", ""), os.path.dirname(os.path.realpath(sys.executable or ""))):
+            if p:
+                ro.append(p)
+        for root in installs:
+            ro += [os.path.join(root, "tg_mcp_server.py"), os.path.join(root, "telegram_mcp_tools.json")]
+            if not (root + os.sep).startswith(home + os.sep):
+                hide.append(root)
+        rw_roots = []
+        alt_state = self._cli_cage_alt_state(provider, env, home)
+        if alt_state:
+            rw.append(alt_state)
+            rw_roots.append(alt_state)
+            if provider == "claude_code":
+                server_claude = os.path.realpath(os.path.join(home, ".claude"))
+                for name, bucket in (("plugins", ro), ("projects", rw)):
+                    link = os.path.join(alt_state, ".claude", name)
+                    target = os.path.realpath(link) if os.path.islink(link) else ""
+                    if target and os.path.isdir(target) and target == os.path.join(server_claude, name):
+                        bucket.append(target)
+                        if bucket is rw:
+                            rw_roots.append(target)
+        else:
+            for rel in table["rw"]:
+                path = os.path.join(home, rel)
+                if os.path.lexists(path) and not os.path.islink(path):
+                    rw.append(path)
+                    rw_roots.append(os.path.realpath(path))
+        for rel in (*table["ro"], *(() if alt_state else table["guard"])):
+            path = os.path.join(home, rel)
+            if os.path.lexists(path) and not os.path.islink(path):
+                (ro_late if any(path.startswith(w + os.sep) for w in rw) else ro).append(path)
+        sandbox_base = os.path.realpath(os.path.join(home, ".gemini", "gnx-workspace"))
+        wd_roots = [sandbox_base] + ([profile] if profile != home else [])
+
+        def secret_dot_folder(path: str) -> bool:
+            if path == sandbox_base or path.startswith(sandbox_base + os.sep):
+                return False
+            rel = os.path.relpath(path, home)
+            return not rel.startswith("..") and rel.split(os.sep)[0].startswith(".")
+
+        for key in (f"{provider}_workdir", "cli_workdir"):
+            with contextlib.suppress(Exception):
+                value = str(self.config.get(key) or "").strip()
+                if value:
+                    configured = os.path.realpath(os.path.normpath(os.path.expanduser(value)))
+                    if not any(configured == r or configured.startswith(r + os.sep) for r in installs) \
+                            and not secret_dot_folder(configured):
+                        wd_roots.append(configured)
+        wd_roots += [os.path.realpath(str(r)) for r in extra_roots if r and not secret_dot_folder(os.path.realpath(str(r)))]
+        chat_ws = ""
+        if chat_id is not None:
+            with contextlib.suppress(Exception):
+                chat_ws = os.path.realpath(self._get_chat_workspace(chat_id))
+                wd_roots.append(chat_ws)
+
+        def under(path: str, roots) -> bool:
+            return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots if r)
+
+        def too_wide(path: str) -> bool:
+            if path == os.sep or any(inner == path or inner.startswith(path.rstrip(os.sep) + os.sep)
+                                     for inner in [home, *installs]):
+                return True
+            return path in _SYSTEM_FOLDERS or any(path.startswith(top + os.sep) for top in _SYSTEM_TREES)
+
+        wd = os.path.realpath(str(workdir or ""))
+        if (not wd or wd == home or not os.path.isdir(wd) or not under(wd, wd_roots) or under(wd, installs)
+                or too_wide(wd) or under(wd, [os.path.join(home, rel) for rel in table["ro"]])):
+            wanted = wd
+            wd = self._cli_sandbox_dir(provider)
+            if not wd:
+                raise RuntimeError(f"нет безопасной рабочей папки для {provider} (~/.gemini/gnx-workspace/{provider})")
+            seen = self.__dict__.setdefault("_cli_cage_fallback_seen", set())
+            if wanted and wanted != os.path.realpath(wd) and (provider, wanted) not in seen:
+                seen.add((provider, wanted))
+                logger.warning("Gemini: the folder %r is not allowed as a working folder inside the CLI cage; %s works in %s.",
+                               wanted, provider, wd)
+        rw.append(wd)
+        rw_roots.append(os.path.realpath(wd))
+        if chat_ws:
+            rw.append(chat_ws)
+            rw_roots.append(chat_ws)
+        for r in extra_roots:
+            if r and os.path.isdir(str(r)):
+                rw.append(os.path.realpath(str(r)))
+                rw_roots.append(os.path.realpath(str(r)))
+        for r in ro_roots:
+            if r and os.path.isdir(str(r)):
+                ro.append(os.path.realpath(str(r)))
+        for fp in file_paths or ():
+            real = os.path.realpath(str(fp or ""))
+            if real and os.path.isfile(real) and not self._bridge_secret_reason(real):
+                ro.append(real)
+        hide += [p for p in gnx_cli_sandbox.SYSTEM_SECRETS if os.path.lexists(p)]
+        sock = str((env or {}).get("GEMINI_MCP_SOCKET") or "")
+        sockets = [sock] if sock else []
+        ports = set(gnx_cli_sandbox.DEFAULT_TCP_PORTS)
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            with contextlib.suppress(Exception):
+                port = urlparse(str((env or {}).get(key) or "")).port
+                if port:
+                    ports.add(int(port))
+        return {"home": home, "ro": ro, "rw": rw, "ro_late": ro_late, "hide": hide, "sockets": sockets,
+                "ports": sorted(ports), "workdir": wd, "rw_roots": rw_roots}
+
+    def _cli_cage_state_dirs(self, provider: str, env: dict) -> None:
+        home = os.path.realpath(os.path.expanduser("~"))
+        if self._cli_cage_alt_state(provider, env, home):
+            return
+        table = _CAGE_HOME.get(provider, {})
+        for rel in (*table.get("rw", ()), *table.get("make", ())):
+            path = os.path.join(home, rel)
+            if not os.path.lexists(path):
+                with contextlib.suppress(OSError):
+                    os.makedirs(path, mode=0o700)
+            seed = _CAGE_SEED.get(rel)
+            if seed and os.path.isdir(path) and not os.path.islink(path) and not os.listdir(path):
+                for name, text in seed.items():
+                    with contextlib.suppress(OSError), open(os.path.join(path, name), "x", encoding="utf-8") as fh:
+                        fh.write(text)
+
+    @staticmethod
+    def _cli_cage_tmpdir(workdir: str) -> str:
+        tmp = os.path.join(workdir, ".tmp")
+        try:
+            if os.path.islink(tmp):
+                os.unlink(tmp)
+            os.makedirs(tmp, mode=0o700, exist_ok=True)
+            if os.path.realpath(tmp) != os.path.join(os.path.realpath(workdir), ".tmp"):
+                return ""
+        except OSError:
+            return ""
+        return tmp
+
+    async def _cli_cage_wrap(self, cmd: list, env: dict, provider: str, workdir: str, chat_id=None, file_paths=None,
+                             extra_roots=(), ro_roots=()):
+        py = sys.executable or "python3"
+        if not await utils.run_sync(gnx_cli_sandbox.available, py):
+            if not getattr(self, "_cli_cage_warned", False):
+                self._cli_cage_warned = True
+                logger.warning("Gemini: the CLI cage is not available on this server (%s) - Landlock is used.",
+                               gnx_cli_sandbox.probe_error())
+            return None
+        env = dict(env or {})
+        try:
+            self._cli_cage_state_dirs(provider, env)
+            plan = self._cli_cage_plan(provider, cmd, env, workdir, chat_id, file_paths, extra_roots, ro_roots)
+            tmp_dir = self._cli_cage_tmpdir(plan["workdir"])
+            if tmp_dir:
+                env["TMPDIR"] = tmp_dir
+            if "PWD" in env:
+                env["PWD"] = plan["workdir"]
+            run_cmd, run_env = gnx_cli_sandbox.wrap(
+                cmd, env, home=plan["home"], keep_ro=plan["ro"], keep_rw=plan["rw"], keep_ro_late=plan["ro_late"],
+                hide=plan["hide"], sockets=plan["sockets"], tcp_ports=plan["ports"], python=py,
+                rw_roots=plan["rw_roots"],
+            )
+        except Exception as exc:
+            logger.warning("Gemini: CLI cage refused to start: %s", exc)
+            raise RuntimeError(f"клетка CLI не собралась ({exc}) - запуск отменён") from exc
+        return run_cmd, run_env, plan["workdir"]
+
+    async def _cli_effective_workdir(self, provider: str, env: dict, workdir: str, chat_id=None, extra_roots=()) -> str:
+        if not self._cli_cage_wanted(provider):
+            return workdir
+        if not await utils.run_sync(gnx_cli_sandbox.available, sys.executable or "python3"):
+            return workdir
+        try:
+            return self._cli_cage_plan(provider, [], dict(env or {}), workdir, chat_id, None, extra_roots)["workdir"]
+        except Exception:
+            return workdir
+
+    async def _cli_isolate(self, cmd: list, env: dict, provider: str, workdir: str, chat_id=None, file_paths=None,
+                           extra_roots=(), ro_roots=()):
+        self._refuse_unprotected_cli()
+        if self._cli_cage_wanted(provider):
+            caged = await self._cli_cage_wrap(cmd, env, provider, workdir, chat_id, file_paths, extra_roots, ro_roots)
+            if caged:
+                return caged
+        run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
+        return run_cmd, run_env, workdir
+''')
     _bundle['gnx.cli.claude_codex'] = (False, r'''
 import re
 import os
@@ -30101,14 +31310,15 @@ class CliClaudeCodexMixin:
             if pool_acc:
                 tried_ids.add(pool_acc.id)
 
-            run_cmd, run_env = self._cli_isolation_wrap(cmd, attempt_env)
+            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, attempt_env, provider, workdir, chat_id, file_paths,
+                                                                *self._cli_orch_roots())
             proc = await asyncio.create_subprocess_exec(
                 *run_cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=run_env,
-                cwd=workdir,
+                cwd=run_dir,
                 start_new_session=True,
                 limit=CLI_LINE_LIMIT,
             )
@@ -30509,7 +31719,7 @@ class CliIsolationMixin:
     def _eval_sandbox_ready(self) -> bool:
         return bool(gnx_landlock and gnx_landlock.supported_abi() >= 1)
 
-    def _eval_isolation_wrap(self, cmd: list, env: dict, workspace: str = "") -> tuple:
+    def _eval_isolation_wrap(self, cmd: list, env: dict, workspace: str = "", read_only: bool = False) -> tuple:
         if not gnx_landlock or gnx_landlock.supported_abi() < 1:
             if not getattr(self, "_eval_landlock_warned", False):
                 self._eval_landlock_warned = True
@@ -30527,7 +31737,8 @@ class CliIsolationMixin:
             os.path.realpath(p) == os.path.realpath(d) or os.path.realpath(d).startswith(os.path.realpath(p) + os.sep)
             for d in deny)]
         return gnx_landlock.wrap(list(cmd), env, deny, allow, python=sys.executable or "python3", isolate=True,
-                                 strict=True, write_roots=[p for p in (workspace, "/dev/null") if p])
+                                 strict=True,
+                                 write_roots=["/dev/null"] if read_only else [p for p in (workspace, "/dev/null") if p])
 
     def _eval_deny_roots(self) -> list:
         home = os.path.expanduser("~")
@@ -31069,7 +32280,7 @@ class CliRunnerMixin:
                     "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
-                    "  - Прочее: session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
+                    "  - Прочее: session.script.run(code) (цикл по обычным действиям моста через tg(action, ...), без файлов и сети) · session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
                 ]
             target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
             if SECRETS_DIRECTIVE_RU not in "\n".join(sys_parts):
@@ -31296,6 +32507,8 @@ class CliRunnerMixin:
 
                     return _scrub_secrets("\n".join(stdout_lines).strip())
 
+            cage_rw, cage_ro = self._cli_orch_roots()
+            workdir = await self._cli_effective_workdir(provider, env, workdir, chat_id, cage_rw)
             if provider in {"claude_code", "codex"}:
                 return await self._run_claude_or_codex_cli(
                     provider=provider,
@@ -31337,10 +32550,11 @@ class CliRunnerMixin:
                     yolo=yolo, files=file_paths, workdir=workdir,
                 ))
             matched_k = self._match_session_key(chat_id)
-            run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
+            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, env, provider, workdir, chat_id, file_paths,
+                                                                cage_rw, cage_ro)
             proc = await asyncio.create_subprocess_exec(
                 *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True,
+                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=run_dir, start_new_session=True,
                 **({"limit": CLI_LINE_LIMIT} if provider == "opencode" else {}),
             )
             if matched_k and matched_k in self._request_sessions:
@@ -37184,20 +38398,20 @@ class CommandsSubscriptionsMixin:
             buckets = g.get("buckets", [])
             if len(buckets) == 1:
                 b = buckets[0]
-                pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                pct, tail = nexus_agy_pool.usage_bucket_view(b)
                 bar = self._ascii_bar(pct)
                 w = str(b.get("window") or "")
                 w_lbl = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                st = f"{self._ui_icon('spark', '◈')} Ready" if pct >= 99.5 else f"{pct:.1f}%"
+                st = tail or (f"{self._ui_icon('spark', '◈')} Ready" if pct >= 99.5 else f"{pct:.1f}%")
                 out.append(f"  <code>{label:<12}</code> {bar} <code>{pct:5.1f}%</code> ({w_lbl}) {st}")
             else:
                 out.append(f"  {self._ui_icon('spark', '◈')} <b>{utils.escape_html(label)}</b>")
                 for b in buckets:
                     w = str(b.get("window") or "")
                     w_lbl = "5-Hour" if w == "5h" else ("Weekly" if w == "weekly" else w)
-                    pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                    pct, tail = nexus_agy_pool.usage_bucket_view(b)
                     bar = self._ascii_bar(pct)
-                    st = f"{self._ui_icon('ok', '✓')} Ready" if pct >= 99.5 else ""
+                    st = tail or (f"{self._ui_icon('ok', '✓')} Ready" if pct >= 99.5 else "")
                     out.append(f"    <code>{w_lbl:<7}</code> {bar} <code>{pct:5.1f}%</code> {st}".rstrip())
         return out or ["  <i>нет данных</i>"]
 
@@ -37214,9 +38428,9 @@ class CommandsSubscriptionsMixin:
             for b in buckets[:2]:
                 w = str(b.get("window") or "")
                 w_lbl = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                pct = float(b.get("remaining_fraction", 0.0) or 0.0) * 100.0
+                pct, tail = nexus_agy_pool.usage_bucket_view(b)
                 bar = self._minimal_bar(pct, width=6)
-                parts.append(f"{w_lbl} {bar} <code>{pct:.0f}%</code>")
+                parts.append(f"{w_lbl} {bar} <code>{pct:.0f}%</code>" + (f" {tail}" if tail else ""))
             if parts:
                 out.append(f"   <code>{label:<10}</code> · " + " · ".join(parts))
         return out or ["   <i>нет данных</i>"]
@@ -37403,7 +38617,7 @@ class CommandsSubscriptionsMixin:
             if sub == "sync":
                 email, changed = agy_pool.sync_server_active_account(force=True)
                 if not email:
-                    return await self._ui_answer(message, "⚠️ Файл <code>antigravity-oauth-token</code> на сервере не найден.")
+                    return await self._ui_answer(message, "⚠️ Файл входа agy (<code>antigravity-oauth-token</code> или <code>antigravity-oauth-token-unified</code>) на сервере не найден.")
                 masked = nexus_agy_pool.mask_email(email)
                 return await self._ui_answer(
                     message,
@@ -37476,7 +38690,7 @@ class CommandsSubscriptionsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Для Antigravity выполните <code>agy login</code> на сервере (затем <code>.gsubs agy sync</code>) "
-                    "или ответьте на JSON <code>antigravity-oauth-token</code> командой <code>.gsubs agy add</code>."
+                    "или ответьте на JSON файла входа (<code>antigravity-oauth-token</code> или <code>-unified</code>) командой <code>.gsubs agy add</code>."
                 )
 
             return await self._ui_answer(
@@ -37488,6 +38702,14 @@ class CommandsSubscriptionsMixin:
         pool = getattr(self, "cli_subs_pool", None)
         if not pool:
             return await self._ui_answer(message, "❌ Движок пула подписок <code>cli_subs_pool</code> не загружен.")
+
+        if sub in {"auto", "autorefresh"} and tab == "claude":
+            want = _parse_switch(rest.lower())
+            if rest and want is None:
+                return await self._ui_answer(message, "⚠️ Использование: <code>.gsubs claude auto on|off</code>")
+            new_val = pool.set_claude_renewal(want)
+            state_txt = "ВКЛ (выбранный аккаунт, перед окончанием срока)" if new_val else "ВЫКЛ"
+            return await self._ui_answer(message, f"⏱ <b>Авто-обновление токена Claude:</b> <code>{state_txt}</code>")
 
         if sub == "sync":
             acc_id, changed = pool.sync_server_claude(force=True) if tab == "claude" else pool.sync_server_codex(force=True)
@@ -42134,6 +43356,7 @@ class NexusCliSubsPool:
         self.home_dir = os.path.abspath(home_dir or os.path.expanduser("~"))
         self.registry_path = os.path.join(self.pool_dir, "pool.json")
         self._server_hints: Dict[str, str] = {}
+        self._renew_tried: Dict[str, float] = {}
         os.makedirs(self.pool_dir, exist_ok=True)
         for p in self.PROVIDERS:
             os.makedirs(os.path.join(self.pool_dir, p), exist_ok=True)
@@ -42174,6 +43397,8 @@ class NexusCliSubsPool:
             with contextlib.suppress(TypeError, ValueError):
                 bucket["rr_index"] = int(pb.get("rr_index") or 0)
             bucket["active_id"] = str(pb.get("active_id") or "")
+            if pb.get("token_renewal_off"):
+                bucket["token_renewal_off"] = True
             if isinstance(pb.get("accounts"), dict):
                 bucket["accounts"] = pb["accounts"]
             if isinstance(pb.get("ignored_server_ids"), list):
@@ -42979,6 +44204,107 @@ class NexusCliSubsPool:
             )
         return f"⏳ {title}: все {noun} на паузе по лимиту (ближайший {soonest.label} через {wait_txt})."
 
+    def _cli_env(self, acc: CliSubAccount, proxy: str) -> dict:
+        env = os.environ.copy()
+        env["NO_COLOR"] = "1"
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy"):
+            env.pop(k, None)
+        if proxy:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env[k] = proxy
+        return self.prepare_env(acc, env)
+
+    _RENEW_MARGIN = 240.0
+    _RENEW_PAUSE = 900.0
+
+    def get_claude_renewal(self) -> bool:
+        return not self._load_registry()["claude"].get("token_renewal_off")
+
+    def set_claude_renewal(self, value: Optional[bool] = None) -> bool:
+        reg = self._load_registry()
+        new = bool(reg["claude"].get("token_renewal_off")) if value is None else bool(value)
+        reg["claude"]["token_renewal_off"] = not new
+        self._save_registry(reg)
+        return new
+
+    def _claude_oauth(self, acc: CliSubAccount) -> Optional[dict]:
+        root = self.home_dir if (acc.server_linked and acc.auth_kind == "oauth") else acc.profile_dir
+        try:
+            oauth = _read_json_file(os.path.join(root, ".claude", ".credentials.json"))["claudeAiOauth"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return oauth if isinstance(oauth, dict) else None
+
+    def claude_token_left(self, acc: CliSubAccount) -> Optional[float]:
+        oauth = self._claude_oauth(acc)
+        if not oauth or not oauth.get("refreshToken"):
+            return None
+        try:
+            return float(oauth.get("expiresAt") or 0.0) / 1000.0 - time.time()
+        except (TypeError, ValueError):
+            return None
+
+    def claim_claude_renewal(self) -> str:
+        if not self.get_claude_renewal():
+            return ""
+        for synced in (False, True):
+            if synced:
+                self.sync_server_claude()
+            acc = self.resolve_account_identifier("claude", "")
+            if not acc or not acc.enabled or not acc.logged_in or acc.auth_kind != "oauth":
+                return ""
+            left = self.claude_token_left(acc)
+            if left is None or left > self._RENEW_MARGIN:
+                return ""
+            if time.time() - self._renew_tried.get(acc.id, 0.0) < self._RENEW_PAUSE:
+                return ""
+        self._renew_tried[acc.id] = time.time()
+        return acc.id
+
+    def retry_claude_renewal_soon(self, acc_id: str) -> None:
+        acc = self.resolve_account_identifier("claude", acc_id)
+        if acc and (self.claude_token_left(acc) or 0.0) > 0:
+            self._renew_tried.pop(acc_id, None)
+
+    async def renew_claude_token(
+        self, acc_id: str, *, claude_bin: str = "claude", proxy: str = "", timeout: float = 60
+    ) -> Tuple[bool, str]:
+        acc = self.resolve_account_identifier("claude", acc_id)
+        if not acc:
+            return False, "аккаунт не найден"
+        chosen = self.resolve_account_identifier("claude", "")
+        if not (self.get_claude_renewal() and chosen and chosen.id == acc.id
+                and acc.enabled and acc.logged_in and acc.auth_kind == "oauth"):
+            return False, "выбор изменился, токен не трогаю"
+        proc = await asyncio.create_subprocess_exec(
+            claude_bin, "auth", "status", "--json",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=self._cli_env(acc, proxy),
+            cwd=self.home_dir if acc.server_linked else acc.profile_dir,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        left = self.claude_token_left(acc)
+        if left is not None and left > self._RENEW_MARGIN:
+            if acc.server_linked:
+                self.sync_server_claude()
+            return True, "токен обновлён"
+        oauth = self._claude_oauth(acc)
+        if oauth is not None and not oauth.get("refreshToken"):
+            reg = self._load_registry()
+            info = reg["claude"]["accounts"].get(acc.id)
+            if isinstance(info, dict):
+                info["logged_in"] = False
+                info["last_error"] = "вход отклонён сервером"
+                self._save_registry(reg)
+            return False, "вход отклонён - войдите в claude заново"
+        return False, "токен не обновился, повторю позже"
+
     def prepare_env(self, acc: CliSubAccount, base_env: Optional[dict] = None) -> dict:
         env = dict(base_env or os.environ)
         if acc.provider == "claude":
@@ -43191,12 +44517,7 @@ class NexusCliSubsPool:
         if not acc:
             raise RuntimeError(self.describe_unavailable_reason(prov))
 
-        env = os.environ.copy()
-        env["NO_COLOR"] = "1"
-        if proxy:
-            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                env[k] = proxy
-        env = self.prepare_env(acc, env)
+        env = self._cli_env(acc, proxy)
 
         note_parts = []
         info = self._load_registry()[prov]["accounts"].get(acc.id, {})
@@ -43251,7 +44572,10 @@ class NexusCliSubsPool:
             if os.path.isfile(creds_file):
                 with contextlib.suppress(Exception):
                     c_data = _read_json_file(creds_file)
-                    access_tok = str((c_data.get("claudeAiOauth") or {}).get("accessToken") or "").strip()
+                    oauth = c_data.get("claudeAiOauth") or {}
+                    access_tok = str(oauth.get("accessToken") or "").strip()
+                    if "claudeAiOauth" in c_data and not (access_tok or oauth.get("refreshToken")):
+                        logged_in = info["logged_in"] = False
 
             usage_ok = False
             if access_tok:
@@ -50743,6 +52067,7 @@ _ADV_TITLES = {
     "cli_models": "Модели CLI",
     "cli_effort": "Усилие рассуждений CLI",
     "cli_isolation": "Изоляция файлов",
+    "cli_cage": "Клетка CLI (бета)",
     "cli_yolo": "Полный доступ CLI",
     "cli_api_auth": "CLI по API-ключу",
     "cli_workdir": "Рабочая папка CLI",
@@ -50803,6 +52128,7 @@ _ADV_TITLES = {
     "response_divider": "Разделитель ответа",
     "bridge_enabled": "Доступ к Telegram",
     "bridge_eval": "Eval (Python в боте)",
+    "bridge_script": "Скрипты в мосте (урезанный eval)",
     "bridge_mode": "Что разрешено в Telegram",
     "bridge_confirm_threshold": "Когда спрашивать кнопкой",
     "api_bridge": "Мост для API-провайдеров",
@@ -50841,6 +52167,9 @@ _ADV_HELP = {
                       "Что именно можно - в «Что разрешено в Telegram».",
     "bridge_mode": "Насколько далеко модель может зайти в Telegram. Работает, когда включён «Доступ к Telegram».",
     "bridge_confirm_threshold": "Перед какими действиями в Telegram модуль спросит тебя кнопкой.",
+    "bridge_script": "Модель может написать короткий скрипт из вызовов обычных действий моста (цикл, фильтр, подсчёт). "
+                     "Без файлов, импортов и сети; каждое действие внутри проверяется и спрашивает кнопкой так же, как отдельный вызов. "
+                     "Работает на любом движке с мостом, нужен «Доступ к Telegram».",
     "bridge_eval": "Позволяет модели выполнять Python: нужен ещё «Доступ к Telegram» и режим «всё». Каждый запуск - "
                    "по кнопке, в отдельном процессе без сессии и ключей. На OpenCode, Qwen и Copilot закрыт.",
 }
@@ -51922,6 +53251,7 @@ class GcfgPanelsMixin:
             else:
                 fields["bridge"] = {"label": "Мост (все API-провайдеры)", "type": "bool", "config_key": "api_bridge", "section": "api"}
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "api"}
+            fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "api"}
         spec = self._provider_spec(provider)
         base_cfg = spec.get("base_url_config")
         if base_cfg:
@@ -51939,7 +53269,9 @@ class GcfgPanelsMixin:
             fields["workdir"] = {"label": "Рабочая папка CLI", "type": "str", "config_key": f"{provider}_workdir", "section": "cli"}
             fields["yolo"] = {"label": "YOLO (полный доступ)", "type": "bool", "config_key": f"{provider}_yolo", "section": "cli"}
             fields["isolation"] = {"label": "Изоляция файлов (все CLI)", "type": "bool", "config_key": "cli_isolation", "section": "cli"}
+            fields["cage"] = {"label": "Клетка CLI (бета)", "type": "bool", "config_key": "cli_cage", "section": "cli"}
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "cli"}
+            fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "cli"}
             fields["agent_log"] = {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log", "section": "cli"}
             fields["cmdlog"] = {"label": "Лог команд", "type": "bool", "config_key": "show_agent_commands", "section": "cli"}
             fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "cli"}
@@ -52964,12 +54296,14 @@ class GcfgPanelsMixin:
         fields["workdir"] = {"label": "Рабочая папка", "type": "str", "config_key": f"{cli_provider}_workdir", "section": "binary"}
         fields["yolo"] = {"label": "🖥 Полный доступ", "type": "bool", "config_key": yolo_map.get(cli_provider, ""), "section": "binary"}
         fields["isolation"] = {"label": "🔒 Изоляция (все CLI)", "type": "bool", "config_key": "cli_isolation", "section": "binary"}
+        fields["cage"] = {"label": "Клетка CLI (бета)", "type": "bool", "config_key": "cli_cage", "section": "binary"}
         fields["sys_prompt"] = {"label": "Системный промпт", "type": "str", "config_key": sys_prompt_map.get(cli_provider, ""), "section": "gen"}
         fields["agent_log"] = {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log", "section": "gen"}
         fields["cmdlog"] = {"label": "Лог команд", "type": "bool", "config_key": "show_agent_commands", "section": "gen"}
         fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "gen"}
         if cli_provider not in PRIVACY_CLI_PROVIDERS:
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "gen"}
+        fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "gen"}
         if cli_provider in self.CLI_EFFORT_CHOICES:
             fields["reasoning"] = {"label": "🧠 Рассуждения", "type": "choice", "config_key": f"{cli_provider}_reasoning_effort", "choices": list(self.CLI_EFFORT_CHOICES[cli_provider]), "section": "gen"}
         if cli_provider == "claude_code":
@@ -52992,6 +54326,22 @@ class GcfgPanelsMixin:
         else:
             status = ("Изоляция файлов: <b>вкл</b> - Claude, Codex, OpenCode… физически не открывают сессию, ключи "
                       "и базу бота (запрет ядра Linux).")
+            if self.config.get("cli_cage", False):
+                try:
+                    from gnx import cli_sandbox as sb
+                    built = sb.known()
+                except Exception:
+                    built = False
+                if built is False:
+                    status += (" Клетка CLI включена, но на этом сервере её не собрать (нужны root и пространства имён "
+                               "Linux): CLI работают с изоляцией файлов, как раньше.")
+                elif built is None:
+                    status += (" Клетка CLI включена: сможет ли сервер её собрать, выяснится при первом запуске агента.")
+                else:
+                    status += (" Клетка CLI: <b>вкл</b> - они работают в той же песочнице, что agy: без домашней папки, "
+                               "/run и записи в систему.")
+            else:
+                status += " Клетка CLI: <b>выкл</b> - строже защита включается кнопкой «Клетка CLI (бета)» ниже."
         agy = re.sub(r"<[^>]+>", "", self._gcfg_agy_sandbox_note()).replace("🔒 ", "").replace("⚠️ ", "")
         return status, agy
 
@@ -54768,16 +56118,44 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import time
 import nexus_agy_pool
 from heroku import utils
 from heroku.inline.types import InlineCall
 from gnx import paths as gnx_paths
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import _scrub_secrets, _spawn
+from ..base import _scrub_secrets, _spawn, logger
 
 
 class GsubsPanelsMixin:
+    async def _claude_token_tick(self) -> None:
+        pool = getattr(self, "cli_subs_pool", None)
+        if not pool or self._cli_pool_auth_kind("claude_code") != "oauth":
+            return
+        binary = self._get_cli_binary("claude_code")
+        acc_id = pool.claim_claude_renewal() if binary else ""
+        if not acc_id:
+            return
+        try:
+            await self._gsubs_region_guard("claude")
+            proxy = await self._net_proxy_async("accounts")
+        except Exception:
+            pool.retry_claude_renewal_soon(acc_id)
+            raise
+        ok, note = await pool.renew_claude_token(acc_id, claude_bin=binary, proxy=proxy)
+        logger.log(logging.INFO if ok else logging.WARNING, "Gemini: вход Claude: %s", note)
+
+    async def _claude_token_loop(self) -> None:
+        while True:
+            await asyncio.sleep(120)
+            try:
+                await self._claude_token_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Gemini: вход Claude не обновлён: %s", _scrub_secrets(str(exc)))
+
     async def _gsubs_close_cb(self, call: InlineCall):
         await self._close_fast_panel_call(call, "<b>Панель подписок закрыта.</b>")
 
@@ -55044,7 +56422,8 @@ class GsubsPanelsMixin:
                     for b in g.get("buckets") or []:
                         w = str(b.get("window") or "")
                         w = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                        vals.append((w, round(float(b.get("remaining_fraction", 0.0) or 0.0) * 100)))
+                        pct, when = nexus_agy_pool.usage_bucket_view(b)
+                        vals.append((w, round(pct), when))
                     if vals:
                         quotas.append((name, vals, ""))
                 entries.append({
@@ -55086,11 +56465,14 @@ class GsubsPanelsMixin:
 
         def short_quotas(quotas):
             parts = []
-            for name, vals, _ in quotas:
+            for name, vals, tail in quotas:
                 if len(vals) == 1 and not vals[0][0]:
-                    parts.append(f"{name} {vals[0][1]}%")
+                    when = tail.split(" · ")[0]
+                    parts.append(f"{name} {vals[0][1]}%" + (f" {when}" if when else ""))
                 elif vals:
-                    parts.append(f"{name.split('/')[0]} {min(p for _, p in vals)}%")
+                    low = min(vals, key=lambda v: v[1])
+                    when = low[2] if len(low) > 2 else ""
+                    parts.append(f"{name.split('/')[0]} {low[1]}%" + (f" {when}" if when else ""))
             return " · ".join(parts)
 
         out = [f"<h3>{icon} Подписки · {esc(title)}</h3>", [btns[0]] if btns else [], f"<p>{meta}</p>"]
@@ -55104,11 +56486,12 @@ class GsubsPanelsMixin:
             if e["quotas"]:
                 rows = []
                 for name, vals, tail in e["quotas"]:
-                    for w, pct in vals:
+                    for w, pct, *own in vals:
                         label = f"{name} {w}".strip()
+                        when = own[0] if own else tail
                         rows.append(
                             f"<tr><td>{esc(label)}</td><td>{self._ascii_bar(pct, width=10)} <b>{pct}%</b>"
-                            + (f" {esc(tail)}" if tail else "") + "</td></tr>"
+                            + (f" {esc(when)}" if when else "") + "</td></tr>"
                         )
                 out.append(f"<table>{''.join(rows)}</table>")
             foot = [f"обновлено {esc(e['age'])}"] if e["age"] else []
@@ -55218,6 +56601,8 @@ class GsubsPanelsMixin:
         cli_prov = "claude_code" if tab == "claude" else "codex"
         keys_in_use = self._cli_pool_auth_kind(cli_prov) != "oauth"
         mode_short = f"{'FAILOVER' if mode == 'failover' else 'RR'} (ключи)" if keys_in_use else "ТОЛЬКО ВЫБРАННЫЙ"
+        auto_short = ("ON" if pool.get_claude_renewal() else "OFF") if tab == "claude" and not keys_in_use else ""
+        auto_hint = " · auto [on|off]" if auto_short else ""
 
         key_stats = (pool.key_stats(tab) if hasattr(pool, "key_stats") else {}) if keys_in_use else {}
         cfg_keys = self._gsubs_config_keys(tab) if keys_in_use else []
@@ -55248,19 +56633,24 @@ class GsubsPanelsMixin:
 
         if is_min:
             lines = [
-                f"{self._ui_icon('cli', '#')} <b>{title_txt} Subs</b> · <code>{mode_short.lower()}</code> · {len(accounts)}",
+                f"{self._ui_icon('cli', '#')} <b>{title_txt} Subs</b> · <code>{mode_short.lower()}</code>"
+                + (f" · token <code>{auto_short.lower()}</code>" if auto_short else "") + f" · {len(accounts)}",
                 *meta_extra,
             ]
         elif is_ascii:
             meta = [
-                f"{self._ui_icon('cli', '>')} <b>CLI:</b> <code>{title_txt}</code> · <b>Режим:</b> <code>{mode_short}</code> · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
+                f"{self._ui_icon('cli', '>')} <b>CLI:</b> <code>{title_txt}</code> · <b>Режим:</b> <code>{mode_short}</code>"
+                + (f" · <b>Авто-токен:</b> <code>{auto_short}</code>" if auto_short else "")
+                + f" · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
                 *meta_extra,
             ]
             sections = [meta]
         else:
             lines = [
                 f"{self._ui_icon('cli', '🖥')} <b>Подписки · {title_txt}</b>",
-                f"• <b>Режим:</b> <code>{mode_short}</code> · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
+                f"• <b>Режим:</b> <code>{mode_short}</code>"
+                + (f" · <b>Авто-токен:</b> <code>{auto_short}</code>" if auto_short else "")
+                + f" · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
                 *meta_extra,
             ]
 
@@ -55337,7 +56727,7 @@ class GsubsPanelsMixin:
             body = self._ui_ascii_panel(panel_title, sections, footer=panel_footer)
             if notice:
                 body += f"\n\n{self._ui_icon('info', '[i]')} {notice}"
-            body += f"\n\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            body += f"\n\n<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
         else:
             if acc_entries:
                 lines.append("")
@@ -55347,7 +56737,7 @@ class GsubsPanelsMixin:
             if notice:
                 lines.append(f"\n{'·' if is_min else self._ui_icon('info', 'ℹ️')} {notice}")
             lines.append(
-                f"\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+                f"\n<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             )
             body = "\n".join(lines)
 
@@ -55359,6 +56749,8 @@ class GsubsPanelsMixin:
             ],
         ]
         ctrl_row = [{"text": f"⇄ {mode_short}", "data": f"gemini:gsubs_mode:{tab}"}] if keys_in_use else []
+        if auto_short:
+            ctrl_row.append({"text": (f"Токен: {auto_short}" if is_min else f"⏱ Авто-токен: {auto_short}"), "data": f"gemini:gsubs_auto:{tab}"})
         if tab == "codex":
             ctrl_row.append({"text": ("Войти по коду" if is_min else "🔑 Войти по коду"), "data": "gemini:gsubs_login:codex"})
         if ctrl_row:
@@ -55406,6 +56798,8 @@ class GsubsPanelsMixin:
                     "active": acc.id == active_id, "quotas": quotas, "age": age or "", "note": note,
                 })
             meta_bits = [utils.escape_html(mode_short.lower().capitalize()), f"аккаунтов <b>{len(accounts)}</b>"]
+            if auto_short:
+                meta_bits.insert(1, f"авто-токен <b>{auto_short}</b>")
             if key_stats.get("total", 0) > 0:
                 meta_bits.append(
                     f"ключей <b>{key_stats['total']}</b> (ok {key_stats['ok']} · bad {key_stats['invalid']}"
@@ -55413,7 +56807,7 @@ class GsubsPanelsMixin:
             meta = " · ".join(meta_bits)
             if cfg_new:
                 meta += f"<br><i>В конфиге ещё {cfg_new} ключ(ей) не в пуле - «Из конфига».</i>"
-            hint = f"<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            hint = f"<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             empty = utils.escape_html(server_hint) if server_hint and not accounts else (
                 f"Пул пуст. Добавьте токен/ключ: <code>.gsubs {tab} add</code>.")
             text = self._rich_panel_text(text, self._gsubs_rich_sections(
@@ -55620,6 +57014,15 @@ class GsubsPanelsMixin:
             await self._panel_edit(call, text, btns)
             with contextlib.suppress(Exception):
                 await call.answer("✅ Синхронизировано" if changed else "Обновлено")
+            return
+
+        if action == "gsubs_auto" and tab == "claude":
+            new_val = pool.set_claude_renewal()
+            state_txt = "ВКЛ (выбранный аккаунт, перед окончанием срока)" if new_val else "ВЫКЛ"
+            text, btns = self._gsubs_view(tab=tab, notice=f"Авто-токен: <code>{state_txt}</code>")
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer(f"Авто-токен: {'ON' if new_val else 'OFF'}")
             return
 
         if action == "gsubs_mode":
@@ -63436,6 +64839,7 @@ try:
 except ImportError:
     _gnx_paths = None
 from gnx import safe_fs as _safe_fs
+from gnx.providers.cli_subs_pool import _bucket_reset_ts, _fmt_reset_eta
 
 DEFAULT_SERVER_CLI_DIR = str(_gnx_paths.antigravity_cli_dir()) if _gnx_paths else os.path.expanduser("~/.gemini/antigravity-cli")
 DEFAULT_SERVER_TOKEN_FILE = str(_gnx_paths.antigravity_token_file()) if _gnx_paths else os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
@@ -63443,6 +64847,15 @@ DEFAULT_POOL_DIR = str(_gnx_paths.antigravity_pool_dir()) if _gnx_paths else os.
 DEFAULT_AGY_BIN = _gnx_paths.agy_bin_path() if _gnx_paths else (shutil.which("agy") or os.path.expanduser("~/.local/bin/agy"))
 
 API_KEY_PROFILE_DIRNAME = "apikey"
+
+
+def usage_bucket_view(bucket: dict) -> Tuple[float, str]:
+    pct = float(bucket.get("remaining_fraction", 0.0) or 0.0) * 100.0
+    reset_ts = _bucket_reset_ts({"resets_at": bucket.get("reset_time")})
+    if reset_ts and reset_ts <= time.time():
+        return 100.0, "↻ сброшен"
+    eta = "" if pct >= 99.5 else _fmt_reset_eta(reset_ts)
+    return pct, f"↻ {eta}" if eta else ""
 
 
 def parse_agy_models_output(text: str) -> List[str]:
@@ -63845,7 +65258,7 @@ class NexusAgyPool:
         self.profiles_dir = os.path.join(self.pool_dir, "profiles")
         self.registry_path = os.path.join(self.pool_dir, "pool.json")
         self.server_cli_dir = os.path.abspath(server_cli_dir)
-        self.server_token_file = os.path.abspath(server_token_file)
+        self._server_token_pinned = None if server_token_file == DEFAULT_SERVER_TOKEN_FILE else os.path.abspath(server_token_file)
         os.makedirs(self.profiles_dir, mode=0o700, exist_ok=True)
         with contextlib.suppress(Exception):
             os.chmod(self.pool_dir, 0o700)
@@ -63984,7 +65397,8 @@ class NexusAgyPool:
 
         self._link_server_mcp_config(profile_home)
         self._ensure_profile_identity(profile_home, profile_cli, profile_config)
-        token_path = os.path.join(profile_cli, "antigravity-oauth-token")
+        token_path = str(_gnx_paths.freshest_token_file(profile_cli)) if _gnx_paths else os.path.join(
+            profile_cli, "antigravity-oauth-token")
         return profile_home, token_path
 
     def supports_isolated_machine_id(self) -> bool:
@@ -64134,8 +65548,19 @@ class NexusAgyPool:
             reg["ignored_server_emails"] = [x for x in ign if x != em]
             self._save_registry(reg)
 
+    @property
+    def server_token_file(self) -> str:
+        if self._server_token_pinned:
+            return self._server_token_pinned
+        return str(_gnx_paths.antigravity_token_file()) if _gnx_paths else DEFAULT_SERVER_TOKEN_FILE
+
+    @server_token_file.setter
+    def server_token_file(self, value: str) -> None:
+        self._server_token_pinned = os.path.abspath(value) if value else None
+
     def sync_server_active_account(self, force: bool = False) -> Tuple[Optional[str], bool]:
-        token_data = self._read_token_file(self.server_token_file)
+        server_file = self.server_token_file
+        token_data = self._read_token_file(server_file)
         if not token_data:
             return None, False
         email_peek = str(token_data.get("id_token_email") or "").strip().lower()
@@ -64147,7 +65572,7 @@ class NexusAgyPool:
             reg_peek["ignored_server_emails"] = [x for x in ignored if x != email_peek]
             self._save_registry(reg_peek)
 
-        mtime = os.path.getmtime(self.server_token_file)
+        mtime = os.path.getmtime(server_file)
         fp = _token_fingerprint(token_data)
         email_raw = str(token_data.get("id_token_email") or "").strip().lower()
 
@@ -64852,8 +66277,8 @@ class NexusAgyPool:
             for b in g.get("buckets", []):
                 w = str(b.get("window") or "")
                 w_short = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                pct = int(round(float(b.get("remaining_fraction", 0.0) or 0.0) * 100))
-                b_strs.append(f"{w_short}: <code>{pct}%</code>")
+                pct, tail = usage_bucket_view(b)
+                b_strs.append(f"{w_short}: <code>{int(round(pct))}%</code>" + (f" {tail}" if tail else ""))
             if b_strs:
                 parts.append(f"<b>{label}</b> ({', '.join(b_strs)})")
         ts = float(usage_cache.get("ts") or 0)
@@ -65660,6 +67085,7 @@ try:
     from gnx.bridge import web as gnx_part_bridge_web
     from gnx.cli import agy as gnx_part_cli_agy
     from gnx.cli import auth as gnx_part_cli_auth
+    from gnx.cli import cage as gnx_part_cli_cage
     from gnx.cli import claude_codex as gnx_part_cli_claude_codex
     from gnx.cli import isolation as gnx_part_cli_isolation
     from gnx.cli import models as gnx_part_cli_models
@@ -65843,6 +67269,7 @@ class GeminiNexus(
     gnx_part_bridge_web.BridgeWebMixin,
     gnx_part_cli_agy.CliAgyMixin,
     gnx_part_cli_auth.CliAuthMixin,
+    gnx_part_cli_cage.CliCageMixin,
     gnx_part_cli_claude_codex.CliClaudeCodexMixin,
     gnx_part_cli_isolation.CliIsolationMixin,
     gnx_part_cli_models.CliModelsMixin,
@@ -65891,7 +67318,7 @@ class GeminiNexus(
     loader.Module,
 ):
     "GeminiNexus - MULTIMODAL AI INTEGRATION SYSTEM (GNX-Core v1.0). Unified AI, Persistent Memory, Telegram Native MCP Bridge."
-    BANNER_URL = "https://files.catbox.moe/wiad8s.mp4"
+    BANNER_URL = "https://files.catbox.moe/kv80i7.mp4"
     strings = {
         "name": "GeminiNexus",
         "codex_tg_action_disabled": "<tg-emoji emoji-id=5938215362473496448>🚫</tg-emoji> <b>Telegram bridge выключен.</b>",
@@ -66889,6 +68316,14 @@ class GeminiNexus(
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue(
+                    "cli_cage", False,
+                    "Клетка для CLI-агентов (Claude Code, Codex, OpenCode, Copilot, Qwen): та же песочница, что у agy. "
+                    "Домашняя папка скрыта, система только для чтения, /run пуст. Агент видит свою рабочую папку "
+                    "(не папку бота), свой вход и файлы моста. Строже Landlock; после включения сделайте один "
+                    "запрос на каждый CLI.",
+                    validator=loader.validators.Boolean(),
+                ),
+                loader.ConfigValue(
                     "cli_yolo", ["agy"],
                     "CLI с авто-подтверждением действий (yolo: --dangerously-skip-permissions / --full-auto).",
                     validator=_gnx_multichoice(_GNX_CLI_NAMES),
@@ -67080,6 +68515,12 @@ class GeminiNexus(
                     "bridge_eval", False,
                     "Разрешить модели eval (Python внутри бота) в мосте. По умолчанию выкл: eval работает с правами бота. "
                     "Даже включённый - в песочнице (без сессии, ключей, shell): читает сразу, первое изменение в Telegram - по кнопке.",
+                    validator=loader.validators.Boolean(),
+                ),
+                loader.ConfigValue(
+                    "bridge_script", True,
+                    "Разрешить модели скрипты в мосте (session.script.run): урезанный eval без файлов, импортов и сети, "
+                    "только вызовы обычных действий моста с их проверками и кнопками. Linux/WSL.",
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full.", validator=loader.validators.Choice(["lookup", "send", "manage", "full"])),
@@ -67446,7 +68887,7 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             self._import_legacy_gemini_db()
         if hasattr(self, "__source__") and self.__source__:
-            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/wiad8s.mp4")
+            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
             if "# meta banner:" not in self.__source__:
                 self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
             else:
@@ -67652,6 +69093,8 @@ class GeminiNexus(
             self._legacy_db_cleanup_task = asyncio.create_task(self._cleanup_legacy_gemini_db_later())
         with contextlib.suppress(Exception):
             self._heap_trim_task = asyncio.create_task(self._heap_trim_loop())
+        with contextlib.suppress(Exception):
+            self._claude_token_task = asyncio.create_task(self._claude_token_loop())
 
     _WELCOME_DB_KEY = "welcome_v1"
     _WELCOME_TRIES_KEY = "welcome_tries"
@@ -67747,7 +69190,7 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             if self._history_writer_task:
                 self._history_writer_task.cancel()
-        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task"):
+        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task", "_claude_token_task"):
             with contextlib.suppress(Exception):
                 bg_task = getattr(self, task_attr, None)
                 if bg_task and not bg_task.done():
@@ -67891,7 +69334,7 @@ class GeminiNexus(
     async def ginfo(self, message: Message):
         """О модуле: возможности и основные команды."""
         ver = ".".join(map(str, __version__)) if isinstance(__version__, (list, tuple)) else str(__version__)
-        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/wiad8s.mp4")
+        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
         prefix = utils.escape_html(self.get_prefix())
 
         def c(cmd: str) -> str:

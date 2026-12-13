@@ -5,16 +5,44 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import time
 import nexus_agy_pool
 from heroku import utils
 from heroku.inline.types import InlineCall
 from gnx import paths as gnx_paths
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import _scrub_secrets, _spawn
+from ..base import _scrub_secrets, _spawn, logger
 
 
 class GsubsPanelsMixin:
+    async def _claude_token_tick(self) -> None:
+        pool = getattr(self, "cli_subs_pool", None)
+        if not pool or self._cli_pool_auth_kind("claude_code") != "oauth":
+            return
+        binary = self._get_cli_binary("claude_code")
+        acc_id = pool.claim_claude_renewal() if binary else ""
+        if not acc_id:
+            return
+        try:
+            await self._gsubs_region_guard("claude")
+            proxy = await self._net_proxy_async("accounts")
+        except Exception:
+            pool.retry_claude_renewal_soon(acc_id)
+            raise
+        ok, note = await pool.renew_claude_token(acc_id, claude_bin=binary, proxy=proxy)
+        logger.log(logging.INFO if ok else logging.WARNING, "Gemini: вход Claude: %s", note)
+
+    async def _claude_token_loop(self) -> None:
+        while True:
+            await asyncio.sleep(120)
+            try:
+                await self._claude_token_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Gemini: вход Claude не обновлён: %s", _scrub_secrets(str(exc)))
+
     async def _gsubs_close_cb(self, call: InlineCall):
         await self._close_fast_panel_call(call, "<b>Панель подписок закрыта.</b>")
 
@@ -281,7 +309,8 @@ class GsubsPanelsMixin:
                     for b in g.get("buckets") or []:
                         w = str(b.get("window") or "")
                         w = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
-                        vals.append((w, round(float(b.get("remaining_fraction", 0.0) or 0.0) * 100)))
+                        pct, when = nexus_agy_pool.usage_bucket_view(b)
+                        vals.append((w, round(pct), when))
                     if vals:
                         quotas.append((name, vals, ""))
                 entries.append({
@@ -323,11 +352,14 @@ class GsubsPanelsMixin:
 
         def short_quotas(quotas):
             parts = []
-            for name, vals, _ in quotas:
+            for name, vals, tail in quotas:
                 if len(vals) == 1 and not vals[0][0]:
-                    parts.append(f"{name} {vals[0][1]}%")
+                    when = tail.split(" · ")[0]
+                    parts.append(f"{name} {vals[0][1]}%" + (f" {when}" if when else ""))
                 elif vals:
-                    parts.append(f"{name.split('/')[0]} {min(p for _, p in vals)}%")
+                    low = min(vals, key=lambda v: v[1])
+                    when = low[2] if len(low) > 2 else ""
+                    parts.append(f"{name.split('/')[0]} {low[1]}%" + (f" {when}" if when else ""))
             return " · ".join(parts)
 
         out = [f"<h3>{icon} Подписки · {esc(title)}</h3>", [btns[0]] if btns else [], f"<p>{meta}</p>"]
@@ -341,11 +373,12 @@ class GsubsPanelsMixin:
             if e["quotas"]:
                 rows = []
                 for name, vals, tail in e["quotas"]:
-                    for w, pct in vals:
+                    for w, pct, *own in vals:
                         label = f"{name} {w}".strip()
+                        when = own[0] if own else tail
                         rows.append(
                             f"<tr><td>{esc(label)}</td><td>{self._ascii_bar(pct, width=10)} <b>{pct}%</b>"
-                            + (f" {esc(tail)}" if tail else "") + "</td></tr>"
+                            + (f" {esc(when)}" if when else "") + "</td></tr>"
                         )
                 out.append(f"<table>{''.join(rows)}</table>")
             foot = [f"обновлено {esc(e['age'])}"] if e["age"] else []
@@ -455,6 +488,8 @@ class GsubsPanelsMixin:
         cli_prov = "claude_code" if tab == "claude" else "codex"
         keys_in_use = self._cli_pool_auth_kind(cli_prov) != "oauth"
         mode_short = f"{'FAILOVER' if mode == 'failover' else 'RR'} (ключи)" if keys_in_use else "ТОЛЬКО ВЫБРАННЫЙ"
+        auto_short = ("ON" if pool.get_claude_renewal() else "OFF") if tab == "claude" and not keys_in_use else ""
+        auto_hint = " · auto [on|off]" if auto_short else ""
 
         key_stats = (pool.key_stats(tab) if hasattr(pool, "key_stats") else {}) if keys_in_use else {}
         cfg_keys = self._gsubs_config_keys(tab) if keys_in_use else []
@@ -485,19 +520,24 @@ class GsubsPanelsMixin:
 
         if is_min:
             lines = [
-                f"{self._ui_icon('cli', '#')} <b>{title_txt} Subs</b> · <code>{mode_short.lower()}</code> · {len(accounts)}",
+                f"{self._ui_icon('cli', '#')} <b>{title_txt} Subs</b> · <code>{mode_short.lower()}</code>"
+                + (f" · token <code>{auto_short.lower()}</code>" if auto_short else "") + f" · {len(accounts)}",
                 *meta_extra,
             ]
         elif is_ascii:
             meta = [
-                f"{self._ui_icon('cli', '>')} <b>CLI:</b> <code>{title_txt}</code> · <b>Режим:</b> <code>{mode_short}</code> · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
+                f"{self._ui_icon('cli', '>')} <b>CLI:</b> <code>{title_txt}</code> · <b>Режим:</b> <code>{mode_short}</code>"
+                + (f" · <b>Авто-токен:</b> <code>{auto_short}</code>" if auto_short else "")
+                + f" · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
                 *meta_extra,
             ]
             sections = [meta]
         else:
             lines = [
                 f"{self._ui_icon('cli', '🖥')} <b>Подписки · {title_txt}</b>",
-                f"• <b>Режим:</b> <code>{mode_short}</code> · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
+                f"• <b>Режим:</b> <code>{mode_short}</code>"
+                + (f" · <b>Авто-токен:</b> <code>{auto_short}</code>" if auto_short else "")
+                + f" · <b>Аккаунтов:</b> <code>{len(accounts)}</code>",
                 *meta_extra,
             ]
 
@@ -574,7 +614,7 @@ class GsubsPanelsMixin:
             body = self._ui_ascii_panel(panel_title, sections, footer=panel_footer)
             if notice:
                 body += f"\n\n{self._ui_icon('info', '[i]')} {notice}"
-            body += f"\n\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            body += f"\n\n<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
         else:
             if acc_entries:
                 lines.append("")
@@ -584,7 +624,7 @@ class GsubsPanelsMixin:
             if notice:
                 lines.append(f"\n{'·' if is_min else self._ui_icon('info', 'ℹ️')} {notice}")
             lines.append(
-                f"\n<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+                f"\n<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             )
             body = "\n".join(lines)
 
@@ -596,6 +636,8 @@ class GsubsPanelsMixin:
             ],
         ]
         ctrl_row = [{"text": f"⇄ {mode_short}", "data": f"gemini:gsubs_mode:{tab}"}] if keys_in_use else []
+        if auto_short:
+            ctrl_row.append({"text": (f"Токен: {auto_short}" if is_min else f"⏱ Авто-токен: {auto_short}"), "data": f"gemini:gsubs_auto:{tab}"})
         if tab == "codex":
             ctrl_row.append({"text": ("Войти по коду" if is_min else "🔑 Войти по коду"), "data": "gemini:gsubs_login:codex"})
         if ctrl_row:
@@ -643,6 +685,8 @@ class GsubsPanelsMixin:
                     "active": acc.id == active_id, "quotas": quotas, "age": age or "", "note": note,
                 })
             meta_bits = [utils.escape_html(mode_short.lower().capitalize()), f"аккаунтов <b>{len(accounts)}</b>"]
+            if auto_short:
+                meta_bits.insert(1, f"авто-токен <b>{auto_short}</b>")
             if key_stats.get("total", 0) > 0:
                 meta_bits.append(
                     f"ключей <b>{key_stats['total']}</b> (ok {key_stats['ok']} · bad {key_stats['invalid']}"
@@ -650,7 +694,7 @@ class GsubsPanelsMixin:
             meta = " · ".join(meta_bits)
             if cfg_new:
                 meta += f"<br><i>В конфиге ещё {cfg_new} ключ(ей) не в пуле - «Из конфига».</i>"
-            hint = f"<i>{self._hint('gsubs')} {tab} sync · check [№] · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
+            hint = f"<i>{self._hint('gsubs')} {tab} sync · check [№]{auto_hint} · use № · add" + (" · login" if tab == "codex" else "") + "</i>"
             empty = utils.escape_html(server_hint) if server_hint and not accounts else (
                 f"Пул пуст. Добавьте токен/ключ: <code>.gsubs {tab} add</code>.")
             text = self._rich_panel_text(text, self._gsubs_rich_sections(
@@ -857,6 +901,15 @@ class GsubsPanelsMixin:
             await self._panel_edit(call, text, btns)
             with contextlib.suppress(Exception):
                 await call.answer("✅ Синхронизировано" if changed else "Обновлено")
+            return
+
+        if action == "gsubs_auto" and tab == "claude":
+            new_val = pool.set_claude_renewal()
+            state_txt = "ВКЛ (выбранный аккаунт, перед окончанием срока)" if new_val else "ВЫКЛ"
+            text, btns = self._gsubs_view(tab=tab, notice=f"Авто-токен: <code>{state_txt}</code>")
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer(f"Авто-токен: {'ON' if new_val else 'OFF'}")
             return
 
         if action == "gsubs_mode":

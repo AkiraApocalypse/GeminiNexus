@@ -146,7 +146,7 @@ class CliRunnerMixin:
                     "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
-                    "  - Прочее: session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
+                    "  - Прочее: session.script.run(code) (цикл по обычным действиям моста через tg(action, ...), без файлов и сети) · session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
                 ]
             target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
             if SECRETS_DIRECTIVE_RU not in "\n".join(sys_parts):
@@ -373,6 +373,8 @@ class CliRunnerMixin:
 
                     return _scrub_secrets("\n".join(stdout_lines).strip())
 
+            cage_rw, cage_ro = self._cli_orch_roots()
+            workdir = await self._cli_effective_workdir(provider, env, workdir, chat_id, cage_rw)
             if provider in {"claude_code", "codex"}:
                 return await self._run_claude_or_codex_cli(
                     provider=provider,
@@ -414,10 +416,11 @@ class CliRunnerMixin:
                     yolo=yolo, files=file_paths, workdir=workdir,
                 ))
             matched_k = self._match_session_key(chat_id)
-            run_cmd, run_env = self._cli_isolation_wrap(cmd, env, provider)
+            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, env, provider, workdir, chat_id, file_paths,
+                                                                cage_rw, cage_ro)
             proc = await asyncio.create_subprocess_exec(
                 *run_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=workdir, start_new_session=True,
+                stderr=asyncio.subprocess.PIPE, env=run_env, cwd=run_dir, start_new_session=True,
                 **({"limit": CLI_LINE_LIMIT} if provider == "opencode" else {}),
             )
             if matched_k and matched_k in self._request_sessions:

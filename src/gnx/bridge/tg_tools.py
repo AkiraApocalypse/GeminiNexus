@@ -13,6 +13,7 @@ class TelegramToolsMixin:
     _CODEX_TG_ACTION_DISPATCH = {
         "telegram_chat_interact": Send._tg_act_chat_interact,
         "telegram_eval": Agent._tg_act_eval,
+        "telegram_script": Agent._tg_act_script,
         "telegram_scheduled_send": Send._tg_act_scheduled_send,
         "telegram_send": Send._tg_act_send,
         "telegram_found_module_send": Send._tg_act_found_module_send,

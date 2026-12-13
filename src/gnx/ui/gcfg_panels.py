@@ -49,6 +49,7 @@ class GcfgPanelsMixin:
             else:
                 fields["bridge"] = {"label": "Мост (все API-провайдеры)", "type": "bool", "config_key": "api_bridge", "section": "api"}
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "api"}
+            fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "api"}
         spec = self._provider_spec(provider)
         base_cfg = spec.get("base_url_config")
         if base_cfg:
@@ -66,7 +67,9 @@ class GcfgPanelsMixin:
             fields["workdir"] = {"label": "Рабочая папка CLI", "type": "str", "config_key": f"{provider}_workdir", "section": "cli"}
             fields["yolo"] = {"label": "YOLO (полный доступ)", "type": "bool", "config_key": f"{provider}_yolo", "section": "cli"}
             fields["isolation"] = {"label": "Изоляция файлов (все CLI)", "type": "bool", "config_key": "cli_isolation", "section": "cli"}
+            fields["cage"] = {"label": "Клетка CLI (бета)", "type": "bool", "config_key": "cli_cage", "section": "cli"}
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "cli"}
+            fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "cli"}
             fields["agent_log"] = {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log", "section": "cli"}
             fields["cmdlog"] = {"label": "Лог команд", "type": "bool", "config_key": "show_agent_commands", "section": "cli"}
             fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "cli"}
@@ -1091,12 +1094,14 @@ class GcfgPanelsMixin:
         fields["workdir"] = {"label": "Рабочая папка", "type": "str", "config_key": f"{cli_provider}_workdir", "section": "binary"}
         fields["yolo"] = {"label": "🖥 Полный доступ", "type": "bool", "config_key": yolo_map.get(cli_provider, ""), "section": "binary"}
         fields["isolation"] = {"label": "🔒 Изоляция (все CLI)", "type": "bool", "config_key": "cli_isolation", "section": "binary"}
+        fields["cage"] = {"label": "Клетка CLI (бета)", "type": "bool", "config_key": "cli_cage", "section": "binary"}
         fields["sys_prompt"] = {"label": "Системный промпт", "type": "str", "config_key": sys_prompt_map.get(cli_provider, ""), "section": "gen"}
         fields["agent_log"] = {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log", "section": "gen"}
         fields["cmdlog"] = {"label": "Лог команд", "type": "bool", "config_key": "show_agent_commands", "section": "gen"}
         fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "gen"}
         if cli_provider not in PRIVACY_CLI_PROVIDERS:
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "gen"}
+        fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "gen"}
         if cli_provider in self.CLI_EFFORT_CHOICES:
             fields["reasoning"] = {"label": "🧠 Рассуждения", "type": "choice", "config_key": f"{cli_provider}_reasoning_effort", "choices": list(self.CLI_EFFORT_CHOICES[cli_provider]), "section": "gen"}
         if cli_provider == "claude_code":
@@ -1119,6 +1124,22 @@ class GcfgPanelsMixin:
         else:
             status = ("Изоляция файлов: <b>вкл</b> - Claude, Codex, OpenCode… физически не открывают сессию, ключи "
                       "и базу бота (запрет ядра Linux).")
+            if self.config.get("cli_cage", False):
+                try:
+                    from gnx import cli_sandbox as sb
+                    built = sb.known()
+                except Exception:
+                    built = False
+                if built is False:
+                    status += (" Клетка CLI включена, но на этом сервере её не собрать (нужны root и пространства имён "
+                               "Linux): CLI работают с изоляцией файлов, как раньше.")
+                elif built is None:
+                    status += (" Клетка CLI включена: сможет ли сервер её собрать, выяснится при первом запуске агента.")
+                else:
+                    status += (" Клетка CLI: <b>вкл</b> - они работают в той же песочнице, что agy: без домашней папки, "
+                               "/run и записи в систему.")
+            else:
+                status += " Клетка CLI: <b>выкл</b> - строже защита включается кнопкой «Клетка CLI (бета)» ниже."
         agy = re.sub(r"<[^>]+>", "", self._gcfg_agy_sandbox_note()).replace("🔒 ", "").replace("⚠️ ", "")
         return status, agy
 

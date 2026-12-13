@@ -117,6 +117,8 @@ class BridgeProtocolMixin:
         )
         if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
+        if not self.config.get("bridge_script", True) or sys.platform in ("win32", "cygwin"):
+            allowed.discard("telegram_script")
         return {
             name
             for name in allowed
@@ -637,10 +639,22 @@ class BridgeProtocolMixin:
             shown = [f"{name}({args})" for name, args in common if name in allowed]
             if shown:
                 prompt += " Common: " + "; ".join(shown) + " - exact names, check utility.tool_help for the full schema."
+        if self._is_codex_tg_action_allowed("telegram_script"):
+            prompt += (
+                " For many calls or for processing their results (loops, filters, counts, dates) use session.script.run "
+                "(args: code, timeout=1..300; check utility.tool_help('session.script.run') first): a short script that calls "
+                "tg('<action>', key=value) for any bridge action and returns what it computed. It has no imports, files, "
+                "network, classes or eval; every tg call is an ordinary bridge call with its usual checks and owner buttons, "
+                "and once the owner declines a change, no further changes run in it."
+            )
         if self._is_codex_tg_action_allowed("telegram_eval"):
+            writes = ("a few plain writes (message, edit, reaction, mark read; up to 5 per run) also run at once, "
+                      "anything else asks the owner for a button" if self._is_yolo_active()
+                      else "the first write asks the owner for a button")
             prompt += (
                 " For custom Telegram tasks use tg_eval (session.command.eval, args: code, timeout=1..300; check utility.tool_help('tg_eval') first); "
-                "respect confirmations and do not repeat completed writes. Reads inside tg_eval run at once; the first write "
-                "asks the owner for a button, and if it is declined do not retry it - report what you found."
+                "a single send, reply or reaction goes through the ordinary tools above, not tg_eval; "
+                "respect confirmations and do not repeat completed writes. Reads inside tg_eval run at once; "
+                f"{writes}, and if it is declined do not retry it - report what you found."
             )
         return prompt

@@ -40,6 +40,9 @@ EOF
 while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" rw "$id"; done <<EOF
 ${GNX_SB_RW:-}
 EOF
+while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" ro "$id"; done <<EOF
+${GNX_SB_ROLATE:-}
+EOF
 while IFS="$tab" read -r p id; do [ -n "$p" ] && keep "$p" rw "$id"; done <<EOF
 ${GNX_SB_SOCK:-}
 EOF
@@ -93,7 +96,7 @@ done < /proc/self/mounts
 py=$GNX_SB_PY
 ports=$GNX_SB_PORTS
 netlock=$GNX_SB_NETLOCK
-unset GNX_SB_RO GNX_SB_RW GNX_SB_SOCK GNX_SB_HOME GNX_SB_HIDE GNX_SB_PY GNX_SB_PORTS GNX_SB_NETLOCK
+unset GNX_SB_RO GNX_SB_RW GNX_SB_ROLATE GNX_SB_SOCK GNX_SB_HOME GNX_SB_HIDE GNX_SB_PY GNX_SB_PORTS GNX_SB_NETLOCK
 exec unshare --user --map-root-user --mount "$py" -I -c "$netlock" "$ports" "$@"
 '''
 
@@ -177,17 +180,32 @@ def _pinned_lines(paths: Iterable[str], roots: Optional[List[str]] = None) -> st
     return "\n".join(f"{p}\t{pid}" for p, pid in out.items())
 
 
+def _resolver_target(path: str = "/etc/resolv.conf", run: str = "/run") -> str:
+    try:
+        if not os.path.islink(path):
+            return ""
+        real = os.path.realpath(path)
+        return real if os.path.isfile(real) and _inside(real, os.path.realpath(run)) else ""
+    except OSError:
+        return ""
+
+
 def wrap(cmd: List[str], env: dict, *, home: str = "", keep_ro: Iterable[str] = (), keep_rw: Iterable[str] = (),
          hide: Iterable[str] = (), sockets: Iterable[str] = (), tcp_ports: Iterable[int] = DEFAULT_TCP_PORTS,
-         python: str = "", rw_roots: Optional[Iterable[str]] = None) -> Tuple[List[str], dict]:
+         python: str = "", rw_roots: Optional[Iterable[str]] = None,
+         keep_ro_late: Iterable[str] = ()) -> Tuple[List[str], dict]:
     unshare = shutil.which("unshare") or "unshare"
     python = python or shutil.which("python3") or "/usr/bin/python3"
     keep_ro = [*list(keep_ro or ()), python, os.path.realpath(python)]
+    resolver = _resolver_target()
+    if resolver:
+        keep_ro.append(resolver)
     new_env = dict(env or {})
     new_env.update({
         "GNX_SB_HOME": str(home or ""),
         "GNX_SB_RO": _pinned_lines(keep_ro),
         "GNX_SB_RW": _pinned_lines(keep_rw, None if rw_roots is None else [str(r) for r in rw_roots if r]),
+        "GNX_SB_ROLATE": _pinned_lines(keep_ro_late),
         "GNX_SB_SOCK": _pinned_lines(sockets),
         "GNX_SB_HIDE": _lines(hide),
         "GNX_SB_PY": python,

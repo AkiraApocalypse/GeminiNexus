@@ -682,8 +682,8 @@ def validate_action_requirements(
     topic_ref = str(fields["topic_id"] or "").strip()
     reactions_mode = str(fields["reactions_mode"] or "").strip().lower()
 
-    if action_name == "telegram_eval" and not code:
-        raise ValueError("telegram_eval action requires non-empty code")
+    if action_name in {"telegram_eval", "telegram_script"} and not code:
+        raise ValueError(f"{action_name} action requires non-empty code")
     if (
         action_name == "telegram_send"
         and not text_value

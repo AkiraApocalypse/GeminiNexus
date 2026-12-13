@@ -215,6 +215,38 @@ BRIDGE_ACTION_METADATA.setdefault(
         "confirmation": "",
     },
 )
+BRIDGE_ACTION_METADATA.setdefault(
+    "telegram_script",
+    {
+        "name": "session.script.run",
+        "description": "Run a short script that calls other bridge actions with tg('<action>', key=value) and processes their "
+                       "results (loops, filters, counts, dates, text). It has no imports, files, network, classes or eval; every tg() "
+                       "call inside is an ordinary bridge call with its usual checks and owner buttons. Use it when a task needs "
+                       "many calls or work on their results, not for a single call.",
+        "parameters": ["code", "timeout", "summary"],
+        "effect": "mixed",
+        "confirmation": "",
+    },
+)
+BRIDGE_ACTION_SCHEMAS.setdefault(
+    "telegram_script",
+    {
+        "description": "Script (a restricted subset of Python) that calls bridge actions through tg(action, key=value) and returns "
+                       "a value. tg returns the observation dict {ok, status, data, text, error}. Allowed: variables, if/for/while, "
+                       "def/lambda, comprehensions, f-strings, try/except, str/list/dict/set methods, and the names re, json, math, "
+                       "datetime, timedelta, timezone, Counter, defaultdict, print, chat_id. Not allowed: import, open, class, "
+                       "with, await, names or attributes starting with an underscore, str.format (use f-strings), eval, nested "
+                       "scripts or flows. Use `return` for the result. Calls inside keep the bridge mode, chat limits and "
+                       "confirmations; after the owner declines one change, further changes in the run are refused.",
+        "properties": {
+            "code": {"type": "string", "description": "The script body. Up to 12000 characters; `return value` ends it."},
+            "timeout": {"type": "integer", "description": "Seconds for the script itself, 1..300 (default 60); time spent waiting for the owner's buttons is not counted."},
+            "summary": {"type": "string", "description": "One short line: what the script does (shown to the owner)."},
+        },
+        "required": ["code"],
+        "examples": [{"action": "telegram_script", "code": "r = tg('session.dialogs.list', limit=50)\nrows = [d for d in r['data'].get('dialogs', []) if d.get('unread_count', 0) > 0]\nreturn [d['title'] for d in rows]"}],
+    },
+)
 BRIDGE_ACTION_SCHEMAS.setdefault(
     "telegram_ask_user",
     {
@@ -411,6 +443,7 @@ CODEX_TG_META_ACTIONS = frozenset(
         'telegram_skill_clear',
         'telegram_memory_search',
         'telegram_ask_user',
+        'telegram_script',
         'telegram_web_search',
         'telegram_web_fetch',
         'telegram_media_download',
@@ -646,6 +679,12 @@ CODEX_TG_ACTION_ALIASES = {
     "utility.ask_user": "telegram_ask_user",
     "ask_user": "telegram_ask_user",
     "telegram_ask_user": "telegram_ask_user",
+    "session.script.run": "telegram_script",
+    "session.script": "telegram_script",
+    "tg_script": "telegram_script",
+    "eval_lite": "telegram_script",
+    "telegram_eval_lite": "telegram_script",
+    "telegram_script": "telegram_script",
     "session.chat.interact": "telegram_chat_interact",
     "session.chat.dialogue": "telegram_chat_interact",
     "session.chat.talk": "telegram_chat_interact",
@@ -778,6 +817,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.stats.peer",
         "session.stats.messages",
         "session.flow.run",
+        "session.script.run",
         "session.message.get",
         "session.message.link",
         "session.message.replies",

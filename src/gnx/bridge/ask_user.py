@@ -11,6 +11,7 @@ import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl import types as tg_types
+from gnx import eval_worker as gnx_eval_worker
 from gnx.bridge.catalog import BRIDGE_PREVIEW_FIELD_CHARS, BridgeActionError, BridgeResult, _BRIDGE_REQUEST
 from ..base import _IPC_PEER_ALIVE, _PictureB64, _spawn, logger
 
@@ -90,14 +91,20 @@ class BridgeAskUserMixin:
         if action_name == "telegram_eval":
             write = str(action.get("_eval_write") or "").strip()
             if write:
+                done = int(action.get("_eval_free_done") or 0)
+                before = (f"Без вопроса уже разрешено простых действий: {done}." if done
+                          else "Читать он уже начал без вопросов, это первая запись.")
                 lines += [
                     f"<b>Хочет изменить:</b> {esc(write[:500])}",
                     "",
                     "🛡 <b>Код идёт в песочнице</b>: отдельный процесс без сессии, ключей и файлов бота, без сети и shell. "
                     "Вход в аккаунт, платежи (звёзды, подарки, TON), критичные действия и отложенные команды закрыты.",
-                    "⚠️ <b>Читать он уже начал без вопросов, это первая запись.</b> Если разрешишь, до конца этого "
+                    f"⚠️ <b>{before}</b> Если разрешишь, до конца этого "
                     "запуска код сможет менять Telegram от твоего аккаунта без новых вопросов. Посмотри код и реши.",
                 ]
+                if action.get("_eval_yolo"):
+                    lines.append("⚡️ <i>С YOLO без карточки идут только сообщение, правка, реакция и «прочитано», "
+                                 "не больше 5 за запуск («печатает» не считается).</i>")
             else:
                 lines += [
                     "",
@@ -178,7 +185,8 @@ class BridgeAskUserMixin:
                                               force_me=True, reply_to=None)
             if not form:
                 return False
-            return bool(await asyncio.wait_for(future, timeout=timeout))
+            with gnx_eval_worker.owner_wait():
+                return bool(await asyncio.wait_for(future, timeout=timeout))
         except asyncio.TimeoutError:
             return False
         except Exception:
@@ -338,31 +346,32 @@ class BridgeAskUserMixin:
             else:
                 logger.info("bridge: ask_user shown in the live message")
             deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    status = "timeout"
-                    break
-                if live_state is not None and form is None and live_state.get("rich_failed") and not live_state.get("stopped"):
-                    if (live_state.get("ask") or {}).get("token") == token:
-                        live_state.pop("ask", None)
-                    waiter.pop("live_state", None)
-                    live_state = None
-                    form = await open_form()
-                    if not form:
-                        return "unavailable", None
-                    logger.info("bridge: ask_user moved to a message of its own (the live message refused it)")
-                done, _ = await asyncio.wait({future}, timeout=min(2.0, left))
-                if done:
-                    status, answer = future.result()
-                    break
-                if peer_alive is not None and not peer_alive():
-                    status = "agent_gone"
-                    break
-                task = (session or {}).get("task")
-                if task is not None and task.done():
-                    status = "agent_gone"
-                    break
+            with gnx_eval_worker.owner_wait():
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        status = "timeout"
+                        break
+                    if live_state is not None and form is None and live_state.get("rich_failed") and not live_state.get("stopped"):
+                        if (live_state.get("ask") or {}).get("token") == token:
+                            live_state.pop("ask", None)
+                        waiter.pop("live_state", None)
+                        live_state = None
+                        form = await open_form()
+                        if not form:
+                            return "unavailable", None
+                        logger.info("bridge: ask_user moved to a message of its own (the live message refused it)")
+                    done, _ = await asyncio.wait({future}, timeout=min(2.0, left))
+                    if done:
+                        status, answer = future.result()
+                        break
+                    if peer_alive is not None and not peer_alive():
+                        status = "agent_gone"
+                        break
+                    task = (session or {}).get("task")
+                    if task is not None and task.done():
+                        status = "agent_gone"
+                        break
             return status, answer
         except asyncio.CancelledError:
             status = "agent_gone"

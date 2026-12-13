@@ -13,6 +13,7 @@ from heroku.inline.types import InlineCall
 from herokutl.utils import get_peer_id
 from urllib.parse import urlparse
 from gnx import eval_worker as gnx_eval_worker
+from gnx.paths import ANTIGRAVITY_TOKEN_NAMES
 from gnx.bridge.catalog import (
     BRIDGE_BOTFATHER_ID,
     BRIDGE_CHAT_REF_KEYS,
@@ -81,8 +82,11 @@ class BridgeGuardsMixin:
         agy = getattr(self, "agy_pool", None)
         if agy is not None:
             files.append(agy.server_token_file)
+            server_dir = os.path.dirname(agy.server_token_file)
+            files += [os.path.join(server_dir, name)
+                      for name in ANTIGRAVITY_TOKEN_NAMES]
             files += glob.glob(os.path.join(glob.escape(agy.profiles_dir), "*", ".gemini", "antigravity-cli",
-                                            "antigravity-oauth-token"))
+                                            "antigravity-oauth-token*"))
         signature = []
         for path in files:
             with contextlib.suppress(OSError):
@@ -354,7 +358,7 @@ class BridgeGuardsMixin:
     async def _bridge_eval_limits(self) -> tuple:
         guarded = await self._bridge_guarded_peers()
         blocked = {uid: why for uid, (_kind, why) in guarded.items()}
-        hidden = {uid for uid, (kind, _why) in guarded.items() if kind == "secret"}
+        hidden = set(guarded)
         for key in self._bridge_parse_chat_list(self.config["bridge_blocked_chats"])[0]:
             blocked.setdefault(key, "this chat is closed for the Telegram bridge")
             hidden.add(key)
