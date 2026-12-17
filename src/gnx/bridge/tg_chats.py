@@ -265,6 +265,10 @@ class BridgeTgChatsMixin:
         action = ctx.action
         user_summary = ctx.user_summary
         target_peer = ctx.target_peer
+        if not str(action.get("username") or "").strip().lstrip("@"):
+            raise BridgeActionError(
+                "USERNAME_REQUIRED", "Give the new username; to remove it use telegram_chat_username_clear."
+            )
         await self._set_codex_bridge_peer_username(
             target_peer, str(action.get("username") or "").strip()
         )

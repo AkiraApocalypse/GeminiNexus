@@ -2,7 +2,6 @@
 
 import re
 import os
-import sys
 import asyncio
 import contextlib
 import copy
@@ -38,6 +37,7 @@ class BridgeExecuteMixin:
             )
             return {
                 "ok": getattr(sub_res, "ok", True) is not False,
+                "status": getattr(sub_res, "status", None),
                 "text": str(sub_res),
                 "data": getattr(sub_res, "data", {}),
                 "effect": getattr(sub_res, "effect", "read"),
@@ -59,15 +59,14 @@ class BridgeExecuteMixin:
             str(res.get("text") or ""),
             data=res.get("data") if isinstance(res.get("data"), dict) else {"result": res.get("data")},
             ok=bool(res.get("ok", True)),
+            status=res.get("status") if res.get("status") in ("success", "error", "partial", "unknown") else None,
             effect=str(res.get("effect") or tool.get("effect") or "read"),
         )
 
     def _bridge_not_allowed(self, action_name: str) -> BridgeActionError:
         needed = self._bridge_eval_blockers() if action_name == "telegram_eval" else []
         if action_name == "telegram_script":
-            needed = ["включить «скрипты в мосте» (bridge_script)"] if not self.config.get("bridge_script", True) else []
-            if sys.platform in ("win32", "cygwin"):
-                needed.append("Linux или WSL: на чистой Windows скрипты не работают")
+            needed = self._bridge_script_blockers()
         hint = f". Что нужно владельцу: {', '.join(needed)}" if needed else ""
         return BridgeActionError("ACTION_UNAVAILABLE",
                                  f"{action_name} is not allowed in the current bridge mode{hint}")
@@ -455,10 +454,12 @@ class BridgeExecuteMixin:
                 real_path = self._bridge_real_server_file(raw_action_path, resolved_file_path)
                 action["path" if str(action.get("path") or "").strip() else "file"] = real_path
                 try:
-                    payload_data = await self._read_file_bytes_async(real_path)
+                    payload_data = await self._bridge_read_server_file(real_path)
                     action["data"] = payload_data
                     if not action.get("filename"):
                         action["filename"] = os.path.basename(resolved_file_path)
+                except BridgeActionError:
+                    raise
                 except Exception as _err:
                     logger.warning(f"Failed to read file from path {resolved_file_path}: {_err}")
 
@@ -482,7 +483,9 @@ class BridgeExecuteMixin:
                     real_p = self._bridge_real_server_file(p_str, res_p)
                     shown_paths.append(real_p)
                     try:
-                        items.append({"data": await self._read_file_bytes_async(real_p), "filename": os.path.basename(res_p)})
+                        items.append({"data": await self._bridge_read_server_file(real_p), "filename": os.path.basename(res_p)})
+                    except BridgeActionError:
+                        raise
                     except Exception:
                         pass
                 else:

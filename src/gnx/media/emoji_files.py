@@ -11,6 +11,7 @@ from herokutl.tl import functions as tl_functions
 from herokutl.tl.types import Message, MessageEntityCustomEmoji
 from ..base import Image, _REQUEST_CUSTOM_EMOJI, logger
 from .rich_media import rich_nodes
+from gnx.media import ffinput as gnx_ffinput
 
 
 class MediaEmojiFilesMixin:
@@ -110,8 +111,11 @@ class MediaEmojiFilesMixin:
                     with open(in_path, "wb") as fh:
                         fh.write(raw)
                 await asyncio.to_thread(_write)
+                only = gnx_ffinput.input_args_for(raw[:gnx_ffinput.HEAD_BYTES])
+                if only is None:
+                    return None
                 proc = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-y", "-v", "error", "-i", in_path, "-vf", f"scale={size}:-1", "-vsync", "0",
+                    "ffmpeg", "-y", "-v", "error", *only, "-i", in_path, "-vf", f"scale={size}:-1", "-vsync", "0",
                     "-frames:v", "240", os.path.join(tmp_dir, "f%04d.png"),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
@@ -187,8 +191,11 @@ class MediaEmojiFilesMixin:
                     in_path = f_in.name
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f_out:
                     out_path = f_out.name
+                only = gnx_ffinput.input_args_for(raw[:gnx_ffinput.HEAD_BYTES])
+                if only is None:
+                    return None
                 proc_ff = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-y", "-i", in_path, "-frames:v", "1", out_path,
+                    "ffmpeg", "-y", *only, "-i", in_path, "-frames:v", "1", out_path,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
                 await self._communicate_or_kill(proc_ff, 30)
@@ -261,9 +268,12 @@ class MediaEmojiFilesMixin:
                     out_p = temp_out.name
                 return in_p, out_p
 
+            only = gnx_ffinput.input_args_for(bytes(video_bytes[:gnx_ffinput.HEAD_BYTES]))
+            if only is None:
+                return None
             input_path, output_path = await asyncio.to_thread(_alloc_temps)
             ffmpeg_cmd = [
-                "ffmpeg", "-y", "-i", input_path,
+                "ffmpeg", "-y", *only, "-i", input_path,
                 "-frames:v", "1",
                 "-vf", "scale='min(1280,iw)':-2",
                 output_path,

@@ -72,10 +72,7 @@ class BridgeProtocolMixin:
             or "send"
         )
 
-    def _bridge_eval_blockers(self, provider: str = None) -> list:
-        name = self._normalize_provider_name(provider) if provider else ""
-        if name in PRIVACY_CLI_PROVIDERS:
-            return ["на этом движке eval закрыт всегда"]
+    def _bridge_route_blockers(self, name: str) -> list:
         option = f"{self._hint('cfg', html=False)} GeminiNexus"
         missing = []
         if not self.config.get("bridge_enabled", False):
@@ -85,6 +82,29 @@ class BridgeProtocolMixin:
         elif (name and name not in {"custom", "orchestrator"} and name not in self.CLI_PROVIDERS
                 and not self.config.get("api_bridge", True)):
             missing.append(f"включить мост для API ({option} api_bridge)")
+        return missing
+
+    def _bridge_script_blockers(self, provider: str = None) -> list:
+        name = self._normalize_provider_name(provider) if provider else ""
+        missing = self._bridge_route_blockers(name)
+        if not self.config.get("bridge_script", True):
+            missing.append("включить «Скрипты в мосте»")
+        if not sys.platform.startswith("linux"):
+            missing.append("Linux или WSL: на других системах скрипты не работают")
+        if "telegram_script" in self._bridge_disabled_builtins():
+            missing.append(f"включить session.script.run в списке инструментов ({self._hint('gmcp', html=False)})")
+        return missing
+
+    def _bridge_disabled_builtins(self) -> set:
+        mgr = getattr(self, "custom_mcp", None)
+        return set(mgr.get_disabled_builtins()) if mgr is not None else set()
+
+    def _bridge_eval_blockers(self, provider: str = None) -> list:
+        name = self._normalize_provider_name(provider) if provider else ""
+        if name in PRIVACY_CLI_PROVIDERS:
+            return ["на этом движке eval закрыт всегда"]
+        option = f"{self._hint('cfg', html=False)} GeminiNexus"
+        missing = self._bridge_route_blockers(name)
         if not self.config.get("bridge_eval", False):
             missing.append("включить «eval в мосте»")
         if sys.platform in ("win32", "cygwin"):
@@ -110,15 +130,13 @@ class BridgeProtocolMixin:
                 for canonical in CODEX_TG_ACTION_ALIASES.values()
                 if isinstance(canonical, str) and canonical.startswith("telegram_")
             )
-        disabled_custom = (
-            self.custom_mcp.get_disabled_builtins()
-            if getattr(self, "custom_mcp", None) is not None
-            else set()
-        )
+        disabled_custom = self._bridge_disabled_builtins()
         if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
-        if not self.config.get("bridge_script", True) or sys.platform in ("win32", "cygwin"):
+        if not self.config.get("bridge_script", True) or not sys.platform.startswith("linux"):
             allowed.discard("telegram_script")
+        if self._get_codex_account_request_cls("UpdateSettingsRequest") is None:
+            allowed.discard("telegram_account_general_settings_set")
         return {
             name
             for name in allowed
@@ -255,6 +273,9 @@ class BridgeProtocolMixin:
                 current.get("action") or "telegram_send"
             )
             reply_target_requested = bool(current.get("_has_reply_context"))
+            users_raw = current.get("users")
+            if isinstance(users_raw, (str, int)) and not isinstance(users_raw, bool) and str(users_raw).strip():
+                current["users"] = [part for part in re.split(r"[,\s]+", str(users_raw).strip()) if part]
 
             if action_name in {"telegram_send", "telegram_scheduled_send"}:
                 has_text_payload = bool(str(current.get("text") or "").strip()) or bool(
@@ -297,12 +318,16 @@ class BridgeProtocolMixin:
             if self._should_autoset_codex_bridge_reply_to_source(action_name, current):
                 current["reply_to_source"] = True
 
+            if action_name in {"telegram_profile_photos_send", "telegram_user_photos_get"}:
+                owner_ref = current.get("user")
+                if str(owner_ref if owner_ref is not None else "").strip():
+                    current["target"] = owner_ref
+
             if action_name in {
                 "telegram_peer_info",
                 "telegram_profile_photos_send",
                 "telegram_profile_music_send",
                 "telegram_user_analysis",
-                "telegram_chat_analysis",
             }:
                 raw_target_lower = str(current.get("target") or "").strip().lower()
                 if (
@@ -311,15 +336,6 @@ class BridgeProtocolMixin:
                     and reply_target_requested
                 ):
                     current["target"] = "reply_user"
-
-            if action_name == "telegram_user_analysis":
-                current["_needs_ai_final"] = True
-            elif action_name == "telegram_chat_analysis":
-                current["_needs_ai_final"] = True
-            elif action_name == "telegram_smart_flow" and not bool(
-                current.get("skip_output")
-            ):
-                current["_needs_ai_final"] = True
 
             if (
                 reply_user_ref
@@ -552,7 +568,6 @@ class BridgeProtocolMixin:
                 action.setdefault("text", body_value)
                 action.setdefault("query", body_value)
             action["action"] = local_action
-            action["_agent_tool_name"] = tool_name
             return action
         canonical = self._normalize_codex_tg_action_name(tool_name)
         dispatch = getattr(type(self), "_CODEX_TG_ACTION_DISPATCH", {}) or {}
@@ -567,7 +582,6 @@ class BridgeProtocolMixin:
             action.setdefault("text", body_value)
             action.setdefault("message", body_value)
         action["action"] = canonical
-        action["_agent_tool_name"] = tool_name
         return action
 
     def _extract_agent_tool_calls(self, text: str) -> list:

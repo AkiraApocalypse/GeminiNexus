@@ -233,12 +233,12 @@ class CliIsolationMixin:
                  ".local/share/opencode", ".qwen", ".copilot", ".config/git/credentials"]
         return sorted({*installs, *(os.path.join(home, e) for e in extra)})
 
-    def _eval_memory_problem(self) -> str:
+    def _eval_memory_problem(self, what: str = "eval") -> str:
         if not gnx_memguard or not self._memory_light():
             return ""
         free_mb = gnx_memguard.headroom_mb()
         if free_mb is not None and free_mb < 160:
-            return f"мало памяти для eval: свободно ~{free_mb} МБ, нужно ~160"
+            return f"мало памяти для {what}: свободно ~{free_mb} МБ, нужно ~160"
         return ""
 
     def _codex_eval_wrapper_source(self, code: str) -> tuple:

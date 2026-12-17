@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from gnx import timezone_utils as gnx_tz
+
 logger = logging.getLogger("gnx.providers.cli_subs_pool")
 
 try:
@@ -1395,7 +1397,7 @@ class NexusCliSubsPool:
         return False, "токен не обновился, повторю позже"
 
     def prepare_env(self, acc: CliSubAccount, base_env: Optional[dict] = None) -> dict:
-        env = dict(base_env or os.environ)
+        env = gnx_tz.cli_env(dict(base_env or os.environ))
         if acc.provider == "claude":
             if acc.profile_dir and not (acc.server_linked and acc.auth_kind == "oauth"):
                 env["HOME"] = acc.profile_dir
@@ -1765,7 +1767,7 @@ class NexusCliSubsPool:
     ) -> Tuple[str, asyncio.subprocess.Process, str, str]:
         staging_dir = os.path.join(self.pool_dir, "codex", f"_staging_{int(time.time())}")
         os.makedirs(staging_dir, exist_ok=True)
-        env = os.environ.copy()
+        env = gnx_tz.cli_env(os.environ.copy())
         env["CODEX_HOME"] = staging_dir
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"

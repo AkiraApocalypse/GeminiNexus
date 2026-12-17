@@ -408,7 +408,7 @@ class BridgeTgAgentMixin:
             raise RuntimeError("telegram_script requires non-empty code")
         if len(code) > gnx_eval_lite.MAX_CODE:
             raise RuntimeError("telegram_script code is too large")
-        memory_problem = self._eval_memory_problem()
+        memory_problem = self._eval_memory_problem("скрипта")
         if memory_problem:
             return fail("SCRIPT_MEMORY", memory_problem)
         try:
@@ -425,8 +425,11 @@ class BridgeTgAgentMixin:
             obs = await self._bridge_call(current_chat_id, request_text, {**arguments, "action": name})
             return _scrub_secrets_deep(obs) if private else obs
 
-        def effect_of(name):
-            return str((specs.get(name) or {}).get("effect") or "execute")
+        def effect_of(name, arguments=None):
+            effect = str((specs.get(name) or {}).get("effect") or "execute")
+            if effect == "read" and arguments and self._agent_tool_confirmation_level(name, arguments):
+                return "write"
+            return effect
 
         gate = gnx_eval_lite.Gate(invoke, canonical=self._normalize_codex_tg_action_name, effect_of=effect_of)
         light = self._memory_light()

@@ -214,7 +214,7 @@ class BridgeSendMixin:
                 buffer.name = item["filename"]
                 buffer.seek(0)
                 file_objects.append(buffer)
-            with contextlib.suppress(Exception):
+            try:
                 await self.client.send_file(
                     target_peer,
                     file_objects,
@@ -223,6 +223,10 @@ class BridgeSendMixin:
                 )
                 total_sent += len(file_objects)
                 continue
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                raise
+            except Exception:
+                pass
 
             for index, item in enumerate(batch):
                 buffer = io.BytesIO(item["data"])
@@ -418,8 +422,9 @@ class BridgeSendMixin:
             raise RuntimeError("message does not contain poll")
         poll_kwargs = {
             "id": int(getattr(poll, "id", 0) or 0),
-            "question": str(getattr(poll, "question", "") or "")[:255],
+            "question": getattr(poll, "question", "") or "",
             "answers": list(getattr(poll, "answers", None) or []),
+            "hash": int(getattr(poll, "hash", 0) or 0),
             "closed": True,
             "public_voters": bool(getattr(poll, "public_voters", False)),
             "multiple_choice": bool(getattr(poll, "multiple_choice", False)),

@@ -14,8 +14,8 @@ from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
 from herokutl.utils import get_display_name, get_peer_id
 from gnx import safe_fs as gnx_safe_fs
-from gnx.base import _PictureB64, logger
-from gnx.bridge.catalog import BridgeActionError, BridgeResult, CODEX_TG_MESSAGE_SEARCH_MAX_MATCHES
+from gnx.base import VIDEO_LIGHT_OVER, _PictureB64, logger
+from gnx.bridge.catalog import _BRIDGE_REQUEST, BridgeActionError, BridgeResult, CODEX_TG_MESSAGE_SEARCH_MAX_MATCHES
 
 
 class BridgeTgMessagesMixin:
@@ -704,21 +704,24 @@ class BridgeTgMessagesMixin:
         if not message_ids:
             raise RuntimeError("telegram_message_pin requires non-empty message_ids")
         notify = bool(action.get("notify"))
-        pinned = []
+        pinned, failures = [], []
         for raw_id in message_ids:
-            with contextlib.suppress(Exception):
+            try:
                 mid = int(raw_id)
                 await self.client.pin_message(target_peer, mid, notify=notify)
                 pinned.append(mid)
+            except Exception as exc:
+                failures.append((raw_id, self._format_codex_bridge_send_error_reason(exc)))
         if not pinned:
-            raise RuntimeError("telegram_message_pin failed for all provided ids")
-        if len(pinned) == 1:
-            return user_summary or self.strings["codex_tg_action_done"].format(
-                f"message_pin:{pinned[0]}"
-            )
-        return user_summary or self.strings["codex_tg_action_done"].format(
-            f"message_pin:{len(pinned)}"
+            reason = failures[0][1] if failures else "no ids"
+            raise RuntimeError(f"telegram_message_pin failed for all provided ids: {reason}")
+        text = user_summary or self.strings["codex_tg_action_done"].format(
+            f"message_pin:{pinned[0]}" if len(pinned) == 1 else f"message_pin:{len(pinned)}"
         )
+        if failures:
+            text += "\n" + utils.escape_html(
+                "Не закреплены: " + ", ".join(f"{item} ({reason})" for item, reason in failures[:10]))
+        return self._bridge_batch_result(text, done=pinned, failures=failures)
 
     async def _tg_act_message_unpin(self, ctx) -> str:
         action = ctx.action
@@ -774,16 +777,25 @@ class BridgeTgMessagesMixin:
         )
         selected_matches = matches[:pin_total]
         operation = str(action.get("operation") or "pin").strip().lower() or "pin"
+        processed, failures = [], []
         for item in selected_matches:
             message_id = int(getattr(item["message"], "id", 0) or 0)
-            if operation == "unpin":
-                await self.client.unpin_message(item["peer"], message_id)
-            else:
-                await self.client.pin_message(
-                    item["peer"],
-                    message_id,
-                    notify=bool(action.get("notify")),
-                )
+            try:
+                if operation == "unpin":
+                    await self.client.unpin_message(item["peer"], message_id)
+                else:
+                    await self.client.pin_message(
+                        item["peer"],
+                        message_id,
+                        notify=bool(action.get("notify")),
+                    )
+                processed.append(item)
+            except Exception as exc:
+                failures.append((message_id, self._format_codex_bridge_send_error_reason(exc)))
+        if not processed:
+            reason = failures[0][1] if failures else "nothing to pin"
+            raise RuntimeError(f"telegram_message_pin_batch failed: {reason}")
+        selected_matches = processed
         lines = [
             ("• unpinned" if operation == "unpin" else "• pinned"),
             f"• Messages processed: <code>{len(selected_matches)}</code>",
@@ -801,7 +813,13 @@ class BridgeTgMessagesMixin:
             )
         if len(selected_matches) > 10:
             lines.append(f"• +processed: <code>{len(selected_matches) - 10}</code>")
-        return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
+        failures += self._bridge_missing_ids(action, matches)
+        if failures:
+            lines.append("• Not done: " + utils.escape_html(
+                ", ".join(f"{mid} ({reason})" for mid, reason in failures[:10])))
+        return self._bridge_batch_result(
+            self._merge_codex_bridge_result(user_summary, "\n".join(lines)),
+            done=[int(getattr(item["message"], "id", 0) or 0) for item in selected_matches], failures=failures)
 
     async def _tg_act_message_translate(self, ctx) -> str:
         current_chat_id = ctx.current_chat_id
@@ -1103,7 +1121,8 @@ class BridgeTgMessagesMixin:
         deadline = time.monotonic() + timeout
         messages = await asyncio.wait_for(self.client.get_messages(peer, ids=ids), timeout=min(30, timeout))
         by_id = {msg.id: msg for msg in (messages or []) if getattr(msg, "id", None)}
-        workspace = await utils.run_sync(self._get_chat_workspace, ctx.current_chat_id, "gemini")
+        origin = getattr(_BRIDGE_REQUEST.get(), "origin_chat_id", 0) or ctx.current_chat_id
+        workspace = await utils.run_sync(self._get_chat_workspace, origin, "gemini")
         directory = None
         files, errors = [], []
 
@@ -1178,11 +1197,17 @@ class BridgeTgMessagesMixin:
                             gnx_safe_fs.remove(path, workspace)
                         else:
                             await utils.run_sync(os.unlink, path)
+        watches_video = self._agent_watches_video()
+        if watches_video:
+            for item in files:
+                light = await self._workspace_light_video(item["absolute_path"], workspace)
+                if light:
+                    item["light_path"] = light
         data = {"files": files, "downloaded_count": len(files), "errors": errors}
         text = f"<b>Скачано файлов:</b> {len(files)}"
         for item in files:
-            text += f"\n• <code>{utils.escape_html(item['path'])}</code> · {item['size']} bytes"
-        pictures, notes = await self._bridge_media_pictures(files, workspace)
+            text += f"\n• <code>{utils.escape_html(item['absolute_path'])}</code> · {item['size']} bytes"
+        pictures, notes = await self._bridge_media_pictures(files, workspace, watches_video=watches_video)
         if pictures:
             data["images"] = pictures
         if notes:
@@ -1224,7 +1249,7 @@ class BridgeTgMessagesMixin:
     def _video_container(head: bytes) -> str:
         return "mov" if head[4:8] == b"ftyp" else "matroska"
 
-    async def _bridge_media_pictures(self, files, workspace) -> tuple:
+    async def _bridge_media_pictures(self, files, workspace, *, watches_video: bool = False) -> tuple:
         pictures, notes, skipped = [], [], 0
         if not gnx_safe_fs:
             return pictures, notes
@@ -1244,18 +1269,23 @@ class BridgeTgMessagesMixin:
         for item in files or ():
             name = str(item.get("filename") or "")
             path = str(item.get("absolute_path") or "")
-            if len(pictures) >= limit:
-                skipped += 1
-                continue
             head = await utils.run_sync(gnx_safe_fs.head_bytes, path, workspace, 16)
             kind = self._media_kind(head) if head else ""
             if not kind:
+                continue
+            light = str(item.get("light_path") or "")
+            if kind == "video" and watches_video and (light or int(item.get("size") or 0) <= VIDEO_LIGHT_OVER):
+                notes.append(f"{name}: a video; open it with read_file to watch and hear it whole: {light or path}"
+                             + (" (a lighter copy of the original)." if light else "."))
+                continue
+            if len(pictures) >= limit:
+                skipped += 1
                 continue
             raw = await utils.run_sync(
                 gnx_safe_fs.read_bytes, path, workspace,
                 max_bytes=self._MEDIA_PICTURE_BYTES if kind.startswith("image/") else self._MEDIA_VIDEO_BYTES)
             if raw is None:
-                notes.append(f"{name}: too big to attach as a picture, open the file instead.")
+                notes.append(f"{name}: too big to attach as a picture, open the file instead: {path}")
                 continue
             if kind.startswith("image/"):
                 if not add(kind, raw, name):
@@ -1283,7 +1313,7 @@ class BridgeTgMessagesMixin:
                                 break
                         shown += 1
                     if shown:
-                        notes.append(f"{name}: a video, {shown} key frame(s) attached; the whole file is at {item.get('path')}.")
+                        notes.append(f"{name}: a video, {shown} key frame(s) attached; the whole file is at {path}.")
                 except OSError:
                     logger.debug("bridge: the private copy of %s could not be written", name, exc_info=True)
                 finally:

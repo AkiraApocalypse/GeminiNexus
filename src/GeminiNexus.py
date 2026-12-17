@@ -23,7 +23,7 @@
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 5)
+__version__ = (1, 1, 6)
 
 # meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -1362,6 +1362,12 @@ class GeminiNexus(
                     validator=loader.validators.Boolean(),
                 ),
                 loader.ConfigValue(
+                    "agy_cleanup", False,
+                    "Раз в сутки удалять диалоги Antigravity, которых не трогали 7 дней, вместе с копиями присланных "
+                    "ему видео и картинок. Диалоги, за которыми закреплены чаты, остаются.",
+                    validator=loader.validators.Boolean(),
+                ),
+                loader.ConfigValue(
                     "cli_yolo", ["agy"],
                     "CLI с авто-подтверждением действий (yolo: --dangerously-skip-permissions / --full-auto).",
                     validator=_gnx_multichoice(_GNX_CLI_NAMES),
@@ -2133,6 +2139,8 @@ class GeminiNexus(
             self._heap_trim_task = asyncio.create_task(self._heap_trim_loop())
         with contextlib.suppress(Exception):
             self._claude_token_task = asyncio.create_task(self._claude_token_loop())
+        with contextlib.suppress(Exception):
+            self._agy_cleanup_task = asyncio.create_task(self._agy_cleanup_loop())
 
     _WELCOME_DB_KEY = "welcome_v1"
     _WELCOME_TRIES_KEY = "welcome_tries"
@@ -2228,7 +2236,7 @@ class GeminiNexus(
         with contextlib.suppress(Exception):
             if self._history_writer_task:
                 self._history_writer_task.cancel()
-        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task", "_claude_token_task"):
+        for task_attr in ("_legacy_db_cleanup_task", "_heap_trim_task", "_claude_token_task", "_agy_cleanup_task"):
             with contextlib.suppress(Exception):
                 bg_task = getattr(self, task_attr, None)
                 if bg_task and not bg_task.done():

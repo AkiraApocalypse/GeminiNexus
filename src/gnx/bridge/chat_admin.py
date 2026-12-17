@@ -18,6 +18,20 @@ from gnx.bridge.catalog import (
 )
 
 
+def _fill_new_flags(signature, kwargs: dict) -> None:
+    for name, parameter in signature.parameters.items():
+        if name == "self" or name in kwargs or parameter.default is not inspect.Parameter.empty:
+            continue
+        if str(parameter.annotation) in ("bool", "<class 'bool'>"):
+            kwargs[name] = False
+
+
+def _relative_or_absolute(value: int) -> int:
+    if 0 < value < 10**9:
+        return int(time.time()) + value
+    return value
+
+
 class BridgeChatAdminMixin:
     @staticmethod
     def _build_codex_admin_rights_kwargs(rights: dict) -> dict:
@@ -155,6 +169,7 @@ class BridgeChatAdminMixin:
                 filtered_kwargs = {
                     key: value for key, value in kwargs.items() if key in allowed
                 }
+            _fill_new_flags(signature, filtered_kwargs)
         return await self.client(request_cls(**filtered_kwargs))
 
     @staticmethod
@@ -171,6 +186,7 @@ class BridgeChatAdminMixin:
                 filtered_kwargs = {
                     key: value for key, value in kwargs.items() if key in allowed
                 }
+            _fill_new_flags(signature, filtered_kwargs)
         return type_cls(**filtered_kwargs)
 
     @staticmethod
@@ -181,13 +197,13 @@ class BridgeChatAdminMixin:
             return int(time.time()) + int(expire_in_seconds)
         if expire_date is None:
             return None
-        if isinstance(expire_date, int):
-            return expire_date
+        if isinstance(expire_date, int) and not isinstance(expire_date, bool):
+            return _relative_or_absolute(expire_date)
         value = str(expire_date).strip()
         if not value:
             return None
         if value.lstrip("-").isdigit():
-            return int(value)
+            return _relative_or_absolute(int(value))
         normalized = value.replace("Z", "+00:00")
         with contextlib.suppress(Exception):
             return int(datetime.fromisoformat(normalized).timestamp())

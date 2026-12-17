@@ -4,6 +4,7 @@ import re
 import io
 import asyncio
 import contextlib
+import inspect
 import herokutl
 from heroku import utils
 from herokutl import types as tg_types
@@ -167,7 +168,8 @@ class BridgeTgSendMixin:
         failure_summary = self._build_codex_bridge_send_failures_summary(failures)
         if failure_summary:
             details = f"{details}\n{failure_summary}"
-        return self._merge_codex_bridge_result(user_summary, details)
+        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, details),
+                                         done=successes, failures=failures)
 
     async def _tg_act_chat_interact(self, ctx) -> BridgeResult:
         action = ctx.action or {}
@@ -208,6 +210,8 @@ class BridgeTgSendMixin:
                     "text": getattr(sent_msg_obj, "text", "") or text,
                     "date": sent_msg_obj.date.isoformat() if getattr(sent_msg_obj, "date", None) else None,
                 }
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                raise
             except Exception:
                 try:
                     sent_msg_obj = await self.client.send_message(peer, text, reply_to=reply_to_id)
@@ -931,6 +935,8 @@ class BridgeTgSendMixin:
         if target_peer is None:
             raise RuntimeError("telegram_message_edit requires a target peer")
         message_ids = list(action.get("message_ids") or [])
+        if not message_ids and action.get("message_id"):
+            message_ids = [action.get("message_id")]
         if not message_ids:
             raise RuntimeError("telegram_message_edit requires non-empty message_ids")
         message_id = int(message_ids[0])
@@ -974,25 +980,40 @@ class BridgeTgSendMixin:
         reply_to = ctx.reply_to
         target_peer = ctx.target_peer
         options = [
-            option[:100]
+            str(option).strip()[:100]
             for option in (action.get("options") or [])
             if str(option).strip()
-        ]
+        ][:10]
+        if len(options) < 2:
+            raise BridgeActionError("POLL_OPTIONS", "A poll needs at least 2 options.")
         poll_answers = [
-            tg_types.PollAnswer(text=option, option=str(index + 1).encode("utf-8"))
-            for index, option in enumerate(options[:10])
+            tg_types.PollAnswer(text=self._bridge_poll_text_in(option), option=str(index + 1).encode("utf-8"))
+            for index, option in enumerate(options)
         ]
-        poll = tg_types.Poll(
+        quiz = bool(action.get("quiz"))
+        poll = self._bridge_new_poll(
             id=0,
-            question=str(action.get("question") or "")[:255],
+            question=self._bridge_poll_text_in(str(action.get("question") or "")[:255]),
             answers=poll_answers,
             public_voters=not bool(action.get("anonymous", True)),
-            multiple_choice=bool(action.get("multiple_choice")),
-            quiz=bool(action.get("quiz")),
+            multiple_choice=bool(action.get("multiple_choice")) and not quiz,
+            quiz=quiz,
         )
-        media = tg_types.InputMediaPoll(
-            poll=poll,
-        )
+        media_kwargs = {"poll": poll}
+        if quiz:
+            try:
+                correct = int(action.get("correct_option"))
+            except (TypeError, ValueError):
+                correct = -1
+            if not 0 <= correct < len(poll_answers):
+                raise BridgeActionError(
+                    "POLL_QUIZ_ANSWER", "A quiz needs correct_option: the index (from 0) of the right answer."
+                )
+            hint = ""
+            with contextlib.suppress(TypeError, ValueError, KeyError):
+                hint = str(inspect.signature(tg_types.InputMediaPoll.__init__).parameters["correct_answers"].annotation)
+            media_kwargs["correct_answers"] = [correct] if "int" in hint else [poll_answers[correct].option]
+        media = tg_types.InputMediaPoll(**media_kwargs)
         poll_explanation = self._truncate_codex_bridge_outbound_text(
             str(action.get("explanation") or "").strip()
         )
@@ -1073,7 +1094,14 @@ class BridgeTgSendMixin:
                 lines.append(
                     f"• Error: <b>{peer_title}</b> · <code>{message_id}</code> · <code>{utils.escape_html(reason)}</code>"
                 )
-        return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
+        missing = self._bridge_missing_ids(action, matches)
+        if missing:
+            lines.append("• Not found: " + ", ".join(f"<code>{mid}</code>" for mid, _ in missing[:10]))
+        return self._bridge_batch_result(
+            self._merge_codex_bridge_result(user_summary, "\n".join(lines)),
+            done=[int(getattr(item["message"], "id", 0) or 0) for item in stopped],
+            failures=[(int(getattr(item["message"], "id", 0) or 0), reason) for item, reason in failures] + missing,
+        )
 
     async def _tg_act_typing_send(self, ctx) -> str:
         action = ctx.action
@@ -1151,6 +1179,15 @@ class BridgeTgSendMixin:
             raw_options = [raw_options]
         if not raw_options:
             raise RuntimeError("telegram_poll_vote options must not be empty")
+        answers = []
+        with contextlib.suppress(Exception):
+            poll_msg = await self.client.get_messages(target_peer, ids=message_id)
+            answers = list(getattr(getattr(getattr(poll_msg, "media", None), "poll", None), "answers", None) or [])
+
+        def _answer_text(answer) -> str:
+            text = getattr(answer, "text", "")
+            return str(getattr(text, "text", text) or "").strip()
+
         encoded = []
         for opt in raw_options:
             if isinstance(opt, bytes):
@@ -1158,9 +1195,16 @@ class BridgeTgSendMixin:
             elif isinstance(opt, bool):
                 raise RuntimeError("telegram_poll_vote option cannot be boolean")
             elif isinstance(opt, int):
-                encoded.append(str(opt + 1).encode("utf-8"))
+                if answers:
+                    if not 0 <= opt < len(answers):
+                        raise RuntimeError(f"telegram_poll_vote: the poll has answers 0..{len(answers) - 1}, not {opt}")
+                    encoded.append(answers[opt].option)
+                else:
+                    encoded.append(str(opt + 1).encode("utf-8"))
             else:
-                encoded.append(str(opt).encode("utf-8"))
+                wanted = str(opt).strip()
+                match = [a.option for a in answers if _answer_text(a).casefold() == wanted.casefold()]
+                encoded.append(match[0] if match else wanted.encode("utf-8"))
         request_cls = getattr(tl_functions.messages, "SendVoteRequest", None)
         if request_cls is None:
             raise RuntimeError("SendVoteRequest unavailable on this client")
@@ -1574,20 +1618,14 @@ class BridgeTgSendMixin:
             return await self._bridge_sticker_set_search(ctx, action, query)
         if not results:
             return f"inline @{bot_ref} '{query[:40]}': no results"
-        dest_keys = (
-            "deliver_target",
-            "send_to",
-            "deliver_to",
-            "forward_to",
-            "target",
-        )
+        dest_keys = ("deliver_target", "send_to", "deliver_to", "forward_to", "target")
+        wants_send = self._inline_query_sends(action)
         dest_ref = ""
-        for key in dest_keys:
+        for key in dest_keys if wants_send else ():
             val = str(action.get(key) or "").strip()
             if val:
                 dest_ref = val
                 break
-        wants_send = bool(dest_ref) or bool(action.get("send"))
         if wants_send:
             media_types = {
                 "gif",
@@ -1760,14 +1798,11 @@ class BridgeTgSendMixin:
         if index < 0 or index >= len(docs):
             index = 0
         doc = docs[index]
-        try:
-            dest_peer = await self._bridge_resolve_peer_arg(
-                ctx,
-                keys=("target", "deliver_target", "send_to", "chat", "peer"),
-                allow_current_chat=True,
-            )
-        except RuntimeError:
-            dest_peer = getattr(ctx, "current_chat_id", None)
+        dest_peer = await self._bridge_resolve_peer_arg(
+            ctx,
+            keys=("target", "deliver_target", "send_to", "chat", "peer"),
+            allow_current_chat=True,
+        )
         if dest_peer is None:
             return "sticker_send_by_pack needs a target chat (no current chat)"
         try:

@@ -1,16 +1,22 @@
 """Кадры, расшифровка речи, аудио и видео."""
 
 import os
+import time
+import shutil
 import asyncio
 import uuid
 import tempfile
 import contextlib
 from heroku import utils
-from gnx import net_security as gnx_net_security, paths as gnx_paths
+from gnx import net_security as gnx_net_security, paths as gnx_paths, safe_fs as gnx_safe_fs
+from gnx.media import ffinput as gnx_ffinput
 from ..base import (
     GOOGLE_AVAILABLE,
     MAX_FFMPEG_SIZE,
     PW_AVAILABLE,
+    VIDEO_LIGHT_OVER,
+    VIDEO_LIGHT_MAX,
+    VIDEO_LIGHT_TARGET,
     _TRANSCRIPT_ENGINE,
     _TRANSCRIPT_TRIED,
     async_playwright,
@@ -24,7 +30,10 @@ class MediaAudioVideoMixin:
                                        container: str = "") -> list:
         if not video_path or not os.path.exists(video_path):
             return []
-        only = ["-f", container, "-protocol_whitelist", "file"] if container else []
+        only = (["-f", container, "-protocol_whitelist", "file"] if container
+                else await asyncio.to_thread(gnx_ffinput.input_args, video_path))
+        if only is None:
+            return []
         frames_dir = out_dir or "/tmp"
         try:
             probe_cmd = [
@@ -65,6 +74,135 @@ class MediaAudioVideoMixin:
             logger.debug("Keyframe extraction failed: %s", exc)
             return []
 
+    async def _probe_video(self, path: str, only: list, *, pass_fds: tuple = ()) -> tuple:
+        duration = fps = 0.0
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffprobe", "-v", "error", *only, "-select_streams", "v:0",
+                "-show_entries", "format=duration:stream=avg_frame_rate", "-of", "default=noprint_wrappers=1", path,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, pass_fds=pass_fds,
+            )
+            out, _ = await self._communicate_or_kill(proc, 15)
+        except Exception as exc:
+            logger.debug("ffprobe failed: %s", exc)
+            return duration, fps
+        for line in (out or b"").decode(errors="replace").splitlines():
+            key, _, value = line.partition("=")
+            with contextlib.suppress(ValueError, ZeroDivisionError):
+                if key == "duration":
+                    duration = float(value)
+                elif key == "avg_frame_rate":
+                    num, _, den = value.partition("/")
+                    fps = float(num) / float(den or 1)
+        return duration, fps
+
+    async def _encode_light_video(self, src: str, dst: str, *, container: str, silent_track: bool = False,
+                                  pass_fds: tuple = (), max_size: int = 0) -> bool:
+        if container not in ("mov", "matroska"):
+            return False
+        only = ["-f", container, "-protocol_whitelist", "file"]
+        duration, fps = await self._probe_video(src, only, pass_fds=pass_fds)
+        if duration > 600:
+            box, max_fps, audio_kbps, floor_kbps = 640, 12, 48, 100
+        elif duration > 300:
+            box, max_fps, audio_kbps, floor_kbps = 854, 15, 64, 200
+        else:
+            box, max_fps, audio_kbps, floor_kbps = 1280, 24, 96, 200
+        if max_size and duration * audio_kbps * 1000 / 8 > max_size:
+            logger.info("Gemini: лёгкая копия видео не делается - ролик %.0f мин, даже звук не влезет в %.0f МБ",
+                        duration / 60, max_size / 1048576)
+            return False
+        video_kbps = int(VIDEO_LIGHT_TARGET * 8 * 0.9 / max(duration or 60.0, 1.0) / 1000) - audio_kbps
+        video_kbps = max(floor_kbps, min(2500, video_kbps))
+        vf = (f"scale='min({box},iw)':'min({box},ih)':force_original_aspect_ratio=decrease,"
+              "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        if fps > max_fps + 0.5:
+            vf += f",fps={max_fps}"
+        cmd = ["nice", "-n", "10"] if shutil.which("nice") else []
+        cmd += ["ffmpeg", "-y", "-v", "error", "-nostdin", *only, "-i", src]
+        if silent_track:
+            cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            maps = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        else:
+            maps = ["-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += [*maps, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "1" if duration > 300 else "2", "-threads", "2",
+                "-map_metadata", "-1", "-movflags", "+faststart", dst]
+        lock = getattr(self, "_light_video_lock", None)
+        if lock is None:
+            lock = self._light_video_lock = asyncio.Semaphore(1)
+        err = b""
+        try:
+            async with lock:
+                started = time.monotonic()
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
+                _, err = await self._communicate_or_kill(proc, 300)
+            ok = proc.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 1000
+            if ok and max_size and os.path.getsize(dst) > max_size:
+                ok, err = False, f"{os.path.getsize(dst) / 1048576:.1f} МБ - больше {max_size / 1048576:.0f} МБ".encode()
+        except Exception as exc:
+            ok, err = False, f"{type(exc).__name__}: {exc}".encode()
+        if not ok:
+            with contextlib.suppress(OSError):
+                os.remove(dst)
+            logger.info("Gemini: лёгкая копия видео не вышла: %s", (err or b"").decode(errors="replace")[-300:])
+            return False
+        logger.info("Gemini: лёгкая копия видео - %.1f МБ за %.0f с",
+                    os.path.getsize(dst) / 1048576, time.monotonic() - started)
+        return True
+
+    def _agent_watches_video(self, provider: str = "") -> bool:
+        name = self._normalize_provider_name(provider) if provider else self._bridge_acting_provider()
+        return name in ("agy", "antigravity") and not self._memory_light()
+
+    async def _light_video_copy(self, src: str, dst: str, *, silent_track: bool = False) -> bool:
+        try:
+            with open(src, "rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            return False
+        if self._media_kind(head) != "video":
+            return False
+        return await self._encode_light_video(src, dst, container=self._video_container(head),
+                                              silent_track=silent_track)
+
+    async def _workspace_light_video(self, path: str, workspace: str) -> str:
+        if not gnx_safe_fs:
+            return ""
+        try:
+            fh = await utils.run_sync(gnx_safe_fs.open_plain, path, workspace)
+        except Exception as exc:
+            logger.debug("light video: %s could not be opened: %s", path, exc)
+            return ""
+        if fh is None:
+            return ""
+        private = None
+        try:
+            fd = fh.fileno()
+            if os.fstat(fd).st_size <= VIDEO_LIGHT_OVER:
+                return ""
+            head = os.pread(fd, 16, 0)
+            if self._media_kind(head) != "video":
+                return ""
+            private = await utils.run_sync(tempfile.mkdtemp, prefix="gnx-light-")
+            out = os.path.join(private, "light.mp4")
+            if not await self._encode_light_video(f"/dev/fd/{fd}", out, container=self._video_container(head),
+                                                  pass_fds=(fd,), max_size=VIDEO_LIGHT_MAX):
+                return ""
+            directory, name = os.path.split(os.path.abspath(path))
+            light = f"{os.path.splitext(name)[0][:150]}.light.mp4"
+            await utils.run_sync(gnx_safe_fs.copy_new, out, directory, light, workspace)
+            return os.path.join(directory, light)
+        except Exception as exc:
+            logger.info("Gemini: лёгкая копия видео не сохранилась: %s", str(exc)[:200])
+            return ""
+        finally:
+            fh.close()
+            if private:
+                shutil.rmtree(private, ignore_errors=True)
+
     async def _transcribe_media_audio(self, file_path: str, max_duration: int = 180) -> str:
         _TRANSCRIPT_TRIED.set(False)
         _TRANSCRIPT_ENGINE.set("")
@@ -81,9 +219,12 @@ class MediaAudioVideoMixin:
             return ""
 
         tmp_wav = None
+        only = await asyncio.to_thread(gnx_ffinput.input_args, file_path)
+        if only is None:
+            return ""
         try:
             probe_cmd = [
-                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "ffprobe", "-v", "error", *only, "-select_streams", "a:0",
                 "-show_entries", "stream=codec_type",
                 "-of", "default=noprint_wrappers=1:nokey=1", file_path
             ]
@@ -98,7 +239,7 @@ class MediaAudioVideoMixin:
                 tmp_wav = f_wav.name
 
             ff_cmd = [
-                "ffmpeg", "-y", "-v", "error", "-i", file_path,
+                "ffmpeg", "-y", "-v", "error", *only, "-i", file_path,
                 "-t", str(max_duration),
                 "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", tmp_wav
             ]
@@ -213,8 +354,11 @@ class MediaAudioVideoMixin:
                 transcript = await self._transcribe_media_audio(input_path)
             except Exception as _te:
                 logger.debug("Audio transcription failed: %s", _te)
+            only = await asyncio.to_thread(gnx_ffinput.input_args, input_path)
+            if only is None:
+                return None, transcript, f"⚠️ '{filename}': это не аудио известного формата."
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_out: output_path = temp_out.name
-            ffmpeg_cmd = ["ffmpeg", "-y", "-i", input_path, "-c:a", "libmp3lame", "-q:a", "2", output_path]
+            ffmpeg_cmd = ["ffmpeg", "-y", *only, "-i", input_path, "-c:a", "libmp3lame", "-q:a", "2", output_path]
             process_ffmpeg = await asyncio.create_subprocess_exec(*ffmpeg_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             await self._communicate_or_kill(process_ffmpeg, 300)
             if process_ffmpeg.returncode != 0: return None, transcript, "FFmpeg error"
@@ -230,14 +374,18 @@ class MediaAudioVideoMixin:
                     os.remove(output_path)
 
     async def _process_video_file(self, media, filename):
-        input_path, output_path = None, None
+        input_path, output_path, light_path = None, None, None
         transcript = ""
         try:
             with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as temp_in: input_path=temp_in.name
             await self.client.download_media(media, input_path)
-            if os.path.getsize(input_path) > MAX_FFMPEG_SIZE:
+            source_size = os.path.getsize(input_path)
+            if source_size > MAX_FFMPEG_SIZE:
                 return None, "", f"⚠️ Медиафайл '{filename}' слишком большой для конвертации (> {MAX_FFMPEG_SIZE // 1024 // 1024} МБ)."
-            ffprobe_cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1:nokey=1", input_path]
+            only = await asyncio.to_thread(gnx_ffinput.input_args, input_path)
+            if only is None:
+                return None, "", f"⚠️ '{filename}': это не видео известного формата."
+            ffprobe_cmd = ["ffprobe", "-v", "error", *only, "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1:nokey=1", input_path]
             process_probe = await asyncio.create_subprocess_exec(*ffprobe_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, _ = await self._communicate_or_kill(process_probe, 300)
             has_audio = bool(stdout.strip())
@@ -249,7 +397,10 @@ class MediaAudioVideoMixin:
                     logger.debug("Video transcription failed: %s", _te)
 
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_out: output_path = temp_out.name
-            ffmpeg_cmd = ["ffmpeg", "-y", "-i", input_path]
+            if source_size > VIDEO_LIGHT_OVER and await self._light_video_copy(
+                    input_path, output_path, silent_track=not has_audio):
+                return await self._read_file_bytes_async(output_path), transcript, None
+            ffmpeg_cmd = ["ffmpeg", "-y", *only, "-i", input_path]
             maps = ["-map", "0:v:0"]
             if not has_audio:
                 ffmpeg_cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
@@ -262,16 +413,19 @@ class MediaAudioVideoMixin:
             if process_ffmpeg.returncode != 0:
                 stderr_str = stderr.decode()
                 return None, transcript, f"⚠️ <b>Ошибка FFmpeg:</b>\nНе удалось конвертировать '{filename}'. Детали:\n<code>{utils.escape_html(stderr_str)}</code>"
+            if source_size <= VIDEO_LIGHT_OVER and os.path.getsize(output_path) > VIDEO_LIGHT_OVER:
+                fd, light_path = tempfile.mkstemp(suffix=".mp4")
+                os.close(fd)
+                if await self._light_video_copy(input_path, light_path, silent_track=not has_audio):
+                    os.replace(light_path, output_path)
             return await self._read_file_bytes_async(output_path), transcript, None
         except Exception as e:
             return None, "", f"⚠️ Критическая ошибка при обработке медиа '{filename}': {e}"
         finally:
-            if input_path and os.path.exists(input_path):
-                with contextlib.suppress(OSError):
-                    os.remove(input_path)
-            if output_path and os.path.exists(output_path):
-                with contextlib.suppress(OSError):
-                    os.remove(output_path)
+            for leftover in (input_path, output_path, light_path):
+                if leftover and os.path.exists(leftover):
+                    with contextlib.suppress(OSError):
+                        os.remove(leftover)
 
     async def _take_screenshot(self, url):
         if not PW_AVAILABLE or getattr(self, "_pw_chromium_missing", False):

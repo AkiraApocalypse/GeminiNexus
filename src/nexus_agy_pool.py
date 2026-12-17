@@ -21,7 +21,7 @@ try:
     from gnx import paths as _gnx_paths
 except ImportError:
     _gnx_paths = None
-from gnx import safe_fs as _safe_fs
+from gnx import safe_fs as _safe_fs, timezone_utils as _tz
 from gnx.providers.cli_subs_pool import _bucket_reset_ts, _fmt_reset_eta
 
 DEFAULT_SERVER_CLI_DIR = str(_gnx_paths.antigravity_cli_dir()) if _gnx_paths else os.path.expanduser("~/.gemini/antigravity-cli")
@@ -449,6 +449,7 @@ class NexusAgyPool:
         self.sandbox_wrap = None
 
     def _sandboxed(self, cmd: List[str], env: dict, cwd: Optional[str] = None) -> Tuple[List[str], dict, Optional[str]]:
+        env = _tz.cli_env(dict(env or {}))
         wrap = getattr(self, "sandbox_wrap", None)
         if wrap is None:
             return list(cmd), env, cwd
@@ -560,6 +561,11 @@ class NexusAgyPool:
                 own_servers.update(missing)
                 _atomic_write_json(dst_mcp, own, mode=0o600, root=home)
 
+    def _ensure_shared_dirs(self) -> None:
+        for entry in ("brain", "conversations"):
+            with contextlib.suppress(OSError):
+                os.makedirs(os.path.join(self.server_cli_dir, entry), mode=0o700, exist_ok=True)
+
     def _ensure_profile_layout(self, slug: str) -> Tuple[str, str]:
         profile_home = os.path.join(self.profiles_dir, slug)
         profile_gemini = os.path.join(profile_home, ".gemini")
@@ -571,6 +577,7 @@ class NexusAgyPool:
         for path in (profile_cli, profile_cache, profile_config):
             _make_profile_dir(path, profile_home)
 
+        self._ensure_shared_dirs()
         for entry in SHARED_CLI_ENTRIES:
             src = os.path.join(self.server_cli_dir, entry)
             dst = os.path.join(profile_cli, entry)
@@ -1219,6 +1226,7 @@ class NexusAgyPool:
         os.makedirs(home, mode=0o700, exist_ok=True)
         for path in (cli_dir, os.path.join(home, ".config"), os.path.join(home, ".cache"), os.path.join(home, ".local", "share")):
             _make_profile_dir(path, home)
+        self._ensure_shared_dirs()
         for entry in SHARED_CLI_ENTRIES:
             src = os.path.join(self.server_cli_dir, entry)
             dst = os.path.join(cli_dir, entry)

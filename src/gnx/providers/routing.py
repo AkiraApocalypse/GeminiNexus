@@ -11,6 +11,8 @@ import re
 import tempfile
 from typing import Any, Callable, List, Optional, Tuple
 
+from gnx.media import ffinput as gnx_ffinput
+
 OPENAI_COMPAT_OR_CLI_PROVIDERS = frozenset(
     {
         "openrouter",
@@ -257,6 +259,7 @@ async def prepare_cli_media_and_prompt(
     image_module: Any = None,
     logger: Any = None,
     video_frames_only: bool = False,
+    frames_only_over: int = 0,
 ) -> Tuple[str, List[str]]:
     prompt_text = " ".join(
         [
@@ -296,11 +299,15 @@ async def prepare_cli_media_and_prompt(
                     os.close(audio_fd)
                     proc_ea = None
                     try:
+                        only = await asyncio.to_thread(gnx_ffinput.input_args, tmp_path)
+                        if only is None:
+                            raise ValueError("not a media format")
                         proc_ea = await asyncio.create_subprocess_exec(
                             "ffmpeg",
                             "-y",
                             "-v",
                             "error",
+                            *only,
                             "-i",
                             tmp_path,
                             "-vn",
@@ -328,7 +335,12 @@ async def prepare_cli_media_and_prompt(
                         if audio_name not in cli_media_files:
                             with contextlib.suppress(OSError):
                                 os.remove(audio_name)
-                if extract_video_keyframes_fn is not None:
+                frames_needed = (
+                    video_frames_only
+                    or not frames_only_over
+                    or await asyncio.to_thread(os.path.getsize, tmp_path) > frames_only_over
+                )
+                if extract_video_keyframes_fn is not None and frames_needed:
                     with contextlib.suppress(Exception):
                         kfs = await extract_video_keyframes_fn(tmp_path, count=4)
                         if kfs:

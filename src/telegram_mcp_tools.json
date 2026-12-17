@@ -124,6 +124,10 @@
    "type": "integer",
    "minimum": 0,
    "description": "Catalog offset; use next_offset from the previous page."
+  },
+  "send": {
+   "type": "boolean",
+   "description": "true: send a result instead of listing them."
   }
  },
  "action_schemas": {
@@ -310,7 +314,7 @@
    "result": "data.messages: records with chat_id, message_id, sender_id, date, text. data.returned_count is returned matches, not a global count."
   },
   "telegram_message_get": {
-   "description": "Read exact messages or recent messages in a chat.",
+   "description": "Read messages from a chat: by message_ids, by query text, the message the owner replied to (reply_to_source) or the latest ones. limit: count, default 5, max 30.",
    "properties": {
     "target": {
      "type": [
@@ -1106,6 +1110,1099 @@
    "required": [
     "question"
    ]
+  },
+  "telegram_profile_photos_send": {
+   "description": "Send profile photos (avatars). target is whose avatar: me for the owner's own (\"мою аватарку\"), reply_user for the replied author, @username / user ID for a person, current_chat only when the chat's own avatar is asked for. deliver_target is the recipient, default current_chat. The answer says whose photos went out - check it against the request.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose avatar: me = the owner's own profile (мою/мою аву/мой аватар/у меня), reply_user = the author of the replied message, @username / user ID = that person, current_chat = the avatar of this chat itself. Always set it; without it the bridge takes the current chat."
+    },
+    "deliver_target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Recipient, default current_chat."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 10,
+     "description": "How many latest photos, default 3."
+    }
+   },
+   "required": [
+    "target"
+   ],
+   "examples": [
+    {
+     "action": "session.profile.photos.send",
+     "target": "me",
+     "deliver_target": "current_chat",
+     "limit": 1
+    },
+    {
+     "action": "session.profile.photos.send",
+     "target": "reply_user",
+     "limit": 1
+    }
+   ],
+   "result": "data.source_peer_id, source_kind (self/user/chat/channel), source_name, sent_count. A summary does not replace it."
+  },
+  "telegram_user_photos_get": {
+   "description": "List someone's profile photos (ids and dates, nothing is sent). target is whose: me for the owner's own, reply_user, @username / user ID, current_chat for this chat's avatar. To send them use telegram_profile_photos_send.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose avatar: me = the owner's own profile (мою/мою аву/мой аватар/у меня), reply_user = the author of the replied message, @username / user ID = that person, current_chat = the avatar of this chat itself. Always set it; without it the bridge takes the current chat."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100,
+     "description": "Default 5."
+    }
+   },
+   "required": [
+    "target"
+   ],
+   "examples": [
+    {
+     "action": "session.user.photos",
+     "target": "me",
+     "limit": 5
+    }
+   ]
+  },
+  "telegram_chat_leave": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_read": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_archive": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_recent_actions": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_unarchive": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_mute": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_unmute": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_pin": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_unpin": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_mark_unread": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dialog_folder_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_stats": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_edit": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_username_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_username_clear": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_forum_toggle": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_reactions_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_avatar_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_photo_remove": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_topic_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_topic_manage": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_invite_link_create": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_invite_link_edit": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_invite_link_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_invite_link_reset": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_default_permissions": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_slowmode_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_owner": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "How many, up to 200."
+    }
+   }
+  },
+  "telegram_chat_boost_apply": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_permissions_get": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "user": {
+     "type": "string",
+     "description": "The member to check: @username, ID, reply_user or me"
+    }
+   }
+  },
+  "telegram_peer_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_account_notify_settings_get": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title. Ignored when scope is set."
+    }
+   }
+  },
+  "telegram_self_profile_update": {
+   "properties": {
+    "first_name": {
+     "type": "string",
+     "description": "New first name, cut to 70 chars"
+    },
+    "last_name": {
+     "type": "string",
+     "description": "New last name; empty string clears it"
+    },
+    "about": {
+     "type": "string",
+     "description": "New bio, cut to 140 chars; empty string clears it"
+    }
+   }
+  },
+  "telegram_account_notify_settings_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title. Ignored when scope is set."
+    }
+   }
+  },
+  "telegram_account_global_privacy_set": {
+   "properties": {
+    "archive_and_mute_new_noncontact_peers": {
+     "type": "boolean",
+     "description": "Auto-archive and mute new chats from non-contacts"
+    },
+    "keep_archived_unmuted": {
+     "type": "boolean",
+     "description": "Keep unmuted archived chats in Archive on new messages"
+    },
+    "keep_archived_folders": {
+     "type": "boolean",
+     "description": "Keep archived chats from folders in Archive on new messages"
+    },
+    "hide_read_marks": {
+     "type": "boolean",
+     "description": "Hide read time from users who can't see the owner's last seen"
+    },
+    "new_noncontact_peers_require_premium": {
+     "type": "boolean",
+     "description": "Only contacts and Premium users can message the owner"
+    },
+    "display_gifts_button": {
+     "type": "boolean",
+     "description": "Show a gift button in the input field of private chats"
+    },
+    "noncontact_peers_paid_stars": {
+     "type": "integer",
+     "description": "Stars a non-contact pays per message to the owner; 0 = free"
+    }
+   }
+  },
+  "telegram_account_web_browser_settings_set": {
+   "properties": {
+    "open_external_browser": {
+     "type": "boolean",
+     "description": "true = open links in the external browser"
+    },
+    "display_close_button": {
+     "type": "boolean",
+     "description": "true = show a close button in the in-app browser"
+    }
+   }
+  },
+  "telegram_self_username_set": {
+   "properties": {
+    "remove": {
+     "type": "boolean",
+     "description": "true = remove the owner's username (username empty)."
+    }
+   }
+  },
+  "telegram_account_contact_signup_set": {
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "true = alert when a contact joins Telegram, false = silent"
+    }
+   }
+  },
+  "telegram_story_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose stories: me = the owner, reply_user, @username or ID; default current_chat."
+    }
+   }
+  },
+  "telegram_story_view": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose stories: reply_user, @username or ID; default current_chat."
+    }
+   }
+  },
+  "telegram_poll_stop": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "IDs of the poll messages in the target chat"
+    }
+   }
+  },
+  "telegram_typing_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_poll_vote": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_bot_start": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Bot: @username or ID. Default current_chat posts /start into this chat."
+    }
+   }
+  },
+  "telegram_location_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_venue_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_contact_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_dice_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_sticker_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_draft_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_draft_clear": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_scheduled_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_scheduled_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_scheduled_send_now": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_sticker_send_by_pack": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_scheduled_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "text": {
+     "type": "string",
+     "description": "Message text to schedule (caption if a path is given)"
+    }
+   }
+  },
+  "telegram_found_module_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_copy": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Destination: current_chat (default), @username, ID or title; source is source_target."
+    },
+    "source_target": {
+     "type": "string",
+     "description": "Chat to copy from (default current_chat)"
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "IDs of the messages to copy, in source_target"
+    }
+   }
+  },
+  "telegram_media_group_send": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_edit": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_poll": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "correct_option": {
+     "type": "integer",
+     "description": "Quiz only: index (from 0) of the right answer."
+    }
+   }
+  },
+  "telegram_gif_unsave": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_gif_save": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_request_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_request_approve": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_request_reject": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_request_approve_all": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_request_reject_all": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_chat_analysis": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat to analyze if chat/source_target are empty: current_chat (default), @username, ID."
+    }
+   }
+  },
+  "telegram_peer_info": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose: me = the owner, reply_user, @username, ID or chat title; default current_chat."
+    }
+   }
+  },
+  "telegram_participants_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "How many, up to 200."
+    }
+   }
+  },
+  "telegram_admin_set": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_admin_remove": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_member_invite": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_user_common_chats": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Whose: reply_user, @username or user ID; default current_chat (works only in a DM)."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100,
+     "description": "How many, up to 100."
+    }
+   }
+  },
+  "telegram_pinned_messages_list": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100,
+     "description": "How many, up to 100."
+    }
+   }
+  },
+  "telegram_history_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_messages_delete": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_pin": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_unpin": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_pin_batch": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "IDs of messages in the target chat"
+    }
+   }
+  },
+  "telegram_message_translate": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    },
+    "message_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "IDs of messages in the target chat"
+    }
+   }
+  },
+  "telegram_message_unpin_all": {
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat: current_chat (default), @username, ID or title."
+    }
+   }
+  },
+  "telegram_message_stats": {
+   "properties": {
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 5000,
+     "description": "How many, up to 5000."
+    }
+   }
   }
  },
  "action_metadata": {
@@ -1124,7 +2221,7 @@
   },
   "telegram_account_birthday_clear": {
    "name": "session.account.birthday.clear",
-   "description": "Account birthday clear.",
+   "description": "Remove the birthday from the owner's profile. No params.",
    "parameters": [
     "summary"
    ],
@@ -1155,7 +2252,7 @@
   },
   "telegram_account_connected_bots_list": {
    "name": "session.account.connected_bots.list",
-   "description": "Account connected bots list.",
+   "description": "List Telegram Business chatbots connected to the owner's account, with their recipients and rights. limit: items shown, default 20.",
    "parameters": [
     "limit",
     "summary"
@@ -1165,7 +2262,7 @@
   },
   "telegram_account_contact_signup_get": {
    "name": "session.account.contact_signup.get",
-   "description": "Account contact signup get.",
+   "description": "Show the raw Telegram flag for alerts when a contact joins Telegram.",
    "parameters": [
     "summary"
    ],
@@ -1174,7 +2271,7 @@
   },
   "telegram_account_contact_signup_set": {
    "name": "session.account.contact_signup.set",
-   "description": "Account contact signup set.",
+   "description": "Turn alerts about contacts joining Telegram on or off. enabled: true = alert, false = silent.",
    "parameters": [
     "summary"
    ],
@@ -1183,7 +2280,7 @@
   },
   "telegram_account_content_settings_get": {
    "name": "session.account.content.get",
-   "description": "Account content settings get.",
+   "description": "Show whether sensitive (18+) media is shown to the owner (sensitive_enabled) and whether it can be changed (sensitive_can_change). No params.",
    "parameters": [
     "summary"
    ],
@@ -1192,7 +2289,7 @@
   },
   "telegram_account_content_settings_set": {
    "name": "session.account.content.set",
-   "description": "Account content settings set.",
+   "description": "Show or hide sensitive (18+) media on the owner's account. sensitive_enabled: true = show, false = hide; mode: on/off works too.",
    "parameters": [
     "mode",
     "operation",
@@ -1204,7 +2301,7 @@
   },
   "telegram_account_default_emoji_statuses_get": {
    "name": "session.account.default_emoji_statuses.get",
-   "description": "Account default emoji statuses get.",
+   "description": "List Telegram's default emoji statuses the owner can set (custom emoji document_id). limit: items shown, default 20. hash: leave 0.",
    "parameters": [
     "hash",
     "limit",
@@ -1215,7 +2312,7 @@
   },
   "telegram_account_emoji_status_clear": {
    "name": "session.account.emoji_status.clear",
-   "description": "Account emoji status clear.",
+   "description": "Remove the emoji status from the owner's profile (Premium feature). No params.",
    "parameters": [
     "summary"
    ],
@@ -1236,7 +2333,7 @@
   },
   "telegram_account_general_settings_set": {
    "name": "session.account.settings.set",
-   "description": "Account general settings set.",
+   "description": "Change general account flags (message_unread, contact_sign_up_notification, silent_unknown_contacts). Unsupported by this client: always fails.",
    "parameters": [
     "summary"
    ],
@@ -1245,7 +2342,7 @@
   },
   "telegram_account_global_privacy_get": {
    "name": "session.account.global_privacy.get",
-   "description": "Account global privacy get.",
+   "description": "Show the owner's global privacy flags: auto-archive of new non-contacts, hide read marks, Premium or paid Stars for non-contact messages, gifts button.",
    "parameters": [
     "summary"
    ],
@@ -1254,7 +2351,7 @@
   },
   "telegram_account_global_privacy_set": {
    "name": "session.account.global_privacy.set",
-   "description": "Account global privacy set.",
+   "description": "Change the owner's global privacy flags; pass only the keys to change, the rest stay as they are. E.g. hide_read_marks: true.",
    "parameters": [
     "summary"
    ],
@@ -1263,7 +2360,7 @@
   },
   "telegram_account_notify_settings_get": {
    "name": "session.account.notify.get",
-   "description": "Account notify settings get.",
+   "description": "Show the owner's notification settings (mute_until, silent, previews, sound) for a chat, or for a whole category via scope: users, chats or channels.",
    "parameters": [
     "scope",
     "summary"
@@ -1273,7 +2370,7 @@
   },
   "telegram_account_notify_settings_reset": {
    "name": "session.account.notify.reset",
-   "description": "Account notify settings reset.",
+   "description": "Reset ALL notification settings of the owner's account to defaults: every chat's mute, sound and preview exceptions. No params.",
    "parameters": [
     "summary"
    ],
@@ -1282,7 +2379,7 @@
   },
   "telegram_account_notify_settings_set": {
    "name": "session.account.notify.set",
-   "description": "Account notify settings set.",
+   "description": "Mute or unmute notifications for a chat or a scope (users/chats/channels). mode: mute or unmute; until_date: mute end, unix or ISO (default 1 year).",
    "parameters": [
     "mode",
     "notify",
@@ -1309,7 +2406,7 @@
   },
   "telegram_account_privacy_get": {
    "name": "session.account.privacy.get",
-   "description": "Account privacy get.",
+   "description": "Show the owner's privacy rule. key: last_seen, profile_photo, phone_number, forwards, calls, phone_p2p, chat_invite, added_by_phone, voice_messages, about, birthday.",
    "parameters": [
     "key",
     "summary"
@@ -1319,7 +2416,7 @@
   },
   "telegram_account_privacy_set": {
    "name": "session.account.privacy.set",
-   "description": "Account privacy set.",
+   "description": "Set who can see or use one privacy item of the owner. key: as in account_privacy_get (last_seen, profile_photo...); mode: everyone, contacts or nobody. Replaces per-user exceptions of that key.",
    "parameters": [
     "key",
     "mode",
@@ -1330,7 +2427,7 @@
   },
   "telegram_account_reactions_notify_get": {
    "name": "session.account.reactions_notify.get",
-   "description": "Account reactions notify get.",
+   "description": "Show the owner's notification settings for reactions to messages and stories (from whom, sound, previews). No params.",
    "parameters": [
     "summary"
    ],
@@ -1339,7 +2436,7 @@
   },
   "telegram_account_recent_emoji_statuses_clear": {
    "name": "session.account.recent_emoji_statuses.clear",
-   "description": "Account recent emoji statuses clear.",
+   "description": "Clear the owner's list of recently used emoji statuses. The current status stays. No params.",
    "parameters": [
     "summary"
    ],
@@ -1348,7 +2445,7 @@
   },
   "telegram_account_recent_emoji_statuses_get": {
    "name": "session.account.recent_emoji_statuses.get",
-   "description": "Account recent emoji statuses get.",
+   "description": "List the owner's recently used emoji statuses (document_id, until). limit: items shown, default 20. hash: leave 0.",
    "parameters": [
     "hash",
     "limit",
@@ -1359,7 +2456,7 @@
   },
   "telegram_account_status_set": {
    "name": "session.account.status.set",
-   "description": "Account status set.",
+   "description": "Mark the owner's account online or offline for others. mode: online or offline (empty = offline). The effect is temporary.",
    "parameters": [
     "mode",
     "operation",
@@ -1371,7 +2468,7 @@
   },
   "telegram_account_ttl_get": {
    "name": "session.account.ttl.get",
-   "description": "Account ttl get.",
+   "description": "Show after how many days of inactivity the owner's Telegram account is deleted (account self-destruct period). No params.",
    "parameters": [
     "summary"
    ],
@@ -1380,7 +2477,7 @@
   },
   "telegram_account_ttl_set": {
    "name": "session.account.ttl.set",
-   "description": "Account ttl set.",
+   "description": "Set after how many days of inactivity the owner's Telegram account is deleted. days: required number, clamped to 30-366.",
    "parameters": [
     "days",
     "summary"
@@ -1390,7 +2487,7 @@
   },
   "telegram_account_web_authorization_revoke": {
    "name": "session.account.web_authorization.revoke",
-   "description": "Account web authorization revoke.",
+   "description": "Log out one website that uses Login with Telegram. hash: required, from telegram_account_web_authorizations_list.",
    "parameters": [
     "hash",
     "summary"
@@ -1400,7 +2497,7 @@
   },
   "telegram_account_web_authorizations_list": {
    "name": "session.account.web_authorizations.list",
-   "description": "Account web authorizations list.",
+   "description": "List websites where the owner logged in with Telegram (hash, domain, browser, IP, dates). limit: default 20. Revoke one by its hash.",
    "parameters": [
     "limit",
     "summary"
@@ -1410,7 +2507,7 @@
   },
   "telegram_account_web_authorizations_reset": {
    "name": "session.account.web_authorizations.reset",
-   "description": "Account web authorizations reset.",
+   "description": "Log out ALL websites that use Login with Telegram on the owner's account. No params.",
    "parameters": [
     "summary"
    ],
@@ -1419,7 +2516,7 @@
   },
   "telegram_account_web_browser_settings_get": {
    "name": "session.account.web_browser.get",
-   "description": "Account web browser settings get.",
+   "description": "Show the owner's in-app browser settings: open_external_browser (links open outside Telegram) and display_close_button. hash: leave 0.",
    "parameters": [
     "hash",
     "summary"
@@ -1429,7 +2526,7 @@
   },
   "telegram_account_web_browser_settings_set": {
    "name": "session.account.web_browser.set",
-   "description": "Account web browser settings set.",
+   "description": "Change the owner's in-app browser settings. open_external_browser: open links outside Telegram; display_close_button: show a close button. Pass at least one.",
    "parameters": [
     "summary"
    ],
@@ -1438,7 +2535,7 @@
   },
   "telegram_admin_remove": {
    "name": "session.admin.remove",
-   "description": "Admin remove.",
+   "description": "Remove admin rights from a user in a group or channel (they stay a member). user: @username, ID or reply_user.",
    "parameters": [
     "summary",
     "user"
@@ -1448,7 +2545,7 @@
   },
   "telegram_admin_set": {
    "name": "session.admin.add",
-   "description": "Admin set.",
+   "description": "Make a user admin of a group or channel. user: @username, ID or reply_user. rights: {ban_users: true, ...} gives only those; no rights = usual admin rights without add_admins and anonymous. rank: title.",
    "parameters": [
     "rank",
     "rights",
@@ -1512,7 +2609,7 @@
   },
   "telegram_agent_thinking_note": {
    "name": "thinking.note",
-   "description": "Agent thinking note.",
+   "description": "Write a short note into the action trace to plan or record reasoning. note (aliases text, body): up to 1200 chars. Sends nothing to Telegram.",
    "parameters": [
     "body",
     "note",
@@ -1578,7 +2675,7 @@
   },
   "telegram_bot_start": {
    "name": "session.bot.start",
-   "description": "Bot start.",
+   "description": "Start a bot: send /start to it, or /start <start_param> for a deep link. start_param (alias param): payload from t.me/<bot>?start=<payload>.",
    "parameters": [
     "param",
     "start_param",
@@ -1589,7 +2686,7 @@
   },
   "telegram_bridge_actions_list": {
    "name": "session.bridge.actions",
-   "description": "Bridge actions list.",
+   "description": "List the names of bridge actions allowed in the current bridge mode, grouped as lookup, send, manage, full. Names only, no parameters.",
    "parameters": [
     "summary"
    ],
@@ -1598,7 +2695,7 @@
   },
   "telegram_business_away_message_clear": {
    "name": "session.business.away_message.clear",
-   "description": "Business away message clear.",
+   "description": "Turn off the owner's Telegram Business away message (auto-reply while away). No params.",
    "parameters": [
     "summary"
    ],
@@ -1626,7 +2723,7 @@
   },
   "telegram_business_greeting_message_clear": {
    "name": "session.business.greeting_message.clear",
-   "description": "Business greeting message clear.",
+   "description": "Turn off the owner's Telegram Business greeting message (auto-reply to new chats). No params.",
    "parameters": [
     "summary"
    ],
@@ -1674,7 +2771,7 @@
   },
   "telegram_business_work_hours_clear": {
    "name": "session.business.work_hours.clear",
-   "description": "Business work hours clear.",
+   "description": "Remove the owner's Telegram Business opening hours from the profile. No params.",
    "parameters": [
     "summary"
    ],
@@ -1696,7 +2793,7 @@
   },
   "telegram_channel_create": {
    "name": "session.channel.create",
-   "description": "Channel create.",
+   "description": "Create a broadcast channel. title: required. about: description. user / users: people to invite after creation (@username, ID or reply_user).",
    "parameters": [
     "about",
     "summary",
@@ -1709,7 +2806,7 @@
   },
   "telegram_chat_analysis": {
    "name": "session.chat.analyze",
-   "description": "Chat analysis.",
+   "description": "Gather facts to analyze a chat: profile, owner and admins, message stats, top senders. chat or source_target names the chat (wins over target). limit: msgs, default 80.",
    "parameters": [
     "chat",
     "limit",
@@ -1723,7 +2820,7 @@
   },
   "telegram_chat_avatar_set": {
    "name": "session.chat.avatar.set",
-   "description": "Chat avatar set.",
+   "description": "Set the photo of a group or channel. Source: path (server file), avatar_url (image URL) or use_reply_media: true (photo of the replied message).",
    "parameters": [
     "avatar_url",
     "filename",
@@ -1737,7 +2834,7 @@
   },
   "telegram_chat_boost_apply": {
    "name": "session.chat.boost.apply",
-   "description": "Chat boost apply.",
+   "description": "Boost a channel or supergroup with the owner's Premium boosts. slots (alias slot_ids): optional list of boost slot IDs to use.",
    "parameters": [
     "slot_ids",
     "slots",
@@ -1748,7 +2845,7 @@
   },
   "telegram_chat_create": {
    "name": "session.chat.create",
-   "description": "Chat create.",
+   "description": "Create a basic group. title: required. user / users: members to add, at least one (@username, ID or reply_user). about is ignored here.",
    "parameters": [
     "about",
     "summary",
@@ -1761,7 +2858,7 @@
   },
   "telegram_chat_edit": {
    "name": "session.chat.edit",
-   "description": "Chat edit.",
+   "description": "Edit a group or channel. title: new name. about: new description; if the about key is present, even empty, it replaces the description, so omit it to keep it.",
    "parameters": [
     "about",
     "summary",
@@ -1772,7 +2869,7 @@
   },
   "telegram_chat_forum_toggle": {
    "name": "session.chat.forum.set",
-   "description": "Chat forum toggle.",
+   "description": "Turn forum topics on or off in a supergroup. forum_enabled: true = on, false or missing = off.",
    "parameters": [
     "forum_enabled",
     "summary"
@@ -1782,7 +2879,7 @@
   },
   "telegram_chat_join": {
    "name": "session.chat.join",
-   "description": "Chat join.",
+   "description": "Join a chat. link (or target): invite link (t.me/+hash, joinchat), public @username or t.me link, or ID. A basic group cannot be joined by ID.",
    "parameters": [
     "link",
     "summary",
@@ -1793,7 +2890,7 @@
   },
   "telegram_chat_leave": {
    "name": "session.chat.leave",
-   "description": "Chat leave.",
+   "description": "Leave a group, supergroup or channel; a basic group keeps its history. Does not work on private chats - use telegram_dialog_delete for those.",
    "parameters": [
     "summary"
    ],
@@ -1802,7 +2899,7 @@
   },
   "telegram_chat_owner": {
    "name": "session.chat.owner",
-   "description": "Resolve the chat creator (owner) + list admins with their ranks. For supergroups/channels uses iter_participants(filter=ChannelParticipantsAdmins). For legacy chats walks full participant list looking for creator.",
+   "description": "Show who owns a group or channel and list its admins with titles and main rights. limit: participants to scan, default 50, max 200.",
    "parameters": [
     "limit",
     "summary"
@@ -1812,7 +2909,7 @@
   },
   "telegram_chat_photo_remove": {
    "name": "session.chat.avatar.remove",
-   "description": "Chat photo remove.",
+   "description": "Remove the photo of a group or channel.",
    "parameters": [
     "summary"
    ],
@@ -1821,7 +2918,7 @@
   },
   "telegram_chat_reactions_set": {
    "name": "session.chat.reactions.set",
-   "description": "Chat reactions set.",
+   "description": "Set allowed reactions in a group or channel. reactions: emoji list to allow only those; reactions_mode: all or off; reactions_enabled: true = all, false = none.",
    "parameters": [
     "reactions",
     "reactions_enabled",
@@ -1833,7 +2930,7 @@
   },
   "telegram_chat_slowmode_set": {
    "name": "session.chat.slowmode.set",
-   "description": "Chat slowmode set.",
+   "description": "Set slow mode in a supergroup. seconds (alias slowmode_seconds): 0 = off, or 10, 30, 60, 300, 900, 3600; other values round to the nearest step.",
    "parameters": [
     "seconds",
     "slowmode_seconds",
@@ -1844,7 +2941,7 @@
   },
   "telegram_chat_username_clear": {
    "name": "session.chat.username.clear",
-   "description": "Chat username clear.",
+   "description": "Remove the public @username of a supergroup or channel, making it private.",
    "parameters": [
     "summary"
    ],
@@ -1853,7 +2950,7 @@
   },
   "telegram_chat_username_set": {
    "name": "session.chat.username.set",
-   "description": "Chat username set.",
+   "description": "Set the public @username of a supergroup or channel, making it public. username: without @, required; to remove it use telegram_chat_username_clear.",
    "parameters": [
     "summary",
     "username"
@@ -1863,7 +2960,7 @@
   },
   "telegram_contact_add": {
    "name": "session.contact.add",
-   "description": "Contact add.",
+   "description": "Add a user to the owner's contacts. user (or target): @username, ID or reply_user. first_name/last_name default to profile. share_phone: share own number (needs phone).",
    "parameters": [
     "first_name",
     "last_name",
@@ -1878,7 +2975,7 @@
   },
   "telegram_contact_delete": {
    "name": "session.contact.delete",
-   "description": "Contact delete.",
+   "description": "Remove a user from the owner's contacts. user (or target): @username, ID or reply_user.",
    "parameters": [
     "summary",
     "target",
@@ -1889,7 +2986,7 @@
   },
   "telegram_contact_send": {
    "name": "session.contact.send",
-   "description": "Contact send.",
+   "description": "Send a phone contact card to a chat. phone and first_name (alias name) required; last_name and vcard optional.",
    "parameters": [
     "first_name",
     "last_name",
@@ -1903,7 +3000,7 @@
   },
   "telegram_default_permissions": {
    "name": "session.permissions.default",
-   "description": "Default permissions.",
+   "description": "Set default member rights in a group. permissions: object of booleans, e.g. send_messages, send_media, send_polls, pin_messages; false = forbid, omitted = allowed.",
    "parameters": [
     "permissions",
     "summary"
@@ -1925,7 +3022,7 @@
   },
   "telegram_dialog_archive": {
    "name": "session.dialog.archive",
-   "description": "Dialog archive.",
+   "description": "Move a chat to the owner's Archive folder.",
    "parameters": [
     "summary"
    ],
@@ -1934,7 +3031,7 @@
   },
   "telegram_dialog_delete": {
    "name": "session.dialog.delete",
-   "description": "Dialog delete.",
+   "description": "Remove a chat from the owner's chat list: leaves a group or channel, clears a private chat for the owner only. The chat itself is not deleted.",
    "parameters": [
     "summary"
    ],
@@ -1943,7 +3040,7 @@
   },
   "telegram_dialog_folder_list": {
    "name": "session.dialog.folder.list",
-   "description": "Dialog folder list.",
+   "description": "List the owner's chat folders: ID, title, emoji and counts of pinned, included and excluded chats.",
    "parameters": [
     "summary"
    ],
@@ -1952,7 +3049,7 @@
   },
   "telegram_dialog_folder_set": {
    "name": "session.dialog.folder.set",
-   "description": "Dialog folder set.",
+   "description": "Move a chat between the main list and the Archive. folder_id: 0 = main list (default), 1 = Archive. Folder IDs from telegram_dialog_folder_list do not work here.",
    "parameters": [
     "folder_id",
     "summary"
@@ -1962,7 +3059,7 @@
   },
   "telegram_dialog_mark_unread": {
    "name": "session.dialog.mark_unread",
-   "description": "Dialog mark unread.",
+   "description": "Mark a chat as unread in the owner's chat list.",
    "parameters": [
     "summary"
    ],
@@ -1971,7 +3068,7 @@
   },
   "telegram_dialog_mute": {
    "name": "session.dialog.mute",
-   "description": "Dialog mute.",
+   "description": "Mute notifications of a chat. until_date: unix time, ISO date, or seconds from now (a number below 10^9); default 1 year.",
    "parameters": [
     "summary",
     "until_date"
@@ -1981,7 +3078,7 @@
   },
   "telegram_dialog_pin": {
    "name": "session.dialog.pin",
-   "description": "Dialog pin.",
+   "description": "Pin a chat to the top of the owner's chat list. Pins the dialog itself, not a message.",
    "parameters": [
     "summary"
    ],
@@ -1990,7 +3087,7 @@
   },
   "telegram_dialog_read": {
    "name": "session.dialog.read",
-   "description": "Dialog read.",
+   "description": "Mark all messages in a chat as read and clear its unread mentions and reactions.",
    "parameters": [
     "summary"
    ],
@@ -1999,7 +3096,7 @@
   },
   "telegram_dialog_unarchive": {
    "name": "session.dialog.unarchive",
-   "description": "Dialog unarchive.",
+   "description": "Move a chat out of the Archive back to the main chat list.",
    "parameters": [
     "summary"
    ],
@@ -2008,7 +3105,7 @@
   },
   "telegram_dialog_unmute": {
    "name": "session.dialog.unmute",
-   "description": "Dialog unmute.",
+   "description": "Turn notifications of a chat back on (unmute).",
    "parameters": [
     "summary"
    ],
@@ -2017,7 +3114,7 @@
   },
   "telegram_dialog_unpin": {
    "name": "session.dialog.unpin",
-   "description": "Dialog unpin.",
+   "description": "Unpin a chat from the top of the owner's chat list (the dialog, not a message).",
    "parameters": [
     "summary"
    ],
@@ -2048,7 +3145,7 @@
   },
   "telegram_dice_send": {
    "name": "session.dice.send",
-   "description": "Dice send.",
+   "description": "Send an animated dice to a chat and report the rolled value. emoji (alias dice): 🎲 (default), 🎯, 🏀, ⚽, 🎰 or 🎳; others fall back to 🎲.",
    "parameters": [
     "dice",
     "emoji",
@@ -2059,7 +3156,7 @@
   },
   "telegram_draft_clear": {
    "name": "session.draft.clear",
-   "description": "Draft clear.",
+   "description": "Clear the owner's unsent draft in a chat.",
    "parameters": [
     "summary"
    ],
@@ -2068,7 +3165,7 @@
   },
   "telegram_draft_set": {
    "name": "session.draft.set",
-   "description": "Draft set.",
+   "description": "Save the owner's unsent draft in a chat's input box; nothing is sent. text: draft text (required); link_preview: show link previews (default false).",
    "parameters": [
     "link_preview",
     "reply_to_message_id",
@@ -2113,7 +3210,7 @@
   },
   "telegram_found_module_send": {
    "name": "session.module.send",
-   "description": "Found module send.",
+   "description": "Send to a chat the .py module file found in the last message search/read results (attached file or direct link). Run telegram_message_search first.",
    "parameters": [
     "summary"
    ],
@@ -2132,7 +3229,7 @@
   },
   "telegram_gif_save": {
    "name": "session.gif.save",
-   "description": "Save a GIF to favourites from a message. Params: ``target``, ``message_id``. The referenced message must contain a GIF (video/mp4 with animated flag).",
+   "description": "Add a GIF to the owner's saved GIFs from a message. message_id (alias id): the message with the GIF in the chat.",
    "parameters": [
     "id",
     "message_id",
@@ -2143,7 +3240,7 @@
   },
   "telegram_gif_unsave": {
    "name": "session.gif.unsave",
-   "description": "Remove a GIF from favourites. Params: same as gif_save.",
+   "description": "Remove a GIF from the owner's saved GIFs, given a message that contains it. message_id (alias id): that message's ID in the chat.",
    "parameters": [
     "id",
     "message_id",
@@ -2190,7 +3287,7 @@
   },
   "telegram_group_create": {
    "name": "session.group.create",
-   "description": "Group create.",
+   "description": "Create a supergroup. title: required. about: description. user / users: people to invite after creation (@username, ID or reply_user).",
    "parameters": [
     "about",
     "summary",
@@ -2215,7 +3312,7 @@
   },
   "telegram_history_delete": {
    "name": "session.chat.history.delete",
-   "description": "History delete.",
+   "description": "Delete a chat's whole message history. just_clear: true (default) clears it for the owner and keeps the dialog, false removes the dialog. revoked: true = for both sides.",
    "parameters": [
     "just_clear",
     "revoked",
@@ -2226,7 +3323,7 @@
   },
   "telegram_inline_query": {
    "name": "session.inline.query",
-   "description": "Query an inline bot (e.g. @gif, @pic, @vid or any inline bot) and either list the returned results or send one to a chat.",
+   "description": "Query an inline bot (e.g. @gif, @pic, @vid or any inline bot). Lists the results by default; with send=true (or deliver_target) it sends result index (the first media result if not given) to target or the current chat.",
    "parameters": [
     "bot",
     "bot_username",
@@ -2247,7 +3344,7 @@
   },
   "telegram_invite_accept": {
    "name": "session.invite.accept",
-   "description": "Invite accept.",
+   "description": "Join a chat by invite link. link (or target): t.me/+hash or joinchat link; a public @username or t.me link also works.",
    "parameters": [
     "link",
     "summary",
@@ -2258,7 +3355,7 @@
   },
   "telegram_invite_link_create": {
    "name": "session.invite.link.create",
-   "description": "Invite link create.",
+   "description": "Create an extra invite link for a group or channel. Options: expire_in_seconds or expire_date (unix/ISO), usage_limit, one_time, request_needed, title (label).",
    "parameters": [
     "expire_date",
     "expire_in_seconds",
@@ -2275,7 +3372,7 @@
   },
   "telegram_invite_link_delete": {
    "name": "session.invite.link.delete",
-   "description": "Invite link delete.",
+   "description": "Revoke an invite link. link: the link to revoke. Without link the chat's main invite link is reset instead: the old one stops working, a new one is returned.",
    "parameters": [
     "expire_date",
     "expire_in_seconds",
@@ -2292,7 +3389,7 @@
   },
   "telegram_invite_link_edit": {
    "name": "session.invite.link.edit",
-   "description": "Invite link edit.",
+   "description": "Edit an existing invite link. link: the link to edit (required). Can change expire_in_seconds/expire_date, usage_limit, one_time, request_needed, title, revoked.",
    "parameters": [
     "expire_date",
     "expire_in_seconds",
@@ -2309,7 +3406,7 @@
   },
   "telegram_invite_link_reset": {
    "name": "session.invite.link.reset",
-   "description": "Invite link reset.",
+   "description": "Reset the main invite link of a group or channel: the old link stops working and a new one is returned.",
    "parameters": [
     "summary"
    ],
@@ -2318,7 +3415,7 @@
   },
   "telegram_location_send": {
    "name": "session.location.send",
-   "description": "Location send.",
+   "description": "Send a map location to a chat. latitude and longitude (aliases lat, lon/lng) required, decimal degrees; accuracy_radius: meters (alias accuracy).",
    "parameters": [
     "accuracy",
     "accuracy_radius",
@@ -2334,7 +3431,7 @@
   },
   "telegram_lookup": {
    "name": "session.lookup",
-   "description": "Lookup.",
+   "description": "Find users, groups and channels by name, @username or ID: exact match, members of target, dialog titles, message authors. query: required. limit: default 10, max 25.",
    "parameters": [
     "limit",
     "query",
@@ -2346,7 +3443,7 @@
   },
   "telegram_media_group_send": {
    "name": "session.media.group_send",
-   "description": "Media group send.",
+   "description": "Send server files to a chat as an album (10 per album, more are split). paths: file paths; caption: album caption (text is ignored); repeat: send N times.",
    "parameters": [
     "caption",
     "filename",
@@ -2359,7 +3456,7 @@
   },
   "telegram_member_ban": {
    "name": "session.member.ban",
-   "description": "Member ban.",
+   "description": "Ban users from a group or channel. user or users: @username, ID or reply_user; or users_from_reactions/users_from_silence/pick_user_from. expire_in_seconds: temp ban.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2390,7 +3487,7 @@
   },
   "telegram_member_invite": {
    "name": "session.member.invite",
-   "description": "Member invite.",
+   "description": "Add users to a group or channel. user, or users (array): @username, ID or reply_user. The owner needs invite rights; target must be a group or channel.",
    "parameters": [
     "summary",
     "user",
@@ -2401,7 +3498,7 @@
   },
   "telegram_member_kick": {
    "name": "session.member.kick",
-   "description": "Member kick.",
+   "description": "Remove users from a group (they can rejoin). user or users: @username, ID or reply_user; or users_from_reactions, users_from_silence, pick_user_from + batch_count.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2428,7 +3525,7 @@
   },
   "telegram_member_mute": {
    "name": "session.member.mute",
-   "description": "Member mute.",
+   "description": "Mute users in a group (read-only). user or users: @username, ID or reply_user. expire_in_seconds: duration, default forever. permissions: custom {send_media: false}.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2459,7 +3556,7 @@
   },
   "telegram_member_request_approve": {
    "name": "session.member.request.approve",
-   "description": "Member request approve.",
+   "description": "Approve pending join requests in a group or channel. user, or users (array): @username, ID or reply_user. link: the invite link they used (optional).",
    "parameters": [
     "link",
     "summary",
@@ -2471,7 +3568,7 @@
   },
   "telegram_member_request_approve_all": {
    "name": "session.member.request.approve_all",
-   "description": "Member request approve all.",
+   "description": "Approve all pending join requests of a group or channel at once. link: only requests that came via this invite link.",
    "parameters": [
     "link",
     "summary"
@@ -2481,7 +3578,7 @@
   },
   "telegram_member_request_list": {
    "name": "session.member.request.list",
-   "description": "Member request list.",
+   "description": "List pending join requests of a group or channel (owner must be admin). limit: default 20, max 50. link: only requests that came via this invite link.",
    "parameters": [
     "limit",
     "link",
@@ -2492,7 +3589,7 @@
   },
   "telegram_member_request_reject": {
    "name": "session.member.request.reject",
-   "description": "Member request reject.",
+   "description": "Decline pending join requests in a group or channel. user, or users (array): @username, ID or reply_user. link: the invite link they used (optional).",
    "parameters": [
     "link",
     "summary",
@@ -2504,7 +3601,7 @@
   },
   "telegram_member_request_reject_all": {
    "name": "session.member.request.reject_all",
-   "description": "Member request reject all.",
+   "description": "Decline all pending join requests of a group or channel at once. link: only requests that came via this invite link.",
    "parameters": [
     "link",
     "summary"
@@ -2514,7 +3611,7 @@
   },
   "telegram_member_unban": {
    "name": "session.member.unban",
-   "description": "Member unban.",
+   "description": "Lift all restrictions (ban or mute) of users in a group or channel; it does not re-add them. user or users: @username, ID or reply_user; or users_from_*/pick_user_from.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2541,7 +3638,7 @@
   },
   "telegram_mentions_send": {
    "name": "session.mentions.send",
-   "description": "Mentions send.",
+   "description": "Mention users in a chat. users/user, else picked from pick_user_from (default target chat) by pick_strategy, batch_count, admins_only. text: message; count: repeats.",
    "parameters": [
     "admins_only",
     "batch_all",
@@ -2569,7 +3666,7 @@
   },
   "telegram_message_copy": {
    "name": "session.message.copy",
-   "description": "Message copy.",
+   "description": "Copy messages to a chat without the forward header. Source: source_target (default current_chat) + message_ids, query or the replied message; default the newest 1.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2582,7 +3679,7 @@
   },
   "telegram_message_edit": {
    "name": "session.message.edit",
-   "description": "Message edit.",
+   "description": "Edit an own message in a chat. message_ids: [id] or message_id, the first is used; text (or caption for media): new plain text, HTML is not parsed; link_preview default false.",
    "parameters": [
     "caption",
     "link_preview",
@@ -2636,7 +3733,7 @@
   },
   "telegram_message_links": {
    "name": "session.message.link",
-   "description": "Message links.",
+   "description": "Get t.me links of messages picked by message_ids, query or reply_to_source, else the latest. limit: default 5, max 30. Private chats and basic groups have none.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2652,7 +3749,7 @@
   },
   "telegram_message_pin": {
    "name": "session.message.pin",
-   "description": "Message pin.",
+   "description": "Pin messages in a chat. message_ids: IDs in that chat; if empty, reply_to_source pins the message the owner replied to (current chat only). notify: true = alert members.",
    "parameters": [
     "message_ids",
     "notify",
@@ -2664,7 +3761,7 @@
   },
   "telegram_message_pin_batch": {
    "name": "session.message.pin_batch",
-   "description": "Message pin batch.",
+   "description": "Pin or unpin (operation: unpin) messages picked by message_ids, query or reply_to_source, else the latest one. batch_count/batch_all: how many. notify: alert members.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2679,7 +3776,7 @@
   },
   "telegram_message_react": {
    "name": "session.message.react",
-   "description": "Message react.",
+   "description": "React to messages picked by message_ids, query or reply_to_source, else latest. reaction: emoji, custom emoji ID, random or remove. reactions: pool. batch_count: count.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2702,7 +3799,7 @@
   },
   "telegram_message_reactions_list": {
    "name": "session.message.reactions.list",
-   "description": "Message reactions list.",
+   "description": "Show reaction counts and recent reactors of messages picked by message_ids, query or reply_to_source, else the latest. limit: messages (5, max 20). top: per message (10).",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2719,7 +3816,7 @@
   },
   "telegram_message_replies_list": {
    "name": "session.message.replies",
-   "description": "Message replies list.",
+   "description": "List replies (thread/comments) to messages picked by message_ids, query or reply_to_source, else the last batch_count (3, max 10). limit: replies each (20, max 50).",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2756,7 +3853,7 @@
   },
   "telegram_message_stats": {
    "name": "session.stats.messages",
-   "description": "Message stats.",
+   "description": "Count messages per sender in a chat and list top senders with share. limit: messages scanned (default 2000, max 5000). top: senders shown (default 20, max 30).",
    "parameters": [
     "limit",
     "summary",
@@ -2768,7 +3865,7 @@
   },
   "telegram_message_translate": {
    "name": "session.message.translate",
-   "description": "Message translate.",
+   "description": "Translate messages (message_ids, query or reply_to_source; else latest) via the model. language: default Russian. reply_with_translation: true = reply under each. Max 5.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2783,7 +3880,7 @@
   },
   "telegram_message_unpin": {
    "name": "session.message.unpin",
-   "description": "Message unpin.",
+   "description": "Unpin messages in a chat. message_ids: IDs in that chat; if empty, reply_to_source unpins the message the owner replied to (current chat only).",
    "parameters": [
     "message_ids",
     "reply_to_source",
@@ -2794,7 +3891,7 @@
   },
   "telegram_message_unpin_all": {
    "name": "session.message.unpin_all",
-   "description": "Message unpin all.",
+   "description": "Unpin all pinned messages in a chat.",
    "parameters": [
     "summary"
    ],
@@ -2803,7 +3900,7 @@
   },
   "telegram_messages_delete": {
    "name": "session.message.delete",
-   "description": "Messages delete.",
+   "description": "Delete messages by ID in a chat, for everyone where Telegram allows. message_ids: IDs from that chat, required.",
    "parameters": [
     "message_ids",
     "summary"
@@ -2813,7 +3910,7 @@
   },
   "telegram_participants_list": {
    "name": "session.participants.list",
-   "description": "Participants list.",
+   "description": "List members of a group or channel with name, @username and ID. admins_only: true = admins only. limit: default 50, max 200.",
    "parameters": [
     "admins_only",
     "limit",
@@ -2824,7 +3921,7 @@
   },
   "telegram_peer_delete": {
    "name": "session.chat.delete",
-   "description": "Peer delete.",
+   "description": "Delete a channel or supergroup for everyone if the owner can, else leave it; leave a basic group clearing its history; delete a private chat for the owner.",
    "parameters": [
     "summary"
    ],
@@ -2833,7 +3930,7 @@
   },
   "telegram_peer_info": {
    "name": "session.chat.info",
-   "description": "Peer info.",
+   "description": "Show profile info of a user, bot, group or channel: name, username, ID, bio, status, members. only_fields: [phone], [birthday] or [personal_channel] for one value.",
    "parameters": [
     "only_fields",
     "reveal_sensitive",
@@ -2844,7 +3941,7 @@
   },
   "telegram_permissions_get": {
    "name": "session.member.permissions",
-   "description": "Read a member's effective rights in a chat/channel.",
+   "description": "Show a member's rights in a group or channel: creator/admin/banned/left flags and admin rights. user: the member (@username, ID, reply_user or me).",
    "parameters": [
     "summary"
    ],
@@ -2853,7 +3950,7 @@
   },
   "telegram_pinned_messages_list": {
    "name": "session.message.pinned.list",
-   "description": "Pinned messages list.",
+   "description": "List pinned messages of a chat with sender, date and text. limit: default 20, max 100.",
    "parameters": [
     "limit",
     "summary"
@@ -2863,7 +3960,7 @@
   },
   "telegram_poll": {
    "name": "session.poll.create",
-   "description": "Poll.",
+   "description": "Create a poll in a chat. question; options: 2-10 answers, 100 chars each; anonymous (default true), multiple_choice; quiz: true needs correct_option (index from 0); explanation: text sent with it.",
    "parameters": [
     "anonymous",
     "explanation",
@@ -2878,7 +3975,7 @@
   },
   "telegram_poll_results": {
    "name": "session.poll.results",
-   "description": "Read current results of a poll without stopping it.",
+   "description": "Show vote counts of polls in a chat without closing them. message_ids picks polls; else the last limit messages (default 3, max 15) are checked.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2894,7 +3991,7 @@
   },
   "telegram_poll_stop": {
    "name": "session.poll.stop",
-   "description": "Poll stop.",
+   "description": "Close a poll so it takes no more votes. message_ids: the poll message(s) in the chat - give them; without them the newest message of the chat is tried.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -2907,7 +4004,7 @@
   },
   "telegram_poll_vote": {
    "name": "session.poll.vote",
-   "description": "Poll vote.",
+   "description": "Vote in a poll in a chat. message_id: the poll message; options (alias option): answer index from 0 or exact answer text, a list for multiple choice.",
    "parameters": [
     "message_id",
     "message_ids",
@@ -2976,7 +4073,7 @@
   },
   "telegram_recent_actions": {
    "name": "session.recent_actions",
-   "description": "Recent actions.",
+   "description": "Show the admin log (recent actions) of a supergroup or channel; needs admin rights. limit: events to show, default 15, max 50.",
    "parameters": [
     "limit",
     "summary"
@@ -2986,7 +4083,7 @@
   },
   "telegram_reply_batch": {
    "name": "session.message.reply",
-   "description": "Reply batch.",
+   "description": "Send reply_text as a reply to messages picked by message_ids, query or reply_to_source, else the latest one. batch_count/batch_all: how many; default 1, all given ids.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -3027,7 +4124,7 @@
   },
   "telegram_scheduled_delete": {
    "name": "session.scheduled.delete",
-   "description": "Delete scheduled messages. Params: ``target``, ``message_ids`` (list).",
+   "description": "Delete scheduled messages in a chat before they are sent. message_ids (alias ids): scheduled message IDs from telegram_scheduled_list.",
    "parameters": [
     "ids",
     "message_ids",
@@ -3038,7 +4135,7 @@
   },
   "telegram_scheduled_list": {
    "name": "session.scheduled.list",
-   "description": "List scheduled messages for a peer. Params: ``target``.",
+   "description": "List scheduled (not yet sent) messages in a chat: ID, send time (UTC), text. limit: how many to show, 1-100 (default 50).",
    "parameters": [
     "limit",
     "summary"
@@ -3048,7 +4145,7 @@
   },
   "telegram_scheduled_send": {
    "name": "session.message.schedule",
-   "description": "Scheduled send.",
+   "description": "Schedule text or a file to a chat for later. text/texts or path/paths; time: schedule_in_seconds/minutes/hours (min 10 s) or schedule_date (unix or ISO with offset).",
    "parameters": [
     "caption",
     "filename",
@@ -3069,7 +4166,7 @@
   },
   "telegram_scheduled_send_now": {
    "name": "session.scheduled.send_now",
-   "description": "Send a scheduled message immediately. Params: ``target``, ``message_ids``.",
+   "description": "Send scheduled messages in a chat right now instead of at their time. message_ids (alias ids): scheduled message IDs from telegram_scheduled_list.",
    "parameters": [
     "ids",
     "message_ids",
@@ -3080,7 +4177,7 @@
   },
   "telegram_self_profile_update": {
    "name": "session.self.profile.update",
-   "description": "Self profile update.",
+   "description": "Change the owner's profile name or bio. first_name, last_name: up to 70 chars; about: bio, up to 140. Pass only the fields to change.",
    "parameters": [
     "summary"
    ],
@@ -3089,7 +4186,7 @@
   },
   "telegram_self_username_check": {
    "name": "session.self.username.check",
-   "description": "Self username check.",
+   "description": "Check whether a public @username is free for the owner's account. username: name to check, @ optional.",
    "parameters": [
     "summary",
     "username"
@@ -3099,7 +4196,7 @@
   },
   "telegram_self_username_set": {
    "name": "session.self.username.set",
-   "description": "Self username set.",
+   "description": "Set the owner's own public @username. username: new name, @ optional. To remove the username pass remove: true.",
    "parameters": [
     "summary",
     "username"
@@ -3135,7 +4232,7 @@
   },
   "telegram_smart_flow": {
    "name": "session.flow.run",
-   "description": "Smart flow.",
+   "description": "Run several bridge actions in one call. steps: [{action, ...args, save_as, if, foreach+do}]; use earlier output as {{results.<save_as>}}, {{last}}, {{_item}}.",
    "parameters": [
     "continue_on_error",
     "max_steps",
@@ -3151,7 +4248,7 @@
   },
   "telegram_stats": {
    "name": "session.stats.peer",
-   "description": "Stats.",
+   "description": "Show basic stats of a chat: type, ID, and counts of members, admins, banned, kicked and online (supergroups, channels) or members (basic groups).",
    "parameters": [
     "summary"
    ],
@@ -3193,7 +4290,7 @@
   },
   "telegram_sticker_send": {
    "name": "session.sticker.send",
-   "description": "Sticker send.",
+   "description": "Send a sticker to a chat. sticker (aliases file_id, document_id): bot file_id, https URL or document id of a saved/recent sticker; or emoji: a saved/recent one with it.",
    "parameters": [
     "document_id",
     "emoji",
@@ -3207,7 +4304,7 @@
   },
   "telegram_sticker_send_by_pack": {
    "name": "session.sticker.send_by_pack",
-   "description": "Send a specific sticker from a pack by index.",
+   "description": "Send one sticker from a pack to a chat. short_name (aliases pack, set) or url t.me/addstickers/...; or query to find a pack. index: 0-based (default 0).",
    "parameters": [
     "index",
     "n",
@@ -3236,7 +4333,7 @@
   },
   "telegram_stickerset_uninstall": {
    "name": "session.stickerset.uninstall",
-   "description": "Stickerset uninstall.",
+   "description": "Remove an installed sticker or emoji pack from the owner's account. short_name: the pack name from t.me/addstickers/<short_name>.",
    "parameters": [
     "short_name",
     "summary"
@@ -3257,7 +4354,7 @@
   },
   "telegram_story_list": {
    "name": "session.story.list",
-   "description": "List active stories for a peer. Params: ``target`` (user/channel).",
+   "description": "List active stories of a user or channel (id, date, caption); me = the owner's own. limit: default 25. Pass the ids to telegram_story_view.",
    "parameters": [
     "limit",
     "summary"
@@ -3285,7 +4382,7 @@
   },
   "telegram_story_view": {
    "name": "session.story.view",
-   "description": "Mark stories as seen. Params: ``target``, ``story_ids`` (list).",
+   "description": "Mark a user's or channel's stories as seen; the author sees the view. story_ids: ids from telegram_story_list; Telegram marks every story up to the highest id.",
    "parameters": [
     "ids",
     "story_ids",
@@ -3307,7 +4404,7 @@
   },
   "telegram_topic_list": {
    "name": "session.topic.list",
-   "description": "Topic list.",
+   "description": "List forum topics of a supergroup: title, ID and closed/hidden flags. limit: topics to show, default 30, max 50.",
    "parameters": [
     "limit",
     "summary"
@@ -3317,7 +4414,7 @@
   },
   "telegram_topic_manage": {
    "name": "session.topic.manage",
-   "description": "Topic manage.",
+   "description": "Manage forum topics. operation: list (default), create, rename, close, open, hide, unhide, delete. topic_id: topic ID or title. title: name for create/rename.",
    "parameters": [
     "limit",
     "operation",
@@ -3330,7 +4427,7 @@
   },
   "telegram_typing_send": {
    "name": "session.typing.send",
-   "description": "Typing send.",
+   "description": "Show a chat action status in a chat for duration seconds (1-30, default 5). typing_action (alias action_type): typing, record-voice, upload-photo, cancel...",
    "parameters": [
     "action_type",
     "duration",
@@ -3342,7 +4439,7 @@
   },
   "telegram_user_analysis": {
    "name": "session.user.analyze",
-   "description": "User analysis.",
+   "description": "Gather facts on a person: profile, personal channel, common chats, their messages in source_target (default current_chat). user: who, wins over target. limit: msgs (60).",
    "parameters": [
     "limit",
     "message_scan_limit",
@@ -3357,7 +4454,7 @@
   },
   "telegram_user_block": {
    "name": "session.user.block",
-   "description": "User block.",
+   "description": "Block users for the owner's account. user or users: @username, ID or reply_user. Batch: users_from_reactions, users_from_silence or pick_user_from (chat) + batch_count.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -3383,7 +4480,7 @@
   },
   "telegram_user_common_chats": {
    "name": "session.user.common_chats",
-   "description": "User common chats.",
+   "description": "List groups and channels the owner shares with a user (25 shown). limit: default 100, max 100.",
    "parameters": [
     "limit",
     "summary"
@@ -3403,7 +4500,7 @@
   },
   "telegram_user_unblock": {
    "name": "session.user.unblock",
-   "description": "User unblock.",
+   "description": "Unblock users for the owner's account. user or users: @username, ID or reply_user. Batch: users_from_reactions, users_from_silence or pick_user_from (chat) + batch_count.",
    "parameters": [
     "batch_all",
     "batch_count",
@@ -3429,7 +4526,7 @@
   },
   "telegram_venue_send": {
    "name": "session.venue.send",
-   "description": "Venue send.",
+   "description": "Send a venue (named place on the map) to a chat. latitude, longitude, title and address required; provider, venue_id, venue_type optional.",
    "parameters": [
     "address",
     "lat",

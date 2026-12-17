@@ -11,7 +11,6 @@ from urllib.parse import parse_qs, urlparse
 
 TRACE_URLS = ("https://www.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace")
 FALLBACK_URL = "https://api.country.is/"
-DEFAULT_BLOCKED = ("RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU")
 OK_TTL = 600
 FAIL_TTL = 60
 HISTORY_WINDOW = 24 * 3600

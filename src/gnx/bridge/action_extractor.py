@@ -254,6 +254,8 @@ _LIST_OR_STR_FIELDS: Tuple[str, ...] = (
     "reactions",
 )
 
+_ABSENT_MEANS_UNCHANGED = ("first_name", "last_name", "about", "username")
+
 _SELF_INFO_RAW_NAMES = frozenset(
     {"session.self.info", "session.me.info", "session.account.info"}
 )
@@ -299,6 +301,11 @@ _MODULE_SEARCH_MARKERS: Tuple[str, ...] = (
     "fheta",
     "fhёta",
 )
+
+
+_OPTIONS_POLL = frozenset({"telegram_poll", "telegram_poll_send"})
+_OPTIONS_VOTE = frozenset({"telegram_poll_vote"})
+_OPTIONS_AS_GIVEN = frozenset({"telegram_ask_user"})
 
 
 def parse_optional_int(value: Any) -> Optional[int]:
@@ -567,10 +574,9 @@ def validate_raw_action_fields(fields: Dict[str, Any], action_name: str) -> None
         )
 
     options = fields["options"]
-    if options is not None and action_name in {
-        "telegram_poll_send",
-        "telegram_poll_vote",
-    }:
+    if options is None or action_name in _OPTIONS_AS_GIVEN:
+        pass
+    elif action_name in _OPTIONS_POLL:
         if (
             not isinstance(options, list)
             or not options
@@ -579,10 +585,18 @@ def validate_raw_action_fields(fields: Dict[str, Any], action_name: str) -> None
             raise ValueError(
                 "telegram action field 'options' must be a non-empty list of strings"
             )
-    elif options is not None and action_name not in {
-        "telegram_poll_send",
-        "telegram_poll_vote",
-    }:
+    elif action_name in _OPTIONS_VOTE:
+        items = options if isinstance(options, list) else [options]
+        if not items or not all(
+            (isinstance(item, int) and not isinstance(item, bool) and item >= 0)
+            or (isinstance(item, str) and item.strip())
+            for item in items
+        ):
+            raise ValueError(
+                "telegram_poll_vote 'options' must be answer numbers from 0 or answer texts"
+            )
+        fields["options"] = items
+    else:
         fields["options"] = None
 
     if fields["users"] is not None and not isinstance(
@@ -940,7 +954,7 @@ def build_normalized_action_payload(
         val = fields.get(key)
         return bool(val) if isinstance(val, bool) else default
 
-    return {
+    payload = {
         **{
             k: v
             for k, v in action.items()
@@ -997,11 +1011,15 @@ def build_normalized_action_payload(
         "reaction": (fields["reaction"] or "").strip(),
         "reactions": reaction_list,
         "reactions_mode": (fields["reactions_mode"] or "").strip().lower(),
-        "options": [
-            item.strip()
-            for item in (fields["options"] or [])
-            if isinstance(item, str) and item.strip()
-        ],
+        "options": (
+            fields["options"]
+            if action_name in _OPTIONS_AS_GIVEN or action_name in _OPTIONS_VOTE
+            else [
+                item.strip()
+                for item in (fields["options"] or [])
+                if isinstance(item, str) and item.strip()
+            ]
+        ),
         "users": user_list,
         "message_ids": message_ids_list,
         "rights": fields["rights"] or {},
@@ -1069,3 +1087,7 @@ def build_normalized_action_payload(
         "batch_max": batch_options["max_count"],
         "batch_all": batch_options["all_matches"],
     }
+    for key in _ABSENT_MEANS_UNCHANGED:
+        if fields.get(key) is None:
+            payload.pop(key, None)
+    return payload

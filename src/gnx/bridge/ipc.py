@@ -15,13 +15,15 @@ from gnx.bridge.catalog import (
     BRIDGE_ACTION_METADATA,
     BRIDGE_ACTION_SCHEMAS,
     BRIDGE_PARAMETER_SCHEMAS,
+    BridgeActionError,
     BridgeRequest,
     CODEX_TG_ACTION_ALIASES,
     DB_GEMINI_BRIDGE_MEMORY_KEY,
     DB_GEMINI_BRIDGE_STATE_KEY,
     _BRIDGE_REQUEST,
+    _SUBJECT_TARGET_ACTIONS,
 )
-from gnx.bridge.results import mcp_full_texts
+from gnx.bridge.results import mcp_error_hint, mcp_full_texts, mcp_next_note, mcp_status_note
 from ..base import (
     ProxyConnector,
     _IPC_PEER_ALIVE,
@@ -201,6 +203,8 @@ class BridgeIpcMixin:
         ]
         seen = {t["name"] for t in mcp_tools}
         for tool in fallback_tools:
+            if tool["name"] in specs and tool["name"] not in allowed:
+                continue
             if tool["name"] not in seen:
                 mcp_tools.append(tool)
                 seen.add(tool["name"])
@@ -352,6 +356,10 @@ class BridgeIpcMixin:
                 chat_id = int(raw_target)
             else:
                 chat_id = active_chat or self.tg_id
+            if active_chat is not None and self._normalize_codex_tg_action_name(
+                action_payload.get("action") or raw_name
+            ) in _SUBJECT_TARGET_ACTIONS:
+                chat_id = active_chat
 
             same_active_chat = False
             if chat_id and active_chat:
@@ -416,13 +424,20 @@ class BridgeIpcMixin:
                     if step_cb:
                         with contextlib.suppress(Exception):
                             await step_cb(list(mcp_ctx["trace_sink"]))
+                res_status = getattr(res, "status", "success" if is_ok else "error")
+                partial = res_status == "partial"
+                note = mcp_status_note(res_status, res_data, getattr(res, "error", None)) if (
+                    not is_ok or res_status in ("partial", "unknown")) else ""
+                note = f"\n\n{note}" if note else ""
+                answered = is_ok or partial
+                text = res_text + (mcp_full_texts(res_text, res_data) + mcp_next_note(res_data) if is_ok else "")
                 return {
-                    "ok": bool(is_ok),
-                    "text": res_text + (mcp_full_texts(res_text, res_data) if is_ok else ""),
-                    "error": None if is_ok else (res_text or "Action failed"),
+                    "ok": bool(answered),
+                    "text": text + note if answered else res_text,
+                    "error": None if answered else ((res_text or "Action failed") + note),
                     "data": res_data,
                     "effect": getattr(res, "effect", "read"),
-                    "status": getattr(res, "status", "success" if is_ok else "error"),
+                    "status": res_status,
                 }
             except Exception as exc:
                 if mcp_ctx and mcp_ctx.get("trace_sink") is not None and mcp_ctx.get("provider") != "agy":
@@ -436,10 +451,13 @@ class BridgeIpcMixin:
                     if step_cb:
                         with contextlib.suppress(Exception):
                             await step_cb(list(mcp_ctx["trace_sink"]))
+                code = getattr(exc, "code", "") if isinstance(exc, BridgeActionError) else ""
+                hint = mcp_error_hint(code)
                 return {
                     "ok": False,
-                    "error": f"{type(exc).__name__}: {str(exc)}",
+                    "error": (f"{code}: {exc}" if code else f"{type(exc).__name__}: {str(exc)}") + hint,
                     "text": f"Error: {exc}",
+                    "status": "unknown" if code == "OUTCOME_UNKNOWN" else "error",
                 }
             finally:
                 _BRIDGE_REQUEST.reset(req_token)

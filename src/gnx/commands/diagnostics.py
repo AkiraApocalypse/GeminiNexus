@@ -1,11 +1,12 @@
 """Диагностика и просмотр логов."""
 
+import os
 import time
 import asyncio
 import contextlib
 from heroku import loader, utils
 from herokutl.tl.types import Message
-from gnx import xray_link as gnx_xray
+from gnx import timezone_utils as gnx_tz, xray_link as gnx_xray
 from ..base import (
     DOCX_AVAILABLE,
     GOOGLE_AVAILABLE,
@@ -53,9 +54,6 @@ class CommandsDiagnosticsMixin:
             f"• <b>memory_off_chats:</b> <code>{len(getattr(self, 'memory_disabled_chats', set()))}</code>",
         ]
         await self._ui_answer(message, "\n".join(lines))
-
-    async def gautomod(self, message: Message):
-        return await self._gautomod_command(message, utils.get_args_raw(message))
 
     async def gcfgcheck(self, message: Message, raw_args: str = ""):
         provider = self._normalize_provider_name()
@@ -215,6 +213,7 @@ class CommandsDiagnosticsMixin:
                 proc = await asyncio.create_subprocess_exec(
                     cli_bin, "--version",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    env=gnx_tz.cli_env(os.environ.copy()),
                 )
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=8)
                 version_line = (out.decode("utf-8", errors="replace") or err.decode("utf-8", errors="replace") or "").splitlines()

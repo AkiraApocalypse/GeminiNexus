@@ -1,6 +1,7 @@
 """Запуск Antigravity (agy) и его сессии."""
 
 import re
+import glob
 import os
 import time
 import asyncio
@@ -10,7 +11,7 @@ import contextlib
 import html
 import shutil
 from datetime import datetime
-from gnx import paths as gnx_paths, safe_fs as gnx_safe_fs
+from gnx import agy_cleanup as gnx_agy_cleanup, paths as gnx_paths, safe_fs as gnx_safe_fs
 from ..base import CLI_LINE_LIMIT, _kill_process_tree, _scrub_secrets, logger
 
 
@@ -40,6 +41,17 @@ class CliAgyMixin:
             self._erase_agy_history_file(old_id)
         self._write_agy_history_file(new_id, [])
         return new_id
+
+    def _agy_rebind(self, chat_key: str, conversation_id: str) -> None:
+        if not isinstance(getattr(self, "_agy_conversations", None), dict):
+            self._agy_conversations = {}
+        old = self._agy_conversations.get(chat_key)
+        if old == conversation_id:
+            return
+        self._agy_conversations[chat_key] = conversation_id
+        self.db.set(self.strings["name"], "agy_conversations", self._agy_conversations)
+        if old and old not in self._agy_conversations.values():
+            self._erase_agy_history_file(old)
 
     @staticmethod
     def _agy_history_path(session_id: str) -> tuple:
@@ -147,6 +159,78 @@ class CliAgyMixin:
         return hist_path
 
     @staticmethod
+    def _agy_conversation_exists(conv_id: str) -> bool:
+        if not gnx_paths:
+            return True
+        name = gnx_paths.antigravity_session_dir(conv_id).name + ".db"
+        pool = str(gnx_paths.antigravity_pool_dir())
+        homes = [str(gnx_paths.home_dir()), os.path.join(pool, "apikey"), *glob.glob(os.path.join(pool, "profiles", "*"))]
+        return any(os.path.isfile(os.path.join(home, ".gemini", "antigravity-cli", "conversations", name)) for home in homes)
+
+    _AGY_CLEANUP_DB_KEY = "agy_cleanup_last"
+
+    def _agy_cleanup_keep(self) -> set:
+        known = getattr(self, "_agy_conversations", None)
+        return {str(cid) for cid in known.values() if cid} if isinstance(known, dict) else set()
+
+    async def _agy_cleanup_once(self) -> dict:
+        lock = self.__dict__.setdefault("_agy_cleanup_lock", asyncio.Lock())
+        if lock.locked() or not gnx_paths:
+            return {}
+        async with lock:
+            root = str(gnx_paths.antigravity_cli_dir())
+            binary = ""
+            with contextlib.suppress(Exception):
+                binary = self._get_cli_binary("agy") or ""
+            if not binary or not os.path.isdir(root):
+                return {}
+            result = await asyncio.to_thread(
+                gnx_agy_cleanup.run_cleanup, binary, root, str(gnx_paths.home_dir()), self._agy_cleanup_keep()
+            )
+            result["at"] = time.time()
+            self.db.set(self.strings["name"], self._AGY_CLEANUP_DB_KEY, result)
+            if result["conversations"] or result["brain"]:
+                logger.info(
+                    "Gemini: чистка agy - диалогов %d, папок brain %d, освобождено %.1f МБ",
+                    result["conversations"], result["brain"], result["freed"] / 1048576,
+                )
+            if result["error"]:
+                logger.warning("Gemini: чистка agy - agy ответил ошибкой: %s", result["error"])
+            return result
+
+    async def _agy_cleanup_loop(self) -> None:
+        await asyncio.sleep(300)
+        while True:
+            try:
+                if self.config.get("agy_cleanup", False):
+                    last = self.db.get(self.strings["name"], self._AGY_CLEANUP_DB_KEY, {}) or {}
+                    if time.time() - float(last.get("at") or 0) >= 86400:
+                        await self._agy_cleanup_once()
+            except Exception as e:
+                logger.warning(f"Gemini: чистка agy не удалась: {e}")
+            await asyncio.sleep(3600)
+
+    def _agy_cleanup_note(self) -> str:
+        if not self.config.get("agy_cleanup", False):
+            return ("🧹 <b>Чистка диалогов agy:</b> выкл - его диалоги и копии присланных ему видео и картинок "
+                    "остаются на диске навсегда.")
+        text = ("🧹 <b>Чистка диалогов agy:</b> вкл - раз в сутки удаляются диалоги, которых не трогали 7 дней, "
+                "вместе с копиями медиа. Диалоги, за которыми закреплены чаты, остаются.")
+        last = self.db.get(self.strings["name"], self._AGY_CLEANUP_DB_KEY, {}) or {}
+        if not last.get("at"):
+            return text + " Первая чистка - в течение часа."
+        when = ""
+        with contextlib.suppress(Exception):
+            when = datetime.fromtimestamp(float(last["at"]), self._get_user_tz()).strftime("%d.%m %H:%M")
+        freed = float(last.get("freed") or 0) / 1048576
+        size = f"{freed / 1024:.1f} ГБ" if freed >= 1024 else f"{freed:.0f} МБ"
+        text += (f" Последняя: {when} - диалогов {int(last.get('conversations') or 0)}, "
+                 f"папок {int(last.get('brain') or 0)}, освобождено {size}.")
+        if last.get("error"):
+            text += f" ⚠️ agy: <code>{html.escape(str(last['error'])[:150])}</code>"
+        return text
+
+    @staticmethod
     def _agy_api_key_error_kind(text: str) -> str:
         low = str(text or "").lower()
         if any(m in low for m in ("api key not valid", "api_key_invalid", "api key expired", "permission_denied", "error 401", "error 403")):
@@ -193,6 +277,7 @@ class CliAgyMixin:
         model_name: str,
         target_model: str,
         keep_conversation: bool = True,
+        file_paths=None,
     ) -> str:
         pool = getattr(self, "agy_pool", None)
         if pool is None:
@@ -228,6 +313,7 @@ class CliAgyMixin:
                 model_name=model_name,
                 target_model=target_model,
                 t_start=t_start,
+                file_paths=file_paths,
                 keep_conversation=keep_conversation,
             )
             if result_text:
@@ -346,11 +432,7 @@ class CliAgyMixin:
                     if cid:
                         agy_conv_id = cid
                         if chat_key and keep_conversation and not is_sliding:
-                            if not hasattr(self, "_agy_conversations"):
-                                self._agy_conversations = {}
-                            if self._agy_conversations.get(chat_key) != cid:
-                                self._agy_conversations[chat_key] = cid
-                                self.db.set(self.strings["name"], "agy_conversations", self._agy_conversations)
+                            self._agy_rebind(chat_key, cid)
                     usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
                     if usage:
                         u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)

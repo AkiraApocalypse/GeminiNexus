@@ -30,7 +30,9 @@
 | `gnx/eval_worker.py` | отдельный процесс для выполнения кода по просьбе модели |
 | `gnx/net_security.py`, `gnx/net_egress.py`, `gnx/xray_link.py`, `gnx/ag_unlocker.py` | сеть: защита от обращений к внутренним адресам, страна выхода, свой VPN, Antigravity Unlocker |
 | `gnx/safe_fs.py`, `gnx/memguard.py`, `gnx/paths.py` | безопасная запись файлов, проверка свободной памяти, пути |
-| `gnx/timezone_utils.py` | часовые пояса |
+| `gnx/timezone_utils.py` | часовые пояса (CLI-агенты всегда в UTC) |
+| `gnx/agy_cleanup.py` | чистка старых диалогов agy и их папок `brain` |
+| `gnx/media/ffinput.py` | безопасный запуск ffmpeg на чужих файлах |
 | `nexus_agy_pool.py` | аккаунты Antigravity |
 | `nexus_themes_engine.py` | долгая память по темам |
 | `nexus_mcp_tools.py` | ваши собственные инструменты для модели |

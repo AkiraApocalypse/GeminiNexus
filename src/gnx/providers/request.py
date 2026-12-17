@@ -17,6 +17,7 @@ from ..base import (
     GOOGLE_AVAILABLE,
     Image,
     PRIVACY_CLI_PROVIDERS,
+    VIDEO_LIGHT_OVER,
     _BRIDGE_PRIVATE,
     _CLI_UNTRUSTED,
     _REQUEST_EMOJI_IMAGES,
@@ -74,8 +75,6 @@ class ProvidersRequestMixin:
             msg_obj = message
             if not chat_id and message and getattr(message, "sender_id", None):
                 chat_id = message.sender_id
-        if chat_id:
-            self._last_active_chat_id = chat_id
         is_global = self.config["global_memory"] and not impersonation_mode
         history_key = "global_context" if is_global else str(chat_id)
         memory_on = self._is_memory_enabled(str(chat_id))
@@ -351,7 +350,7 @@ class ProvidersRequestMixin:
         try:
             if not was_successful: raise last_error or RuntimeError("Unknown generation error")
             result_text = self._sanitize_raw_action_leak(result_text)
-            result_text, note_events = self._extract_and_apply_ai_notes(
+            result_text, _ = self._extract_and_apply_ai_notes(
                 history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
             if self._is_memory_enabled(str(chat_id)) and not ephemeral:
                 self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj,
@@ -522,6 +521,7 @@ class ProvidersRequestMixin:
                     image_module=Image,
                     logger=logger,
                     video_frames_only=self._memory_light(),
+                    frames_only_over=VIDEO_LIGHT_OVER if self._agent_watches_video(provider) else 0,
                 )
 
             _stream_cb = self._make_stream_debouncer(
@@ -725,7 +725,7 @@ class ProvidersRequestMixin:
                     _tokens_out = int(_ext_u.get("output_tokens") or 0)
             if not impersonation_mode:
                 self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
-            result_text, note_events = self._extract_and_apply_ai_notes(
+            result_text, _ = self._extract_and_apply_ai_notes(
                 history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
             if self._is_memory_enabled(str(chat_id)) and not ephemeral:
                 self._update_history(history_key, current_turn_parts, result_text, regeneration, msg_obj,
@@ -919,8 +919,6 @@ class ProvidersRequestMixin:
             chat_id = utils.get_chat_id(message) if message else None
             if not chat_id and message and getattr(message, "sender_id", None):
                 chat_id = message.sender_id
-        if chat_id:
-            self._last_active_chat_id = chat_id
 
         status_msg = kwargs.get("status_msg")
         status_task = kwargs.get("status_task")

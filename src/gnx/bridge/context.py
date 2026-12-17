@@ -717,7 +717,6 @@ class BridgeContextMixin:
             "parallel_limit": 1,
             "summary": "",
             "_smartflow_auto": True,
-            "_needs_ai_final": True,
             "_request_text": request_text,
             "_source_message_id": int((action or {}).get("_source_message_id") or 0),
             "_has_reply_context": bool((action or {}).get("_has_reply_context")),

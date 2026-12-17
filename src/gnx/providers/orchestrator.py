@@ -476,7 +476,6 @@ class WorkerContribution:
     text: str = ""
     error: str = ""
     elapsed_s: float = 0.0
-    task_prompt: str = ""
     file_path: str = ""
 
 
@@ -689,7 +688,6 @@ class OrchestratorRunner:
             text=text,
             error=error,
             elapsed_s=elapsed,
-            task_prompt=prompt,
         )
         ws = _RUN_WORKSPACE.get()
         if status == "ok" and ws and ws.get("dir"):

@@ -62,6 +62,10 @@ class BridgeTgAccountMixin:
         action = ctx.action
         user_summary = ctx.user_summary
         username = str(action.get("username") or "").strip().lstrip("@")
+        if not username and action.get("remove") is not True:
+            raise BridgeActionError(
+                "USERNAME_REQUIRED", "Give the new username; to remove the owner's username pass remove: true."
+            )
         request_cls = self._get_codex_account_request_cls("UpdateUsernameRequest")
         if request_cls is None:
             raise RuntimeError("UpdateUsernameRequest unavailable on this client")
@@ -880,7 +884,9 @@ class BridgeTgAccountMixin:
         file_obj = None
         tmp_path = None
         try:
-            if path:
+            if path and action.get("data"):
+                file_obj = bytes(action["data"])
+            elif path:
                 if not os.path.isfile(path):
                     raise RuntimeError(f"file not found: {path}")
                 file_obj = path
@@ -1002,7 +1008,9 @@ class BridgeTgAccountMixin:
             privacy_rules = [tg_types.InputPrivacyValueAllowAll()]
         tmp_path = None
         try:
-            if path:
+            if path and action.get("data"):
+                file_obj = bytes(action["data"])
+            elif path:
                 if not os.path.isfile(path):
                     raise RuntimeError(f"file not found: {path}")
                 file_obj = path

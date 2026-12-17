@@ -262,7 +262,7 @@ class MediaPrepareMixin:
         with contextlib.suppress(Exception):
             emoji_imgs = await self._custom_emoji_images([message, reply])
             _REQUEST_EMOJI_IMAGES.set(len(emoji_imgs))
-            for n_img, (png, alt, doc_id) in enumerate(emoji_imgs, 1):
+            for png, alt, doc_id in emoji_imgs:
                 final_parts.append(types.Part(inline_data=types.Blob(mime_type="image/png", data=png)))
                 prompt_text_chunks.append(
                     f"[Премиум-эмодзи {alt or ''} (emoji-id {doc_id}) - приложен картинкой: смотри, что на ней изображено]"

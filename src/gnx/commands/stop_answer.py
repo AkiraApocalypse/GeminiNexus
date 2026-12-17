@@ -9,7 +9,7 @@ import contextlib
 from heroku import loader, utils
 from herokutl.tl.types import Message
 from gnx import safe_fs as gnx_safe_fs
-from ..base import AskAnswer, _STOP_ENTRY, _kill_process_tree, _spawn, logger
+from ..base import VIDEO_LIGHT_OVER, AskAnswer, _STOP_ENTRY, _kill_process_tree, _spawn, logger
 
 
 class CommandsStopAnswerMixin:
@@ -237,7 +237,8 @@ class CommandsStopAnswerMixin:
             finally:
                 os.close(dfd)
 
-    async def _gans_save_files(self, media_messages, chat_id) -> list:
+    async def _gans_save_files(self, media_messages, chat_id, *, light_videos: bool = False,
+                               ready_light: bytes = b"") -> list:
         out, attachments = [], []
         for item in media_messages:
             attachments.extend((await self._message_attachments(item))[:self._RICH_MEDIA_MAX])
@@ -268,12 +269,28 @@ class CommandsStopAnswerMixin:
             except Exception as exc:
                 logger.info("gans: could not save attachment: %s", str(exc)[:200])
                 continue
-            if saved:
-                out.append({"path": saved, "kind": kind, "name": name, "size": size or saved_size})
+            if not saved:
+                continue
+            entry = {"path": saved, "kind": kind, "name": name, "size": size or saved_size}
+            if kind == "video" and light_videos and entry["size"] > VIDEO_LIGHT_OVER:
+                single = sum(1 for _m, k in candidates if k == "video") == 1
+                if single and ready_light and len(ready_light) <= VIDEO_LIGHT_OVER:
+                    light_name = f"{os.path.splitext(fname)[0][:150]}.light.mp4"
+                    with contextlib.suppress(Exception):
+                        await utils.run_sync(self._gans_write_new, directory, light_name, ready_light, workspace)
+                        entry["light"] = os.path.join(directory, light_name)
+                if not entry.get("light"):
+                    entry["light"] = await self._workspace_light_video(saved, workspace)
+            out.append(entry)
         return out
 
+    @staticmethod
+    def _gans_write_new(directory: str, name: str, data: bytes, workspace: str) -> None:
+        with gnx_safe_fs.open_new(directory, name, workspace) as fh:
+            fh.write(data)
+
     async def _gans_collect(self, message, reply) -> tuple:
-        note_lines, images = [], []
+        note_lines, images, videos = [], [], []
         try:
             parts, warnings = await self._prepare_parts(message, custom_text="", reply_obj=reply)
         except Exception as exc:
@@ -294,19 +311,33 @@ class CommandsStopAnswerMixin:
             if mime.startswith("image/"):
                 images.append({"data": blob.data, "mime_type": mime, "alt": "", "emoji_id": ""})
             elif mime.startswith("video/"):
-                images.extend(await self._gans_keyframes(blob.data))
+                videos.append(blob.data)
         note_lines.extend(str(w) for w in warnings or ())
-        if len(images) > self._GANS_MAX_IMAGES:
-            note_lines.insert(0, f"[Показаны первые {self._GANS_MAX_IMAGES} картинок, ещё "
-                                 f"{len(images) - self._GANS_MAX_IMAGES} не показаны]")
+        watches_video = self._agent_watches_video()
         media_source = message if self._gans_has_media(message) else (reply if self._gans_has_media(reply) else None)
         files = []
         if media_source is not None:
             with contextlib.suppress(Exception):
-                files = await self._gans_save_files(await self._gans_album(media_source), utils.get_chat_id(message))
+                files = await self._gans_save_files(
+                    await self._gans_album(media_source), utils.get_chat_id(message), light_videos=watches_video,
+                    ready_light=videos[0] if len(videos) == 1 else b"")
+        saved_videos = [f for f in files if f["kind"] == "video"]
+        open_whole = watches_video and len(saved_videos) >= len(videos) and all(
+            f.get("light") or f["size"] <= VIDEO_LIGHT_OVER for f in saved_videos)
+        if not open_whole:
+            for data in videos:
+                images.extend(await self._gans_keyframes(data))
+        if len(images) > self._GANS_MAX_IMAGES:
+            note_lines.insert(0, f"[Показаны первые {self._GANS_MAX_IMAGES} картинок, ещё "
+                                 f"{len(images) - self._GANS_MAX_IMAGES} не показаны]")
         for f in files:
-            hint = (" Это полное видео (выше - только 4 кадра): открой файл через view_file, если нужно посмотреть целиком."
-                    if f["kind"] == "video" else " Открой через view_file / read_file, если нужно.")
+            if f["kind"] == "video" and open_whole:
+                hint = (f" Открой видео через read_file - увидишь и услышишь его целиком: {f.get('light') or f['path']}"
+                        + (" (лёгкая копия, меньше оригинала)." if f.get("light") else "."))
+            elif f["kind"] == "video":
+                hint = " Это полное видео (выше - только 4 кадра): открой файл через view_file, если нужно посмотреть целиком."
+            else:
+                hint = " Открой через view_file / read_file, если нужно."
             note_lines.append(f"[Полный файл ({f['kind']}, {f['size']} байт): {f['path']}]{hint}")
         note = "\n".join(line for line in note_lines if line.strip()).strip()
         if len(note) > self._GANS_NOTE_MAX:

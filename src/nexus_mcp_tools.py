@@ -612,11 +612,28 @@ class CustomMcpToolManager:
                 if not isinstance(raw_step, dict):
                     continue
                 step_payload = _interpolate_obj(raw_step, call_args)
-                res = await bridge_exec_fn(step_payload)
-                step_results.append({"step": idx, "action": step_payload.get("action"), "text": str(res)[:1000]})
+                try:
+                    res = await bridge_exec_fn(step_payload)
+                except Exception as exc:
+                    step_results.append({"step": idx, "action": step_payload.get("action"), "ok": False,
+                                         "status": "error", "text": f"{type(exc).__name__}: {exc}"[:1000]})
+                    break
+                if isinstance(res, dict):
+                    res_ok, res_status, res_text = res.get("ok", True), res.get("status"), res.get("text")
+                else:
+                    res_ok, res_status, res_text = getattr(res, "ok", True), getattr(res, "status", None), res
+                step_results.append({"step": idx, "action": step_payload.get("action"), "ok": res_ok is not False,
+                                     "status": res_status or ("error" if res_ok is False else "success"),
+                                     "text": str(res_text if res_text is not None else "")[:1000]})
+                if res_ok is False:
+                    break
             summary_lines = [f"Шаг {r['step']} ({r['action']}): {r['text']}" for r in step_results]
+            failed = any(not r["ok"] for r in step_results)
+            if failed and len(step_results) < len([s for s in steps[:10] if isinstance(s, dict)]):
+                summary_lines.append("Дальше макрос не пошёл: шаг выше не удался.")
             return {
-                "ok": True,
+                "ok": not failed,
+                "status": ("partial" if any(r["ok"] for r in step_results) else "error") if failed else "success",
                 "text": "\n".join(summary_lines)[:8000] or "OK",
                 "data": {"steps": step_results},
                 "effect": tool.get("effect", "write"),

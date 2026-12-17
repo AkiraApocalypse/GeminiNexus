@@ -556,6 +556,16 @@ class GcfgPanelsMixin:
             return f"{off} Чтобы заработал, нужно {missing}."
         return f"<b>eval в мосте</b> включён, но не работает: нужно {missing}."
 
+    def _gcfg_script_note(self, provider: str) -> str:
+        needed = self._bridge_script_blockers(provider)
+        if not needed:
+            return ("<b>Скрипты в мосте:</b> вкл - модель может собрать короткий скрипт из обычных действий моста "
+                    "(цикл, фильтр, подсчёт); каждое действие внутри - с теми же проверками и кнопками.")
+        missing = utils.escape_html(", ".join(needed))
+        if not self.config.get("bridge_script", True):
+            return f"<b>Скрипты в мосте:</b> <b>выключены</b>. Чтобы заработали, нужно {missing}."
+        return f"<b>Скрипты в мосте</b> включены, но не работают: нужно {missing}."
+
     def _gcfg_provider_view(self, provider: str):
         provider = self._normalize_provider_name(provider)
         current = self._normalize_provider_name()
@@ -636,6 +646,7 @@ class GcfgPanelsMixin:
                     "вход, безопасность аккаунта, платежи, коды входа (777000) и отложенные команды закрыты.",
                     "eval (код на сервере) <b>выключен</b>.")
             )
+            lines.append("📜 " + self._gcfg_script_note(provider))
         extra_lines = lines[2:]
         for sec in section_order:
             items = sections.get(sec, [])
@@ -1104,6 +1115,8 @@ class GcfgPanelsMixin:
         fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "gen"}
         if cli_provider in self.CLI_EFFORT_CHOICES:
             fields["reasoning"] = {"label": "🧠 Рассуждения", "type": "choice", "config_key": f"{cli_provider}_reasoning_effort", "choices": list(self.CLI_EFFORT_CHOICES[cli_provider]), "section": "gen"}
+        if cli_provider == "agy":
+            fields["cleanup"] = {"label": "🧹 Чистка (7 дн)", "type": "bool", "config_key": "agy_cleanup", "section": "gen"}
         if cli_provider == "claude_code":
             fields["web_search"] = {"label": "Веб-поиск", "type": "bool", "config_key": "claude_code_web_search", "section": "gen"}
             fields["mcp"] = {"label": "Telegram MCP", "type": "bool", "config_key": "claude_code_mcp", "section": "gen"}
@@ -1304,9 +1317,10 @@ class GcfgPanelsMixin:
                 + (" (песочница)" if cli_provider == "codex" else ", только чтение")
                 + ". <i>Для задач на сервере (nginx, docker, systemd…) включите «🖥 Полный доступ».</i>"
             )
-        iso_status, iso_agy = self._gcfg_isolation_note()
+        iso_status, _ = self._gcfg_isolation_note()
         if cli_provider in {"agy", "antigravity"}:
             lines.append(self._gcfg_agy_sandbox_note())
+            lines.append(self._agy_cleanup_note())
         else:
             lines.append(f"🔒 {iso_status}")
         if "bridge_eval" in fields:
@@ -1315,6 +1329,8 @@ class GcfgPanelsMixin:
                 "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
                 + self._gcfg_eval_when_asked() + ".",
                 "<b>eval в мосте:</b> <b>выключен</b> (переключатель ниже общий для всех провайдеров)."))
+        if "bridge_script" in fields:
+            lines.append("📜 " + self._gcfg_script_note(cli_provider))
         reasoning_meta = fields.get("reasoning")
         if reasoning_meta:
             eff_val = str(self.config.get(reasoning_meta["config_key"], "default") or "default")
@@ -1608,6 +1624,11 @@ class GcfgPanelsMixin:
             return await call.answer("No config key")
         current = bool(self.config.get(cfg_key, False))
         self.config[cfg_key] = not current
+        if cfg_key == "agy_cleanup" and not current:
+            with contextlib.suppress(Exception):
+                await call.answer("🧹 Чищу старые диалоги agy…")
+            with contextlib.suppress(Exception):
+                await self._agy_cleanup_once()
         text, btns = self._gcfg_cli_provider_view(provider)
         await self._panel_edit(call, text, btns)
 

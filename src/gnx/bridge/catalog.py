@@ -204,6 +204,22 @@ BRIDGE_ACTION_METADATA.setdefault(
         "confirmation": "",
     },
 )
+for _canonical, _name, _effect, _confirm, _desc in (
+    ("telegram_emoji_packs_list", "session.emoji.packs.list", "read", "",
+     "List the owner's curated Telegram Premium emoji packs (the .tgp list the answers use)."),
+    ("telegram_emoji_packs_send", "session.emoji.packs.send", "write", "medium",
+     "Send the curated premium emoji list to a chat."),
+    ("telegram_emoji_packs_add", "session.emoji.packs.add", "write", "",
+     "Add a premium emoji pack to the curated list by link or short name."),
+    ("telegram_emoji_packs_remove", "session.emoji.packs.remove", "write", "",
+     "Remove a premium emoji pack from the curated list."),
+    ("telegram_emoji_packs_clear", "session.emoji.packs.clear", "write", "medium",
+     "Clear the whole curated premium emoji list."),
+):
+    BRIDGE_ACTION_METADATA.setdefault(_canonical, {
+        "name": _name, "description": _desc, "parameters": [], "effect": _effect, "confirmation": _confirm,
+    })
+del _canonical, _name, _effect, _confirm, _desc
 BRIDGE_ACTION_METADATA.setdefault(
     "telegram_ask_user",
     {
@@ -232,7 +248,8 @@ BRIDGE_ACTION_SCHEMAS.setdefault(
     "telegram_script",
     {
         "description": "Script (a restricted subset of Python) that calls bridge actions through tg(action, key=value) and returns "
-                       "a value. tg returns the observation dict {ok, status, data, text, error}. Allowed: variables, if/for/while, "
+                       "a value. tg returns the observation dict {ok, status, data, text, error}; ok is False when the action failed or "
+                       "went through only partly (status 'partial': data.done and data.failed say what). Allowed: variables, if/for/while, "
                        "def/lambda, comprehensions, f-strings, try/except, str/list/dict/set methods, and the names re, json, math, "
                        "datetime, timedelta, timezone, Counter, defaultdict, print, chat_id. Not allowed: import, open, class, "
                        "with, await, names or attributes starting with an underscore, str.format (use f-strings), eval, nested "
@@ -475,6 +492,7 @@ CODEX_TG_META_ACTIONS = frozenset(
         "telegram_poll_results",
         "telegram_sticker_packs_list",
         "telegram_drafts_list",
+        "telegram_emoji_packs_list",
         "telegram_agent_tool_help",
         "telegram_agent_tools_list",
         "telegram_agent_context_clear",
@@ -523,6 +541,7 @@ CODEX_TG_SEND_ACTIONS = frozenset(
         "telegram_found_module_send",
         "telegram_inline_query",
         "telegram_sticker_send_by_pack",
+        "telegram_emoji_packs_send",
     }
 )
 
@@ -584,11 +603,14 @@ CODEX_TG_SELF_ACTIONS = frozenset(
         "telegram_sticker_recent_clear",
         "telegram_folder_create",
         "telegram_folder_delete",
+        "telegram_emoji_packs_clear",
     }
 )
 
 CODEX_TG_MANAGE_ACTIONS = frozenset(
     {
+        "telegram_emoji_packs_add",
+        "telegram_emoji_packs_remove",
         "telegram_channel_create",
         "telegram_group_create",
         "telegram_chat_create",
@@ -829,6 +851,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.drafts.list",
         "session.poll.results",
         "session.stickers.my_packs",
+        "session.emoji.packs.list",
     ),
     "send": (
         "session.message.send",
@@ -864,6 +887,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.dice.send",
         "session.sticker.send",
         "session.sticker.send_by_pack",
+        "session.emoji.packs.send",
         "session.draft.set",
         "session.draft.clear",
         "session.reaction.paid.send",
@@ -874,6 +898,8 @@ CODEX_TG_V2_ACTION_GROUPS = {
     ),
     "manage": (
         "session.channel.create",
+        "session.emoji.packs.add",
+        "session.emoji.packs.remove",
         "session.group.create",
         "session.chat.create",
         "session.chat.delete",
@@ -1006,6 +1032,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.sticker.recent.clear",
         "session.folder.create",
         "session.folder.delete",
+        "session.emoji.packs.clear",
         "session.gift.upgrade",
         "session.command.eval",
     ),
@@ -1115,6 +1142,7 @@ BRIDGE_CRITICAL_ACTIONS = {
 }
 BRIDGE_SENSITIVE_BOTS = ("BotFather", "wallet", "CryptoBot", "send", "xrocket", "tonRocketBot", "CryptoTestnetBot")
 BRIDGE_BOTFATHER_ID = 93372553
+_SUBJECT_TARGET_ACTIONS = frozenset({"telegram_profile_photos_send", "telegram_profile_music_send"})
 BRIDGE_CHAT_REF_KEYS = (
     "target", "deliver_target", "source_target", "search_target", "pick_user_from",
     "peer", "chat", "send_to", "deliver_to", "forward_to",

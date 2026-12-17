@@ -12,10 +12,10 @@ import uuid
 import json
 import contextlib
 from heroku import utils
-from gnx import paths as gnx_paths
+from gnx import paths as gnx_paths, timezone_utils as gnx_tz
 from gnx.opencode_run import OpenCodeRun
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import WINDOWS_CLI_ENV, _scrub_secrets, genai, logger
+from ..base import WINDOWS_CLI_ENV, genai, logger
 
 
 class ProvidersCatalogMixin:
@@ -87,7 +87,7 @@ class ProvidersCatalogMixin:
         if not full_access:
             permission.update({"edit": "deny", "bash": "deny", "external_directory": "deny"})
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"share": "disabled", "autoupdate": False, "permission": permission})
-        return env
+        return gnx_tz.cli_env(env)
 
     async def _opencode_major(self, cli: str, env: dict) -> int:
         try:
@@ -175,7 +175,7 @@ class ProvidersCatalogMixin:
         codex_bin = self._get_cli_binary("codex")
         if not codex_bin:
             return []
-        env = os.environ.copy()
+        env = gnx_tz.cli_env(os.environ.copy())
         env["NO_COLOR"] = "1"
         try:
             proc = await asyncio.create_subprocess_exec(

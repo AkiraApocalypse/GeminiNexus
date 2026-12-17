@@ -1,10 +1,12 @@
 """Мост, действия: контакты, участники, админы и сведения о людях."""
 
 import contextlib
+import inspect
 from heroku import utils
 from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
 from herokutl.utils import get_display_name, get_peer_id
+from gnx.bridge.catalog import CODEX_TG_ADMIN_RIGHT_KEYS
 
 
 class BridgeTgPeopleMixin:
@@ -119,7 +121,8 @@ class BridgeTgPeopleMixin:
         failure_summary = self._build_codex_bridge_send_failures_summary(failures)
         if failure_summary:
             details = f"{details}\n{failure_summary}"
-        return self._merge_codex_bridge_result(user_summary, details)
+        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, details),
+                                         done=successes, failures=failures)
 
     async def _tg_act_user_unblock(self, ctx) -> str:
         current_chat_id = ctx.current_chat_id
@@ -188,7 +191,8 @@ class BridgeTgPeopleMixin:
         failure_summary = self._build_codex_bridge_send_failures_summary(failures)
         if failure_summary:
             details = f"{details}\n{failure_summary}"
-        return self._merge_codex_bridge_result(user_summary, details)
+        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, details),
+                                         done=successes, failures=failures)
 
     async def _tg_act_member_request_list(self, ctx) -> str:
         action = ctx.action
@@ -255,7 +259,8 @@ class BridgeTgPeopleMixin:
                     f"• Error: <b>{utils.escape_html(get_display_name(user_entity) or 'Unknown')}</b> · "
                     f"<code>{utils.escape_html(reason)}</code>"
                 )
-        return self._merge_codex_bridge_result(user_summary, "\n".join(lines))
+        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, "\n".join(lines)),
+                                         done=processed, failures=failures)
 
     async def _tg_act_member_request_approve_all(self, ctx) -> str:
         action = ctx.action
@@ -449,7 +454,6 @@ class BridgeTgPeopleMixin:
     async def _tg_act_profile_photos_send(self, ctx) -> str:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
-        user_summary = ctx.user_summary
         reply_user_ref = ctx.reply_user_ref
         reply_to_source = ctx.reply_to_source
         target_peer = ctx.target_peer
@@ -470,7 +474,7 @@ class BridgeTgPeopleMixin:
             reply_to=deliver_reply_to,
         )
         self._remember_codex_bridge_user(current_chat_id, target_peer)
-        return user_summary or summary
+        return summary
 
     async def _tg_act_profile_music_send(self, ctx) -> str:
         current_chat_id = ctx.current_chat_id
@@ -513,9 +517,7 @@ class BridgeTgPeopleMixin:
             target=target_peer,
             reply_user_ref=reply_user_ref,
         )
-        rights_kwargs = self._build_codex_admin_rights_kwargs(
-            action.get("rights") or {}
-        )
+        rights_kwargs, skipped = self._bridge_admin_rights(action.get("rights"))
         await self.client.edit_admin(
             target_peer,
             user_entity,
@@ -524,7 +526,35 @@ class BridgeTgPeopleMixin:
             **rights_kwargs,
         )
         self._remember_codex_bridge_user(current_chat_id, user_entity)
-        return user_summary or self.strings["codex_tg_action_done"].format("admin_set")
+        given = ", ".join(sorted(key for key, on in rights_kwargs.items() if on)) or "none"
+        text = f"Admin rights given: {given}."
+        if skipped:
+            text += f" Not supported by this client, not given: {', '.join(skipped)}."
+        return self._merge_codex_bridge_result(user_summary, text)
+
+    def _bridge_admin_rights(self, rights) -> tuple[dict, list]:
+        if rights in (None, "", {}):
+            rights = {}
+        if not isinstance(rights, dict):
+            raise RuntimeError("telegram_admin_set: rights must be an object of true/false values")
+        bad = sorted(str(key) for key, value in rights.items()
+                     if key not in CODEX_TG_ADMIN_RIGHT_KEYS or not isinstance(value, bool))
+        if bad:
+            raise RuntimeError(
+                f"telegram_admin_set: unknown right or not true/false: {', '.join(bad)}. "
+                f"Rights: {', '.join(CODEX_TG_ADMIN_RIGHT_KEYS)}. Nothing was changed.")
+        asked = self._build_codex_admin_rights_kwargs(rights)
+        try:
+            params = inspect.signature(self.client.edit_admin).parameters
+        except (TypeError, ValueError):
+            params = {}
+        known = [key for key in CODEX_TG_ADMIN_RIGHT_KEYS if not params or key in params]
+        if asked:
+            chosen = {key: bool(asked.get(key, False)) for key in known}
+        else:
+            chosen = {key: key not in ("add_admins", "anonymous") for key in known}
+        skipped = sorted(key for key, on in asked.items() if on and key not in known)
+        return chosen, skipped
 
     async def _tg_act_admin_remove(self, ctx) -> str:
         current_chat_id = ctx.current_chat_id

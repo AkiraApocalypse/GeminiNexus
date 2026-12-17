@@ -261,9 +261,6 @@ class BridgeLoopsMixin:
                 invalid.append(token)
         return frozenset(keys), invalid
 
-    def _bridge_chat_set(self, raw) -> frozenset:
-        return self._bridge_parse_chat_list(raw)[0]
-
     async def _bridge_resolve_chat_ref(self, ref, ctx):
         if ref is None:
             return None

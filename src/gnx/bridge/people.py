@@ -309,9 +309,15 @@ class BridgePeopleMixin:
         self, source_entity, deliver_target, limit: int = 3, reply_to: int = None
     ) -> str:
         max_limit = max(1, min(limit or 3, 10))
+        kind, owner_name, owner_id = self._bridge_profile_owner(source_entity)
+        whose = self._bridge_profile_owner_label(kind, owner_name, owner_id)
+        owner_data = {"source_peer_id": owner_id, "source_kind": kind, "source_name": owner_name}
         photos = await self.client.get_profile_photos(source_entity, limit=max_limit)
         if not photos:
-            return "no profile photos"
+            return BridgeResult(
+                f"Нечего отправить - Telegram не показывает {whose}.", ok=False, effect="write", data={**owner_data, "sent_count": 0},
+                error={"code": "PROFILE_PHOTOS_EMPTY", "message": "Telegram returned no visible profile photos."},
+            )
         sent = 0
         base_name = re.sub(
             r"[^A-Za-z0-9._-]+", "_", get_display_name(source_entity) or "profile"
@@ -331,7 +337,31 @@ class BridgePeopleMixin:
                 force_document=False,
             )
             sent += 1
-        return f"Отправил фото профиля: {sent}"
+        return BridgeResult(f"Отправил {whose}: {sent}", effect="write", data={**owner_data, "sent_count": sent})
+
+    def _bridge_profile_owner(self, entity) -> tuple[str, str, int | None]:
+        name, peer_id = "", None
+        with contextlib.suppress(Exception):
+            name = get_display_name(entity) or ""
+        with contextlib.suppress(Exception):
+            peer_id = int(get_peer_id(entity))
+        if isinstance(entity, tg_types.Channel) and getattr(entity, "broadcast", False):
+            return "channel", name, peer_id
+        if isinstance(entity, (tg_types.Chat, tg_types.Channel, tg_types.ChatForbidden, tg_types.ChannelForbidden)):
+            return "chat", name, peer_id
+        if peer_id is not None and peer_id > 0:
+            own = bool(getattr(entity, "is_self", False)) or peer_id == getattr(self, "tg_id", None)
+            return ("self" if own else "user"), name, peer_id
+        return "chat", name, peer_id
+
+    @staticmethod
+    def _bridge_profile_owner_label(kind: str, name: str, peer_id) -> str:
+        safe = utils.escape_html(name or str(peer_id or ""))
+        if kind == "self":
+            return "фото твоего профиля"
+        if kind == "user":
+            return f"фото профиля {safe} (id {peer_id})"
+        return f"аватар {'канала' if kind == 'channel' else 'чата'} «{safe}»"
 
     async def _collect_codex_saved_music_documents(
         self, source_entity, limit: int = 1

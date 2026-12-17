@@ -137,6 +137,25 @@ def _open_plain(path: str, root: str):
     return os.fdopen(fd, "rb")
 
 
+def open_plain(path: str, root: str) -> Optional[IO[bytes]]:
+    return _open_plain(path, root)
+
+
+def copy_new(src: str, dir_path: str, name: str, root: str, *, mode: int = 0o600) -> str:
+    with open(src, "rb") as source, open_new(dir_path, name, root, mode=mode) as target:
+        try:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                target.write(chunk)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                remove(os.path.join(dir_path, name), root)
+            raise
+    return os.path.join(dir_path, name)
+
+
 def read_text(path: str, root: str, *, max_bytes: int = 4 * 1024 * 1024, encoding: str = "utf-8") -> Optional[str]:
     data = read_bytes(path, root, max_bytes=max_bytes)
     return None if data is None else data.decode(encoding, errors="replace")

@@ -399,7 +399,7 @@ class Gate:
         if size > DATA_CAP:
             data = {"truncated": True, "note": f"the answer carried {size // 1024} KB of data: narrow the request "
                                                "(smaller limit, filters) and call again"}
-        return {"ok": bool(obs.get("ok")), "status": obs.get("status"), "error": obs.get("error"), "data": data,
+        return {"ok": obs.get("ok") is not False, "status": obs.get("status"), "error": obs.get("error"), "data": data,
                 "text": text[:TEXT_CAP], "action": obs.get("action") or action, "effect": obs.get("effect") or effect}
 
     async def handle(self, msg: dict):
@@ -425,7 +425,10 @@ class Gate:
         self.calls += 1
         if self.calls > self.max_calls:
             self._refuse(key, f"a script may make {self.max_calls} calls at most: split the work")
-        effect = str(self._effect_of(key) or "execute")
+        try:
+            effect = str(self._effect_of(key, dict(args)) or "execute")
+        except TypeError:
+            effect = str(self._effect_of(key) or "execute")
         if effect != "read":
             if self.declined:
                 self._refuse(key, "the owner declined a change earlier in this script: no more changes in this run, "

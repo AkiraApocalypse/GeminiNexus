@@ -2,6 +2,7 @@
 
 import re
 import os
+import stat
 import time
 import asyncio
 import base64
@@ -26,12 +27,39 @@ from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _sc
                     logger)
 
 
+
+def _read_checked_file(real: str) -> bytes:
+    try:
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError as e:
+        raise BridgeActionError("SECRET_FILE", f"Refused: the checked file cannot be read now ({e.strerror}). "
+                                               "Nothing was done.") from e
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise BridgeActionError("SECRET_FILE", "Refused: not a regular file. Nothing was done.")
+        opened = f"/proc/self/fd/{fh.fileno()}"
+        if os.path.islink(opened) and os.path.realpath(opened) != real:
+            raise BridgeActionError("SECRET_FILE", "Refused: the file changed after the check. Nothing was done.")
+        return fh.read()
+
 class BridgeGuardsMixin:
+    _INLINE_DELIVER_KEYS = ("deliver_target", "send_to", "deliver_to", "forward_to")
+
+    @classmethod
+    def _inline_query_sends(cls, action: dict) -> bool:
+        flag = action.get("send")
+        if isinstance(flag, str):
+            flag = flag.strip().lower()
+            flag = None if not flag else flag in {"1", "true", "yes", "on", "да"}
+        if flag is not None:
+            return bool(flag)
+        return any(str(action.get(key) or "").strip() for key in cls._INLINE_DELIVER_KEYS)
+
     def _agent_tool_confirmation_level(self, action_name: str, action: dict) -> str:
         name = self._normalize_codex_tg_action_name(action_name)
         spec = self._bridge_action_specs().get(name, {})
         if name == "telegram_inline_query":
-            if any(action.get(key) for key in ("send", "deliver_target", "send_to", "deliver_to", "forward_to", "target")):
+            if self._inline_query_sends(action):
                 return "medium"
             return spec.get("confirmation", "")
         if name == "telegram_chat_interact" and any(action.get(key) for key in ("text", "message")):
@@ -44,16 +72,20 @@ class BridgeGuardsMixin:
             return "" if operation == "list" else "high" if operation == "delete" else "medium"
         return spec.get("confirmation", "high")
 
-    def _is_yolo_active(self) -> bool:
-        thresh = str(self.config.get("bridge_confirm_threshold", "")).lower()
-        if thresh in {"never", "off", "none", "yolo", "false"}:
-            return True
+    def _bridge_acting_provider(self) -> str:
         provider = self._normalize_provider_name()
         if provider == "orchestrator":
             with contextlib.suppress(Exception):
                 provider = self._normalize_provider_name(
                     str((self._get_orchestrator_config().get("master") or {}).get("provider") or "")
                 ) or provider
+        return provider
+
+    def _is_yolo_active(self) -> bool:
+        thresh = str(self.config.get("bridge_confirm_threshold", "")).lower()
+        if thresh in {"never", "off", "none", "yolo", "false"}:
+            return True
+        provider = self._bridge_acting_provider()
         if provider == "agy":
             return bool(self.config.get("agy_yolo", True))
         yolo_key = f"{provider}_yolo"
@@ -66,6 +98,61 @@ class BridgeGuardsMixin:
     @classmethod
     def _bridge_secret_reason(cls, value: str) -> str:
         return _gnx_secret_reason_with(cls._BRIDGE_SECRET_NAME_RE, tuple(cls._BRIDGE_SECRET_DIR_PARTS), value)
+
+    _AGY_BRAIN_DIR = "/.gemini/antigravity-cli/brain/"
+    _AGY_BRAIN_MEDIA_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4")
+
+    @staticmethod
+    def _media_head_matches(ext: str, head: bytes) -> bool:
+        if ext in (".jpg", ".jpeg"):
+            return head[:3] == b"\xff\xd8\xff"
+        if ext == ".png":
+            return head[:8] == b"\x89PNG\r\n\x1a\n"
+        if ext == ".gif":
+            return head[:6] in (b"GIF87a", b"GIF89a")
+        if ext == ".webp":
+            return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+        if ext == ".mp4":
+            return head[4:8] == b"ftyp"
+        return False
+
+    @classmethod
+    def _bridge_agy_brain_media(cls, value: str) -> bool:
+        raw = str(value or "").strip()
+        if not raw:
+            return False
+        try:
+            real = os.path.realpath(os.path.expanduser(raw))
+            norm = real.replace("\\", "/")
+            at = (norm.lower() if os.name == "nt" else norm).find(cls._AGY_BRAIN_DIR)
+            if at < 0:
+                return False
+            parts = norm[at + len(cls._AGY_BRAIN_DIR):].split("/")
+            if len(parts) < 2 or any(not part or part.startswith(".") for part in parts):
+                return False
+            if len(parts) > 2 and parts[1] != "scratch":
+                return False
+            ext = os.path.splitext(norm)[1].lower()
+            if ext not in cls._AGY_BRAIN_MEDIA_EXT:
+                return False
+            others = tuple(part for part in cls._BRIDGE_SECRET_DIR_PARTS
+                           if part not in ("/antigravity-cli/", "/antigravity-pool/"))
+            if any(_gnx_secret_reason_with(cls._BRIDGE_SECRET_NAME_RE, others, path) for path in (raw, real)):
+                return False
+            fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    return False
+                return cls._media_head_matches(ext, os.read(fd, 16))
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def _bridge_secret_file_reason(cls, value: str) -> str:
+        return "" if cls._bridge_agy_brain_media(value) else cls._bridge_secret_reason(value)
 
     _TOKEN_FIELD_RE = re.compile(r"^(access_?token|refresh_?token|id_?token|openai_api_key|(anthropic_?)?api_?key)$",
                                  re.IGNORECASE)
@@ -216,7 +303,7 @@ class BridgeGuardsMixin:
         self._bridge_command_guard(action_name, action)
         files = self._bridge_local_file_values(action)
         for value in files:
-            reason = self._bridge_secret_reason(value)
+            reason = self._bridge_secret_file_reason(value)
             if reason:
                 raise BridgeActionError(
                     "SECRET_FILE",
@@ -366,7 +453,7 @@ class BridgeGuardsMixin:
 
     def _bridge_real_server_file(self, given: str, resolved: str) -> str:
         real = os.path.realpath(resolved)
-        reason = self._bridge_secret_reason(given) or self._bridge_secret_reason(real)
+        reason = self._bridge_secret_file_reason(given) or self._bridge_secret_file_reason(real)
         if reason:
             raise BridgeActionError(
                 "SECRET_FILE",
@@ -374,6 +461,13 @@ class BridgeGuardsMixin:
                 "or read through the bridge. Nothing was done.",
             )
         return real
+
+    async def _bridge_read_server_file(self, real: str) -> bytes:
+        data = await asyncio.to_thread(_read_checked_file, real)
+        if self._bridge_secret_reason(real):
+            if not self._media_head_matches(os.path.splitext(real)[1].lower(), data[:16]):
+                raise BridgeActionError("SECRET_FILE", "Refused: the file changed after the check. Nothing was done.")
+        return data
 
     def _bridge_secret_chat_keys(self) -> frozenset:
         keys = set()

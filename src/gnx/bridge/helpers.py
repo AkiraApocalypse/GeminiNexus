@@ -571,7 +571,7 @@ class BridgeHelpersMixin:
         if peers:
             parts.append("chats: " + "; ".join(peers[: self._BRIDGE_MEMORY_LIST_ITEMS]))
         paths = [
-            str(row["path"])
+            str(row.get("absolute_path") or row["path"])
             for row in data.get("files") or []
             if isinstance(row, dict) and row.get("path")
         ]

@@ -6,7 +6,7 @@ import asyncio
 import uuid
 import contextlib
 import nexus_agy_pool
-from gnx import paths as gnx_paths
+from gnx import paths as gnx_paths, timezone_utils as gnx_tz
 from gnx.bridge.catalog import _BRIDGE_REQUEST
 from gnx.opencode_run import OpenCodeRun
 from ..base import (
@@ -25,6 +25,33 @@ from ..base import (
 
 
 class CliRunnerMixin:
+    def _agy_media_directive(self) -> str:
+        tail = " Картинки: image-generator → session.message.send(path=...) → стоп."
+        if self._agent_watches_video("agy"):
+            return ("• Медиа: @путь читай напрямую (read_file). Видео открывай сам - увидишь и услышишь целиком; "
+                    "у слишком большого ролика вместо файла приходят кадры @...frame_*.jpg (учитывай надписи/мемы, "
+                    "НЕ запускай транскрибацию в shell)." + tail)
+        return ("• Медиа: @путь читай напрямую; у видео уже готовы транскрипция и кадры @...frame_*.jpg (учитывай "
+                "надписи/мемы, НЕ перезапускай транскрибацию в shell)." + tail)
+
+    def _agy_other_tools_directive(self) -> str:
+        allowed = self._get_codex_tg_allowed_actions()
+        items = []
+        if "telegram_script" in allowed:
+            items.append("session.script.run(code) (цикл по обычным действиям моста через tg(action, ...), без файлов и сети)")
+        if "telegram_eval" in allowed:
+            items.append("session.command.eval(code) (MTProto/пакетные задачи)")
+        packs = [op for op in ("list", "send", "add", "remove", "clear") if f"telegram_emoji_packs_{op}" in allowed]
+        if packs:
+            items.append("session.emoji.packs.{" + "|".join(packs) + "}")
+        skills = [op for op in ("list", "get", "create", "delete") if f"telegram_skill_{op}" in allowed]
+        if skills:
+            items.append("session.skill.{" + "|".join(skills) + "}")
+        if "telegram_memory_search" in allowed:
+            items.append("session.memory.search(query|theme_id)")
+        items.append("заметки [NOTE: ...] / [DEL_NOTE: №]")
+        return "  - Прочее: " + " · ".join(items) + "."
+
     async def _cli_gen(self, provider, prompt, sys_p=None, file_paths=None, model_name=None, chat_id=None, on_chunk=None, history=None, on_step=None, trace_sink=None, force_conv=None, force_full_memory: bool = False, skip_conv: bool = False, force_model: bool = False, keep_conversation: bool = True):
         mem_problem = self._cli_memory_problem()
         if mem_problem:
@@ -140,13 +167,13 @@ class CliRunnerMixin:
                     "• Протокол действий: нативные MCP-тулы telegram-bridge вызывай напрямую; либо верни СТРОГО один чистый JSON {\"action\": \"...\", ...} БЕЗ предварительного текста. Финальный ответ пиши один раз без JSON.",
                     "• Границы: ЗАПРЕЩЕНО запускать shell/логи/grep, читать TELEGRAM_BRIDGE_TOOLS.md или loaded_modules/* без явной просьбы владельца. В eval не выводи секреты/токены/auth_key.",
                     "• Веб: для свежих фактов, цен, новостей и ссылок ОБЯЗАТЕЛЬНО используй web.search(query, limit) и web.fetch(url) - никогда не выдумывай поиск.",
-                    "• Медиа: @путь читай напрямую; у видео уже готовы транскрипция и кадры @...frame_*.jpg (учитывай надписи/мемы, НЕ перезапускай транскрибацию в shell). Картинки: image-generator → session.message.send(path=...) → стоп.",
+                    self._agy_media_directive(),
                     "• Targets: current_chat | me/saved_messages | reply_user | название чата (ищется автоматически) | @username | numeric ID.",
                     "• Основные действия моста:",
                     "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
                     "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
-                    "  - Прочее: session.script.run(code) (цикл по обычным действиям моста через tg(action, ...), без файлов и сети) · session.command.eval(code) (MTProto/пакетные задачи) · session.emoji.packs.{list|send|add|remove|clear} · session.skill.{list|get|create|delete} · session.memory.search(query|theme_id) · заметки [NOTE: ...] / [DEL_NOTE: №].",
+                    self._agy_other_tools_directive(),
                 ]
             target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
             if SECRETS_DIRECTIVE_RU not in "\n".join(sys_parts):
@@ -184,7 +211,7 @@ class CliRunnerMixin:
             actual_prompt = "\n\n".join(prompt_sections)
 
             cmd = [cli, "--input-format", "text", "--output-format", "stream-json"]
-            if active_conv and not sliding_on and not skip_conv:
+            if active_conv and not sliding_on and not skip_conv and (force_conv or self._agy_conversation_exists(active_conv)):
                 cmd.extend(["--conversation", active_conv])
             if yolo:
                 cmd.append("--dangerously-skip-permissions")
@@ -235,7 +262,7 @@ class CliRunnerMixin:
         env["CI"] = "true"
         env["PAGER"] = "cat"
         env["PYTHONIOENCODING"] = "utf-8"
-        env["TZ"] = str(self.config.get("timezone", "Europe/Moscow") or "Europe/Moscow")
+        gnx_tz.cli_env(env)
 
         cli_timeout = int(self.config.get("request_timeout") or GEMINI_TIMEOUT)
         mcp_ctx_id = uuid.uuid4().hex
@@ -258,8 +285,6 @@ class CliRunnerMixin:
         }
         self._latest_mcp_context_id = mcp_ctx_id
         self._active_cli_chat_id = chat_id
-        if chat_id:
-            self._last_active_chat_id = chat_id
 
         try:
             if is_agy and self._agy_uses_api_keys():
@@ -280,6 +305,7 @@ class CliRunnerMixin:
                     model_name=model_name,
                     target_model=target_model,
                     keep_conversation=keep_conversation,
+                    file_paths=file_paths,
                 )
             if is_agy:
                 _t_start = time.time()

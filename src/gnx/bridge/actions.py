@@ -4,6 +4,7 @@ import re
 import asyncio
 import json
 import contextlib
+import inspect
 import math
 from datetime import datetime, timezone
 from heroku import utils
@@ -422,13 +423,13 @@ class BridgeActionsMixin:
             return docs
 
         dest_keys = ("deliver_target", "send_to", "deliver_to", "forward_to", "target")
+        wants_send = self._inline_query_sends(action)
         dest_ref = ""
-        for key in dest_keys:
+        for key in dest_keys if wants_send else ():
             val = str(action.get(key) or "").strip()
             if val:
                 dest_ref = val
                 break
-        wants_send = bool(dest_ref) or bool(action.get("send"))
         if wants_send:
             doc = None
             picked = covered[0]
@@ -489,6 +490,28 @@ class BridgeActionsMixin:
             return ""
         inner = getattr(value, "text", None)
         return str(inner if inner is not None else value)
+
+    @staticmethod
+    def _bridge_poll_text_in(value):
+        if not isinstance(value, str):
+            return value
+        try:
+            hint = str(inspect.signature(tg_types.PollAnswer.__init__).parameters["text"].annotation)
+        except (TypeError, ValueError, KeyError):
+            hint = ""
+        if "TextWithEntities" in hint and hasattr(tg_types, "TextWithEntities"):
+            return tg_types.TextWithEntities(text=value, entities=[])
+        return value
+
+    @staticmethod
+    def _bridge_new_poll(**fields):
+        try:
+            params = inspect.signature(tg_types.Poll.__init__).parameters
+        except (TypeError, ValueError):
+            return tg_types.Poll(**fields)
+        if "hash" in params:
+            fields.setdefault("hash", 0)
+        return tg_types.Poll(**{key: value for key, value in fields.items() if key in params})
 
     def _bridge_action_specs(self) -> dict:
         cache = getattr(self, "_bridge_specs_cache", None)
