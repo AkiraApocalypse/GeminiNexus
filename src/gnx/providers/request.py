@@ -70,7 +70,7 @@ class ProvidersRequestMixin:
                 except Exception as exc:
                     logger.debug("Failed to re-prepare parts on regeneration: %s", exc)
         else:
-            chat_id = utils.get_chat_id(message) if message else None
+            chat_id = chat_id_override or (utils.get_chat_id(message) if message else None)
             base_message_id = message.id if message else None
             msg_obj = message
             if not chat_id and message and getattr(message, "sender_id", None):
@@ -147,15 +147,35 @@ class ProvidersRequestMixin:
         if not GOOGLE_AVAILABLE:
             status_msg = await self._resolve_status_msg(status_msg, status_task, chat_id)
             if not impersonation_mode:
+                _early_sess = (getattr(self, "_request_sessions", None) or {}).get(
+                    self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+                )
+                _early_text = self.strings["new_sdk_missing"]
                 if status_msg:
-                    await self._ui_answer(status_msg, self.strings["new_sdk_missing"])
+                    await self._ui_answer(status_msg, _early_text)
+                elif isinstance(_early_sess, dict) and _early_sess.get("bot_pm_draft") and hasattr(self, "_send_bot_pm_notice"):
+                    await self._send_bot_pm_notice(
+                        _early_text,
+                        rich_markdown=self._rich_blocks_from_tg_html(_early_text) if hasattr(self, "_rich_blocks_from_tg_html") else None,
+                    )
                 elif msg_obj:
-                    await self._ui_answer(msg_obj, self.strings["new_sdk_missing"])
+                    await self._ui_answer(msg_obj, _early_text)
             return None if impersonation_mode else ""
         api_keys_to_use = self._get_sorted_keys()
         if not api_keys_to_use:
             status_msg = await self._resolve_status_msg(status_msg, status_task, chat_id)
-            if not impersonation_mode and status_msg: await self._ui_answer(status_msg, self.strings['no_api_key'])
+            if not impersonation_mode:
+                _early_sess = (getattr(self, "_request_sessions", None) or {}).get(
+                    self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+                )
+                _early_text = self.strings["no_api_key"]
+                if status_msg:
+                    await self._ui_answer(status_msg, _early_text)
+                elif isinstance(_early_sess, dict) and _early_sess.get("bot_pm_draft") and hasattr(self, "_send_bot_pm_notice"):
+                    await self._send_bot_pm_notice(
+                        _early_text,
+                        rich_markdown=self._rich_blocks_from_tg_html(_early_text) if hasattr(self, "_rich_blocks_from_tg_html") else None,
+                    )
             return None if impersonation_mode else ""
         if regeneration:
             current_turn_parts, request_text_for_display = self.last_requests.get(f"{chat_id}:{base_message_id}", (parts, "[регенерация]"))
@@ -216,6 +236,12 @@ class ProvidersRequestMixin:
         tool_trace = []
         bridge_route = self._bridge_route(provider)
         stream_mode = bool(self.config.get("streaming", True))
+        _sess_map = getattr(self, "_request_sessions", None) or {}
+        _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+        _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+        _rich_atts = _active_sess.setdefault("rich_attachments", []) if isinstance(_active_sess, dict) else []
+        _bot_draft = bool(_active_sess.get("bot_pm_draft")) if isinstance(_active_sess, dict) else False
+        _draft_id = int(_active_sess.get("draft_id") or 0) if isinstance(_active_sess, dict) else 0
         shared_live_state = {
             "ts": 0.0,
             "text": "",
@@ -228,6 +254,9 @@ class ProvidersRequestMixin:
             "status_msg": status_msg,
             "status_task": status_task,
             "chat_id": chat_id,
+            "rich_attachments": _rich_atts,
+            "bot_pm_draft": _bot_draft,
+            "draft_id": _draft_id,
         }
         self._attach_live_state(chat_id, shared_live_state)
         _live_trace_cb = self._make_live_trace_debouncer(
@@ -251,6 +280,10 @@ class ProvidersRequestMixin:
             tool_trace=tool_trace,
             shared_state=shared_live_state,
         ) if (stream_mode and not impersonation_mode) else None
+        if shared_live_state.get("bot_pm_draft") and not impersonation_mode and (_stream_cb or _live_trace_cb):
+            _init_runner = shared_live_state.get("_runner")
+            if _init_runner:
+                shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
         for ladder_idx, win_step in enumerate(ladder):
             is_degraded = (ladder_idx > 0)
@@ -382,6 +415,8 @@ class ProvidersRequestMixin:
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=effective_auto_win or window_cap,
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
+                rich_attachments=shared_live_state.get("rich_attachments"),
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
         except Exception as e:
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
@@ -398,6 +433,7 @@ class ProvidersRequestMixin:
                 call=call,
                 status_msg=status_msg,
                 log_prefix="Gauto error",
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
         return None if impersonation_mode else ""
 
@@ -486,6 +522,12 @@ class ProvidersRequestMixin:
                 content_list = "\n\n".join(b.get("text", "") for b in content_list)
             target_model = self._resolve_effective_model(provider, self.config.get("model_name"), current_turn_parts, request_text_for_display)
             _t_start = time.time()
+            _sess_map = getattr(self, "_request_sessions", None) or {}
+            _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+            _rich_atts = _active_sess.setdefault("rich_attachments", []) if isinstance(_active_sess, dict) else []
+            _bot_draft = bool(_active_sess.get("bot_pm_draft")) if isinstance(_active_sess, dict) else False
+            _draft_id = int(_active_sess.get("draft_id") or 0) if isinstance(_active_sess, dict) else 0
             shared_live_state = {
                 "text": "",
                 "trace": tool_trace,
@@ -498,6 +540,9 @@ class ProvidersRequestMixin:
                 "status_msg": status_msg,
                 "status_task": status_task,
                 "chat_id": chat_id,
+                "rich_attachments": _rich_atts,
+                "bot_pm_draft": _bot_draft,
+                "draft_id": _draft_id,
             }
             self._attach_live_state(chat_id, shared_live_state)
             _live_trace_cb = self._make_live_trace_debouncer(
@@ -535,6 +580,10 @@ class ProvidersRequestMixin:
                 tool_trace=tool_trace,
                 shared_state=shared_live_state,
             ) if (stream_provider and not impersonation_mode) else None
+            if shared_live_state.get("bot_pm_draft") and not impersonation_mode and (_stream_cb or _live_trace_cb):
+                _init_runner = shared_live_state.get("_runner")
+                if _init_runner:
+                    shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
             ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory, window_cap=window_cap)
             effective_auto_win = None
@@ -756,6 +805,8 @@ class ProvidersRequestMixin:
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=effective_auto_win or window_cap,
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
+                rich_attachments=shared_live_state.get("rich_attachments"),
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
             return ""
         except Exception as e:
@@ -773,6 +824,7 @@ class ProvidersRequestMixin:
                 call=call,
                 status_msg=status_msg,
                 log_prefix="Gauto/Openrouter error",
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
             return None
 
@@ -914,6 +966,7 @@ class ProvidersRequestMixin:
 
     async def _send_to_gemini(self, message, parts: list, **kwargs):
         impersonation_mode = bool(kwargs.get("impersonation_mode"))
+        req_bot_pm_draft = bool(kwargs.pop("bot_pm_draft", False))
         chat_id = kwargs.get("chat_id_override")
         if not chat_id:
             chat_id = utils.get_chat_id(message) if message else None
@@ -923,9 +976,21 @@ class ProvidersRequestMixin:
         status_msg = kwargs.get("status_msg")
         status_task = kwargs.get("status_task")
         registered_chat = None
+        draft_id = 0
         if chat_id and not impersonation_mode:
             registered_chat = chat_id
             cancel_ev = asyncio.Event()
+            use_bot_draft = req_bot_pm_draft and self._is_owner_bot_pm_draft(
+                chat_id, message, impersonation_mode=impersonation_mode
+            )
+            if use_bot_draft:
+                import secrets
+                draft_id = secrets.randbits(63) or 1
+                self.__dict__.setdefault("_active_rich_drafts", {})[draft_id] = {
+                    "cancel_event": cancel_ev,
+                    "chat_id": chat_id,
+                }
+                self._ensure_rich_draft_stop_handler()
             session_entry = {
                 "task": asyncio.current_task(),
                 "cancel_event": cancel_ev,
@@ -934,7 +999,12 @@ class ProvidersRequestMixin:
                 "proc": None,
                 "chat_id": chat_id,
                 "start_time": time.time(),
+                "rich_attachments": [],
+                "bot_pm_draft": bool(use_bot_draft),
+                "draft_id": draft_id,
             }
+            if draft_id and draft_id in (getattr(self, "_active_rich_drafts", None) or {}):
+                self._active_rich_drafts[draft_id]["session"] = session_entry
             self._request_sessions[chat_id] = session_entry
             self._stop_register("chat", f"💬 {self._provider_label()}", chat_id, entry=session_entry)
             if status_task is not None and not status_task.done():
@@ -963,11 +1033,25 @@ class ProvidersRequestMixin:
                     status_task.cancel()
             stop_target = status_msg or (message if not isinstance(message, int) else None)
             notified = bool(registered_chat and session_entry.get("stop_notified"))
-            if stop_target and not notified:
-                with contextlib.suppress(Exception):
-                    await self._ui_answer(stop_target, "🛑 <b>Остановлено</b>")
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            is_bot_pm = bool(
+                (registered_chat and session_entry.get("bot_pm_draft"))
+                or (bot_client is not None and getattr(message, "client", None) is bot_client)
+            )
+            if not notified:
+                if is_bot_pm and hasattr(self, "_send_bot_pm_notice"):
+                    if hasattr(self, "_clear_rich_draft"):
+                        with contextlib.suppress(Exception):
+                            await self._clear_rich_draft()
+                    with contextlib.suppress(Exception):
+                        await self._send_bot_pm_notice("🛑 <b>Остановлено</b>", rich_markdown="<p>🛑 <b>Остановлено</b></p>\n")
+                elif stop_target:
+                    with contextlib.suppress(Exception):
+                        await self._ui_answer(stop_target, "🛑 <b>Остановлено</b>")
             return ""
         finally:
+            if draft_id:
+                (getattr(self, "_active_rich_drafts", None) or {}).pop(draft_id, None)
             if status_task is not None and not status_task.done():
                 status_task.cancel()
             _BRIDGE_REQUEST.reset(token)

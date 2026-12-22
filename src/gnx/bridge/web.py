@@ -8,8 +8,13 @@ import json
 import urllib.request
 import urllib.parse
 import ssl
+import warnings
 from gnx import net_security as gnx_net_security, safe_fs as gnx_safe_fs
-from ..base import BeautifulSoup, _has_secret_shape, logger
+from ..base import BeautifulSoup, _has_secret_shape, _scrub_secrets, logger
+try:
+    import bs4 as _bs4
+except ImportError:
+    _bs4 = None
 
 
 class BridgeWebMixin:
@@ -199,11 +204,28 @@ class BridgeWebMixin:
             data = resp.read()
             ws = workspace or tempfile.gettempdir()
             fname = os.path.basename(urllib.parse.urlsplit(safe_url).path) or "downloaded_file"
-            if not os.path.splitext(fname)[1]:
-                if "image/jpeg" in content_type: fname += ".jpg"
-                elif "image/png" in content_type: fname += ".png"
-                elif "image/webp" in content_type: fname += ".webp"
-            fname = self._sanitize_attachment_filename(fname, fallback="downloaded_file")[:160]
+            fname = self._sanitize_attachment_filename(fname, fallback="downloaded_file")
+            stem, ext = os.path.splitext(fname)
+            _short_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf", ".mp4", ".mov", ".webm", ".mp3", ".m4a", ".ogg", ".wav", ".flac", ".txt", ".json", ".zip"}
+            if not ext or len(ext) > 12 or ext.lower() not in _short_exts:
+                ct_ext = ""
+                if "image/jpeg" in content_type:
+                    ct_ext = ".jpg"
+                elif "image/png" in content_type:
+                    ct_ext = ".png"
+                elif "image/webp" in content_type:
+                    ct_ext = ".webp"
+                elif "image/gif" in content_type:
+                    ct_ext = ".gif"
+                elif "application/pdf" in content_type:
+                    ct_ext = ".pdf"
+                if ct_ext:
+                    stem = fname
+                    ext = ct_ext
+                elif len(ext) > 12:
+                    stem = fname
+                    ext = ""
+            fname = (stem[:max(1, 160 - len(ext))] or "downloaded_file") + ext
             save_path = os.path.join(ws, fname)
             if gnx_safe_fs:
                 gnx_safe_fs.write_bytes(save_path, data, ws)
@@ -221,31 +243,62 @@ class BridgeWebMixin:
         raw_bytes = resp.read()
         charset = resp.headers.get_content_charset() or "utf-8"
         text = raw_bytes.decode(charset, errors="replace")
+        mime = content_type.split(";", 1)[0].strip().lower()
+        head = text.lstrip("\ufeff \t\r\n")[:5].lower()
+        is_structured_text = mime != "application/xhtml+xml" and (
+            mime in {
+                "application/json",
+                "text/plain",
+                "application/xml",
+                "text/xml",
+                "application/rss+xml",
+                "application/atom+xml",
+            }
+            or mime.endswith("+json")
+            or mime.endswith("+xml")
+            or (
+                not mime
+                and (head.startswith("{") or head.startswith("[") or head.startswith("<?xml"))
+            )
+        )
         title = ""
         images = []
         body_text = ""
-        if BeautifulSoup:
-            soup = BeautifulSoup(text, "html.parser")
-            title_node = soup.find("title")
-            if title_node:
-                title = title_node.get_text(strip=True)
-            for s in soup(["script", "style", "noscript", "svg", "nav", "footer", "header"]):
-                s.decompose()
-            for img in soup.find_all("img"):
-                src = img.get("src")
-                if src:
-                    if src.startswith("//"): src = f"https:{src}"
-                    elif src.startswith("/"): src = urllib.parse.urljoin(safe_url, src)
-                    if src.startswith("http") and src not in images:
-                        images.append(src)
-            paragraphs = [p.get_text(separator=" ", strip=True) for p in soup.find_all(["p", "h1", "h2", "h3", "li"])]
-            body_text = "\n\n".join(p for p in paragraphs if len(p) > 20)[:10000]
-            if not body_text:
-                body_text = soup.get_text(separator="\n", strip=True)[:10000]
+        if is_structured_text:
+            title = ""
+            images = []
+            full_text = _scrub_secrets(text.lstrip("\ufeff").strip())
+            truncated = len(full_text) > 6000
+            body_text = full_text[:6000]
         else:
-            title_m = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
-            title = title_m.group(1).strip() if title_m else ""
-            body_text = re.sub(r"<[^>]+>", " ", text)[:10000]
+            if BeautifulSoup:
+                xml_warn = getattr(_bs4, "XMLParsedAsHTMLWarning", None)
+                with warnings.catch_warnings():
+                    if xml_warn is not None:
+                        warnings.filterwarnings("ignore", category=xml_warn)
+                    soup = BeautifulSoup(text, "html.parser")
+                title_node = soup.find("title")
+                if title_node:
+                    title = title_node.get_text(strip=True)
+                for s in soup(["script", "style", "noscript", "svg", "nav", "footer", "header"]):
+                    s.decompose()
+                for img in soup.find_all("img"):
+                    src = img.get("src")
+                    if src:
+                        if src.startswith("//"): src = f"https:{src}"
+                        elif src.startswith("/"): src = urllib.parse.urljoin(safe_url, src)
+                        if src.startswith("http") and src not in images and not _has_secret_shape(src):
+                            images.append(src)
+                paragraphs = [p.get_text(separator=" ", strip=True) for p in soup.find_all(["p", "h1", "h2", "h3", "li"])]
+                body_text = "\n\n".join(p for p in paragraphs if len(p) > 20)[:10000]
+                if not body_text:
+                    body_text = soup.get_text(separator="\n", strip=True)[:10000]
+            else:
+                title_m = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+                title = title_m.group(1).strip() if title_m else ""
+                body_text = re.sub(r"<[^>]+>", " ", text)[:10000]
+            body_text = _scrub_secrets(body_text)
+            truncated = len(body_text) > 6000
 
         return {
             "url": safe_url,
@@ -254,4 +307,5 @@ class BridgeWebMixin:
             "images": images[:8],
             "content_type": content_type,
             "downloaded": False,
+            "truncated": truncated,
         }

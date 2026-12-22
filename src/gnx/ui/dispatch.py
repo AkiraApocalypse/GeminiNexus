@@ -1,14 +1,154 @@
 """Показ готового ответа."""
 
 import re
+import io
 import asyncio
 import uuid
 import contextlib
 from gnx.providers import routing as gnx_provider_routing
+from gnx.ui import rich_media_upload as gnx_rich_media_upload
 from ..base import logger
 
 
 class UiDispatchMixin:
+    def _is_bot_pm_chat(self, chat_id, *, bot_pm_draft: bool = False) -> bool:
+        if bot_pm_draft:
+            return True
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        if not (isinstance(bot_id, int) and bot_id > 0):
+            return False
+        cand = chat_id
+        if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+            cand = cand.user_id
+        elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+            cand = cand.id
+        try:
+            return int(cand) == bot_id
+        except (TypeError, ValueError):
+            return False
+
+    async def _send_bot_pm_html_fallback(self, text: str, reply_markup=None) -> bool:
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        if bot is None or not (isinstance(owner_id, int) and owner_id > 0) or not hasattr(bot, "send_message"):
+            logger.warning("bot PM HTML fallback: bot client or owner id unavailable, skipping userbot self-send")
+            return False
+        pm_markup = None
+        if reply_markup:
+            try:
+                pm_markup = (
+                    self.inline.generate_markup(reply_markup)
+                    if hasattr(getattr(self, "inline", None), "generate_markup")
+                    else reply_markup
+                )
+            except Exception as exc:
+                logger.debug("bot PM HTML fallback: markup build failed: %s", exc)
+                pm_markup = None
+        fb_quote = text.replace('<blockquote expandable="true">', '<blockquote>').replace("<blockquote expandable='true'>", '<blockquote>')
+        fb_no_emoji = re.sub(r'<(?:tg-)?emoji[^>]*>(.*?)</(?:tg-)?emoji>', r'\1', fb_quote)
+        fb_no_emoji = re.sub(r'</?(?:tg-)?emoji[^>]*>', '', fb_no_emoji)
+        plain_text = re.sub(r'<[^>]+>', '', fb_quote)[:4000]
+        seen = set()
+        for cand, mk in [
+            (text, pm_markup),
+            (fb_no_emoji, pm_markup),
+            (fb_no_emoji, None),
+            (plain_text, None),
+        ]:
+            key = (cand, id(mk) if mk is not None else None)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if mk is not None:
+                    await bot.send_message(owner_id, cand, reply_markup=mk)
+                else:
+                    await bot.send_message(owner_id, cand)
+                return True
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                logger.warning("bot PM HTML fallback: send outcome unknown, stopping retries: %s", exc)
+                return False
+            except Exception as exc:
+                logger.debug("bot PM HTML fallback candidate failed: %s", exc)
+        return False
+
+    async def _deliver_rich_attachments_fallback(
+        self,
+        chat_id: int,
+        base_message_id: int,
+        attachments: list,
+        *,
+        bot_pm_draft: bool = False,
+    ) -> None:
+        items = [a for a in (attachments or []) if isinstance(a, dict) and a.get("data")]
+        if not items or not chat_id:
+            return
+        send_client = getattr(self, "client", None)
+        target_peer = chat_id
+        send_reply_to = base_message_id
+        is_bot_pm = self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft)
+        if is_bot_pm:
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot_client is not None and isinstance(owner_id, int) and owner_id > 0 and hasattr(bot_client, "send_file"):
+                send_client = bot_client
+                target_peer = owner_id
+                send_reply_to = None
+            else:
+                logger.warning("rich fallback: skipping bot PM delivery without bot client to avoid self-trigger loop")
+                return
+        if send_client is None:
+            return
+        i = 0
+        while i < len(items):
+            cur = items[i]
+            kind = str(cur.get("kind") or "document").lower()
+            if kind in {"photo", "video"}:
+                batch = [cur]
+                j = i + 1
+                while j < len(items) and len(batch) < 10 and str(items[j].get("kind") or "document").lower() in {"photo", "video"}:
+                    batch.append(items[j])
+                    j += 1
+                if len(batch) >= 2:
+                    files = []
+                    for it in batch:
+                        buf = io.BytesIO(bytes(it["data"]))
+                        if str(it.get("kind") or "document").lower() == "photo":
+                            buf.name = gnx_rich_media_upload.ensure_rich_photo_filename(str(it.get("filename") or "photo"))
+                        else:
+                            buf.name = str(it.get("filename") or "media")
+                        files.append(buf)
+                    caption = next((str(it.get("caption") or "").strip() for it in batch if it.get("caption")), "") or None
+                    try:
+                        await send_client.send_file(target_peer, files, caption=caption, reply_to=send_reply_to)
+                        i = j
+                        continue
+                    except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                        logger.warning("rich fallback: album send outcome unknown, stopping to avoid duplicates: %s", exc)
+                        return
+                    except Exception as exc:
+                        logger.debug("rich fallback: album send failed, trying one by one: %s", exc)
+            buf = io.BytesIO(bytes(cur["data"]))
+            if kind == "photo":
+                buf.name = gnx_rich_media_upload.ensure_rich_photo_filename(str(cur.get("filename") or "photo"))
+            else:
+                buf.name = str(cur.get("filename") or "file")
+            caption = str(cur.get("caption") or "").strip() or None
+            try:
+                await send_client.send_file(
+                    target_peer,
+                    buf,
+                    caption=caption,
+                    reply_to=send_reply_to,
+                    force_document=(kind == "document"),
+                )
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                logger.warning("rich fallback: file send outcome unknown (%s), stopping to avoid duplicates: %s", buf.name, exc)
+                return
+            except Exception as exc:
+                logger.warning("rich fallback: failed to deliver attachment %s: %s", buf.name, exc)
+            i += 1
+
     async def _dispatch_final_response(
         self,
         *,
@@ -33,6 +173,8 @@ class UiDispatchMixin:
         private: bool = False,
         window_used: int = None,
         window_fixed: bool = False,
+        rich_attachments: list = None,
+        bot_pm_draft: bool = False,
     ):
         await self._refresh_dynamic_placeholders()
         text_to_send = self._compose_response_html(
@@ -67,12 +209,24 @@ class UiDispatchMixin:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
         target = status_msg or call
+        staged_attachments = []
+        seen_att_ids = set()
+        for item in (rich_attachments or []):
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("id") or "")
+            if not gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(aid) or aid in seen_att_ids:
+                continue
+            seen_att_ids.add(aid)
+            staged_attachments.append(item)
+            if len(staged_attachments) >= gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+                break
+        inline_rows = []
+        if buttons is not None and not private:
+            inline_rows = self._compact_button_rows(chat_id) + (
+                [] if window_fixed else self._window_button_rows(chat_id, base_message_id, window_used))
         if self.config.get("rich_messages"):
             rich_buttons = buttons
-            inline_rows = []
-            if buttons is not None and not private:
-                inline_rows = self._compact_button_rows(chat_id) + (
-                    [] if window_fixed else self._window_button_rows(chat_id, base_message_id, window_used))
 
             def compose_rich(inline, keyboard, place="blocks"):
                 return self._compose_rich_markdown(
@@ -91,10 +245,12 @@ class UiDispatchMixin:
                     buttons=keyboard,
                     inline_buttons=inline,
                     inline_place=place,
+                    attachments=staged_attachments or None,
                 )
 
             refused = self.__dict__.setdefault("_rich_refused_places", set())
             places = [p for p in ("title", "blocks") if p not in refused] + ["end"] if inline_rows else ["end"]
+            rich_noautolink = True if self._rich_needs_noautolink(result_text) else None
             sent, failed = False, []
             rich_md = ""
             for place in places:
@@ -107,7 +263,16 @@ class UiDispatchMixin:
                 rich_md = compose_rich(shown_inline, shown_rows, place)
                 if not rich_md:
                     continue
-                if await self._send_rich_final(target, rich_md):
+                send_kw = {}
+                if staged_attachments:
+                    send_kw["attachments"] = staged_attachments
+                if rich_noautolink is not None:
+                    send_kw["noautolink"] = rich_noautolink
+                if bot_pm_draft and target is None:
+                    send_ok = await self._send_rich_bot_pm_final(rich_md, **send_kw)
+                else:
+                    send_ok = await self._send_rich_final(target, rich_md, **send_kw)
+                if send_ok:
                     sent = True
                     rich_buttons, inline_rows = shown_rows, shown_inline
                     break
@@ -115,10 +280,43 @@ class UiDispatchMixin:
             if sent and failed:
                 refused.update(p for p in failed if p != "end")
             if sent:
-                self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
+                if target is not None:
+                    self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
                 return
+        if staged_attachments:
+            ids_pat = "|".join(re.escape(str(a["id"])) for a in staged_attachments)
+            cleaned_result = re.sub(
+                rf'!\[[^\]]*\]\(tg://(?:photo|video|audio|document)\?id=(?:{ids_pat})(?:\s+(?:"[^"]*"|\'[^\']*\'))?\)',
+                "",
+                result_text,
+                flags=re.I,
+            )
+            cleaned_result = re.sub(
+                rf'<(?:figure>)?<(?:img|video|audio|tg-document)\b[^>]*src=["\']tg://(?:photo|video|audio|document)\?id=(?:{ids_pat})["\'][^>]*>(?:</(?:video|audio|tg-document)>)?(?:<figcaption>.*?</figcaption></figure>)?',
+                "",
+                cleaned_result,
+                flags=re.I | re.S,
+            )
+            cleaned_result = re.sub(r"\n{3,}", "\n\n", cleaned_result).strip()
+            if cleaned_result != result_text:
+                result_text = cleaned_result
+                text_to_send = self._compose_response_html(
+                    provider=provider,
+                    model=target_model,
+                    request_text=request_text_for_display,
+                    result_text=result_text,
+                    mem_indicator=mem_indicator,
+                    elapsed=_elapsed,
+                    input_tokens=_tokens_in,
+                    output_tokens=_tokens_out,
+                    attempt=attempt,
+                    search_icon=search_icon,
+                    tool_trace=tool_trace,
+                )
+                if low_line:
+                    text_to_send += f"\n\n{low_line}"
         tool_html = self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         rendered_total = self._rendered_len(text_to_send)
 
@@ -196,13 +394,16 @@ class UiDispatchMixin:
             if target_peer:
                 logger.warning("All edit attempts failed in dispatch, sending fresh message to chat...")
                 sent = False
-                for candidate, mode in [(txt, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
-                    try:
-                        await self.client.send_message(target_peer, candidate, reply_to=base_message_id, parse_mode=mode)
-                        sent = True
-                        break
-                    except Exception as send_err:
-                        logger.debug("Terminal send candidate failed: %s", send_err)
+                if self._is_bot_pm_chat(target_peer, bot_pm_draft=bot_pm_draft):
+                    sent = await self._send_bot_pm_html_fallback(txt, reply_markup=markup)
+                else:
+                    for candidate, mode in [(txt, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
+                        try:
+                            await self.client.send_message(target_peer, candidate, reply_to=base_message_id, parse_mode=mode)
+                            sent = True
+                            break
+                        except Exception as send_err:
+                            logger.debug("Terminal send candidate failed: %s", send_err)
                 if sent:
                     if target and hasattr(target, "delete"):
                         with contextlib.suppress(Exception):
@@ -213,9 +414,20 @@ class UiDispatchMixin:
                     return True
             return False
 
+        html_buttons = [list(r) for r in buttons] if buttons is not None else None
+        if html_buttons is not None and inline_rows:
+            themed_extra = self._theme_buttons(inline_rows) or inline_rows
+            html_buttons.extend(list(r) for r in themed_extra if r)
         if rendered_total <= 4000:
-            ok = await _safe_send_with_fallbacks(text_to_send, markup=buttons)
+            if self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft) and target is None:
+                await self._send_bot_pm_html_fallback(text_to_send, reply_markup=html_buttons)
+                if staged_attachments:
+                    await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=True)
+                return
+            ok = await _safe_send_with_fallbacks(text_to_send, markup=html_buttons)
             if ok:
+                if staged_attachments:
+                    await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
                 return
 
         is_min = self._is_minimal_layout()
@@ -285,11 +497,15 @@ class UiDispatchMixin:
                     "orch_uid": orch_trace_uid or "",
                     "orch_count": int(orch_contrib_count or 0),
                     "private": bool(private),
+                    "window_used": window_used,
+                    "window_fixed": bool(window_fixed),
                 },
             )
             if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                 self._orch_trace_cache[orch_trace_uid]["pager_uid"] = uid
             await self._render_page(uid, 0, target)
+            if staged_attachments:
+                await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
             return
 
         if len(result_text) <= 15000:
@@ -299,7 +515,7 @@ class UiDispatchMixin:
                 part0_text += f"\n\n{tool_html}"
             part0_text = self._clamp_rendered_html(part0_text, 4000)
 
-            await _safe_send_with_fallbacks(part0_text, markup=buttons if len(chunks) == 1 else None)
+            await _safe_send_with_fallbacks(part0_text, markup=html_buttons if len(chunks) == 1 else None)
 
             for idx, chunk in enumerate(chunks[1:], start=1):
                 chunk_body = self._format_response_with_smart_separation(self._markdown_to_html(chunk), use_quotes=True)
@@ -309,13 +525,18 @@ class UiDispatchMixin:
                 if is_last and tool_html and self._rendered_len(chunk_text) + self._rendered_len(tool_html) + 2 <= 4000:
                     chunk_text += f"\n\n{tool_html}"
                 chunk_text = self._clamp_rendered_html(chunk_text, 4000)
-                btn = buttons if is_last else None
+                btn = html_buttons if is_last else None
                 try:
                     target_peer = chat_id or (getattr(status_msg, "chat_id", None) if status_msg else None)
                     if target_peer:
-                        await self.client.send_message(target_peer, chunk_text, reply_to=base_message_id, reply_markup=btn, parse_mode="html")
+                        if self._is_bot_pm_chat(target_peer, bot_pm_draft=bot_pm_draft):
+                            await self._send_bot_pm_html_fallback(chunk_text, reply_markup=btn)
+                        else:
+                            await self.client.send_message(target_peer, chunk_text, reply_to=base_message_id, reply_markup=btn, parse_mode="html")
                 except Exception as send_err:
                     logger.warning("Failed to send chunk %d: %s", idx, send_err)
+            if staged_attachments:
+                await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
             return
 
         fallback_name = f"{self._provider_response_style(provider)['file']}_response.txt"
@@ -332,9 +553,10 @@ class UiDispatchMixin:
                 tool_trace=tool_trace,
                 fallback_name=fallback_name,
             )
-        elif status_msg:
-            with contextlib.suppress(Exception):
-                await status_msg.delete()
+        elif status_msg or self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft):
+            if status_msg:
+                with contextlib.suppress(Exception):
+                    await status_msg.delete()
             await self._send_answer_file(
                 chat_id,
                 provider,
@@ -346,6 +568,8 @@ class UiDispatchMixin:
                 tool_trace=tool_trace,
                 fallback_name=fallback_name,
             )
+        if staged_attachments:
+            await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
 
     @staticmethod
     async def _stop_live_callbacks(live_trace_cb, stream_cb=None) -> None:
@@ -390,6 +614,7 @@ class UiDispatchMixin:
         call,
         status_msg,
         log_prefix: str = "Gemini error",
+        bot_pm_draft: bool = False,
     ) -> None:
         error_text = self._handle_error(error)
         error_buttons = gnx_provider_routing.build_retry_error_markup(
@@ -412,3 +637,9 @@ class UiDispatchMixin:
             await call.edit(error_text, reply_markup=self._theme_buttons(error_buttons))
         elif status_msg:
             await self._ui_answer(status_msg, error_text, reply_markup=error_buttons)
+        elif bot_pm_draft:
+            bot = getattr(getattr(self, "inline", None), "bot", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot is not None and owner_id and hasattr(bot, "send_message"):
+                with contextlib.suppress(Exception):
+                    await bot.send_message(owner_id, error_text, reply_markup=self._theme_buttons(error_buttons))

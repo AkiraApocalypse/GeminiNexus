@@ -18,7 +18,14 @@ from ..base import _IPC_PEER_ALIVE, _PictureB64, _spawn, logger
 
 class BridgeAskUserMixin:
     def _bridge_confirm_timeout(self) -> float:
-        return max(30, int(self.config["bridge_confirm_timeout"]))
+        timeout = max(30, int(self.config["bridge_confirm_timeout"]))
+        request = _BRIDGE_REQUEST.get()
+        if str(getattr(request, "provider", "") or "").strip().lower() == "agy":
+            timeout = min(timeout, 180)
+        return float(timeout)
+
+    def _bridge_confirm_reminder_delay(self) -> float:
+        return 30.0
 
     @staticmethod
     def _bridge_preview_value(value):
@@ -160,19 +167,68 @@ class BridgeAskUserMixin:
         where = (getattr(request, "origin_chat_id", 0) or 0) or status_entity
         if where is None:
             return False
-        token = uuid.uuid4().hex
+        token = uuid.uuid4().hex[:16]
         future = asyncio.get_running_loop().create_future()
         self._agent_tool_confirmation_waiters[token] = future
+        embedded_tokens = self.__dict__.setdefault("_agent_tool_confirm_embedded", set())
         timeout = self._bridge_confirm_timeout()
+        peer_alive = _IPC_PEER_ALIVE.get()
+        session = (getattr(self, "_request_sessions", None) or {}).get(where) if peer_alive else None
         form = None
+        bot_msg = None
+        ping_msg = None
+        ping_task = None
+        remind_at = None
+        ping_text = ""
+        live_state = None
         reply_to = ((getattr(request, "origin_message_id", 0) or 0)
                     or (getattr(request, "source_message_id", 0) or 0)) or None
-        try:
-            text = self._apply_ui_theme_text(await self._bridge_confirm_text(action_name, action), promote_leading=True)
-            markup = self._theme_buttons([[
-                {"text": self.strings["bridge_confirm_run"], "callback": self._agent_tool_confirm_callback, "args": (token, True)},
-                {"text": self.strings["bridge_confirm_cancel"], "callback": self._agent_tool_confirm_callback, "args": (token, False)},
-            ]])
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        is_bot_pm = bool(
+            isinstance(bot_id, int) and bot_id > 0
+            and where == bot_id
+            and isinstance(owner_id, int) and owner_id > 0
+            and bot is not None
+        )
+
+        async def open_standalone_card(text, markup):
+            nonlocal bot_msg, form
+            if is_bot_pm:
+                if self._rich_enabled() and hasattr(bot, "send_rich_message") and hasattr(self, "_rich_confirm_block"):
+                    rich_md = self._rich_confirm_block({"html": text, "rows": markup})
+                    if rich_md:
+                        try:
+                            from herokutl.tl import types as tl_types
+
+                            sent = await self._rich_send_keeping_emoji(
+                                lambda body: bot.send_rich_message(
+                                    owner_id,
+                                    rich_message=tl_types.InputRichMessageMarkdown(markdown=body),
+                                ),
+                                rich_md,
+                            )
+                            if sent is not None:
+                                bot_msg = sent
+                                return True
+                        except Exception:
+                            logger.debug("bridge: direct bot PM Rich confirm card failed, falling back to HTML", exc_info=True)
+                if hasattr(bot, "send_message") and hasattr(getattr(self, "inline", None), "generate_markup"):
+                    try:
+                        tg_markup = self.inline.generate_markup(markup)
+                        try:
+                            bot_msg = await bot.send_message(owner_id, text, reply_markup=tg_markup)
+                        except Exception as send_exc:
+                            if "EMOJI_INVALID" in str(send_exc).upper() and hasattr(self, "_rich_without_premium_emoji"):
+                                bot_msg = await bot.send_message(owner_id, self._rich_without_premium_emoji(text), reply_markup=tg_markup)
+                            else:
+                                raise
+                        if bot_msg is not None:
+                            return True
+                    except Exception:
+                        logger.debug("bridge: direct bot PM HTML confirm card failed, falling back to inline.form", exc_info=True)
+                        bot_msg = None
             try:
                 form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
                                               force_me=True, reply_to=reply_to)
@@ -183,10 +239,86 @@ class BridgeAskUserMixin:
             if not form and reply_to is not None:
                 form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
                                               force_me=True, reply_to=None)
-            if not form:
-                return False
+            return bool(form)
+
+        try:
+            text = self._apply_ui_theme_text(await self._bridge_confirm_text(action_name, action), promote_leading=True)
+            markup = self._theme_buttons([[
+                {"text": self.strings["bridge_confirm_run"], "data": f"gemini:confirm:{token}:1", "style": "success"},
+                {"text": self.strings["bridge_confirm_cancel"], "data": f"gemini:confirm:{token}:0", "style": "danger"},
+            ]])
+            candidate_live = self._rich_live_state_for(where) if self._rich_enabled() else None
+            if (
+                candidate_live is not None
+                and not candidate_live.get("bot_pm_draft")
+                and not candidate_live.get("confirm")
+            ):
+                live_state = candidate_live
+                live_state["confirm"] = {"token": token, "html": text, "rows": markup}
+                embedded_tokens.add(token)
+                with contextlib.suppress(Exception):
+                    await live_state["_runner"](force=True)
+                if live_state.get("rich_failed") or live_state.get("stopped"):
+                    if (live_state.get("confirm") or {}).get("token") == token:
+                        live_state.pop("confirm", None)
+                    embedded_tokens.discard(token)
+                    live_state = None
+                elif (
+                    where != bot_id
+                    and isinstance(owner_id, int) and owner_id > 0
+                    and bot is not None and hasattr(bot, "send_message")
+                ):
+                    meta = (self._bridge_action_specs().get(action_name) or {}) if hasattr(self, "_bridge_action_specs") else {}
+                    action_label = str(meta.get("name") or action_name)
+                    ping_text = (
+                        f"🛡️ <b>Модель ждёт разрешения</b> (<code>{utils.escape_html(action_label)}</code>) "
+                        "- открой окно ответа модели."
+                    )
+                    remind_at = time.monotonic() + max(0.0, float(self._bridge_confirm_reminder_delay()))
+            if live_state is None:
+                if not await open_standalone_card(text, markup):
+                    return False
+            deadline = time.monotonic() + timeout
             with gnx_eval_worker.owner_wait():
-                return bool(await asyncio.wait_for(future, timeout=timeout))
+                while True:
+                    now = time.monotonic()
+                    left = deadline - now
+                    if left <= 0:
+                        return False
+                    if live_state is not None and form is None and bot_msg is None and live_state.get("rich_failed") and not live_state.get("stopped"):
+                        if (live_state.get("confirm") or {}).get("token") == token:
+                            live_state.pop("confirm", None)
+                        embedded_tokens.discard(token)
+                        live_state = None
+                        remind_at = None
+                        if not await open_standalone_card(text, markup):
+                            return False
+                    if remind_at is not None and ping_msg is None and ping_task is None and live_state is not None and not future.done():
+                        if now >= remind_at:
+                            remind_at = None
+
+                            async def _send_reminder():
+                                nonlocal ping_msg
+                                with contextlib.suppress(Exception):
+                                    ping_msg = await bot.send_message(
+                                        owner_id,
+                                        self._apply_ui_theme_text(ping_text, promote_leading=True),
+                                    )
+
+                            ping_task = asyncio.create_task(_send_reminder())
+                    wait_s = min(2.0, left)
+                    if remind_at is not None and ping_msg is None and ping_task is None and live_state is not None:
+                        wait_s = min(wait_s, max(0.02, remind_at - time.monotonic()))
+                    done, _ = await asyncio.wait({future}, timeout=wait_s)
+                    if done:
+                        if time.monotonic() >= deadline:
+                            return False
+                        return bool(future.result())
+                    if peer_alive is not None and not peer_alive():
+                        return False
+                    task = (session or {}).get("task")
+                    if task is not None and task.done():
+                        return False
         except asyncio.TimeoutError:
             return False
         except Exception:
@@ -194,6 +326,25 @@ class BridgeAskUserMixin:
             return False
         finally:
             self._agent_tool_confirmation_waiters.pop(token, None)
+            embedded_tokens.discard(token)
+            if live_state is not None:
+                if (live_state.get("confirm") or {}).get("token") == token:
+                    live_state.pop("confirm", None)
+                runner = live_state.get("_runner")
+                if callable(runner) and not live_state.get("stopped"):
+                    with contextlib.suppress(Exception):
+                        _spawn(runner(force=True))
+            if ping_task is not None:
+                if not ping_task.done():
+                    ping_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await ping_task
+            for m in (ping_msg, bot_msg):
+                if m is not None and bot is not None and hasattr(bot, "delete_message"):
+                    msg_id = getattr(m, "message_id", None) or getattr(m, "id", None)
+                    if msg_id:
+                        with contextlib.suppress(Exception):
+                            await bot.delete_message(owner_id, msg_id)
             if form:
                 with contextlib.suppress(Exception):
                     await form.delete()
@@ -451,7 +602,7 @@ class BridgeAskUserMixin:
         return True
 
     async def _ask_user_choice_cb(self, call: InlineCall, token: str, idx: int):
-        if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+        if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
             return
         entry = self._ask_user_waiters.get(str(token)) or {}
         options = entry.get("options") or []

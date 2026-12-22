@@ -11,6 +11,7 @@ import sys
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
+from gnx import paths as gnx_paths
 from gnx.providers import orchestrator as gnx_orchestrator
 from gnx.ui import theme_engine as gnx_theme_engine
 from ..base import (
@@ -156,6 +157,7 @@ class GcfgPanelsMixin:
             "vector": {"label": f"Векторная память ({self._hint('gthemes', html=False)})", "type": "bool", "config_key": "vector_memory"},
             "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming"},
             "rich": {"label": "Rich-ответы", "type": "bool", "config_key": "rich_messages"},
+            "botpm": {"label": f"Чат в ЛС бота (бета, без {self._hint('g', html=False)})", "type": "bool", "config_key": "bot_pm_chat"},
             "ai_notes": {"label": "Заметки ИИ", "type": "bool", "config_key": "ai_notes"},
             "inject_notes": {"label": "Подмешивать заметки", "type": "bool", "config_key": "inject_notes"},
             "ai_notes_max": {"label": "Лимит заметок ИИ", "type": "int", "config_key": "ai_notes_max"},
@@ -855,6 +857,7 @@ class GcfgPanelsMixin:
         mem_on = bool(self.config.get("global_memory", False))
         stream_on = bool(self.config.get("streaming", True))
         rich_on = bool(self.config.get("rich_messages", False))
+        bot_pm_on = bool(self.config.get("bot_pm_chat", False))
         notes_on = bool(self.config.get("ai_notes", True))
         inject_notes_on = bool(self.config.get("inject_notes", True))
         notes_max = int(self.config.get("ai_notes_max", 5) or 5)
@@ -898,6 +901,7 @@ class GcfgPanelsMixin:
             f"• Лог агента: <code>{'вкл' if log_on else 'выкл'}</code> · Лог команд: <code>{'вкл' if cmd_on else 'выкл'}</code>",
             f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code> · Стриминг: <code>{'вкл' if stream_on else 'выкл'}</code>",
             f"• Rich-ответы: <code>{'вкл' if rich_on else 'выкл'}</code> (таблицы, формулы, свёрнутый Agent Log)",
+            f"• Чат в ЛС бота (бета, без {self._hint('g')}): <code>{'вкл' if bot_pm_on else 'выкл'}</code> (только владелец)",
             f"• Режим памяти: <code>{utils.escape_html(ram_lbl)}</code>",
             f"• {tr_line}",
         ]
@@ -915,6 +919,7 @@ class GcfgPanelsMixin:
                 f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code>",
                 f"• Стриминг: <code>{'вкл' if stream_on else 'выкл'}</code>",
                 f"• Rich-ответы: <code>{'вкл' if rich_on else 'выкл'}</code> (таблицы, формулы, свёрнутый Agent Log)",
+                f"• Чат в ЛС бота (бета, без {self._hint('g')}): <code>{'вкл' if bot_pm_on else 'выкл'}</code> (только владелец)",
                 f"{self._ui_icon('pc', '💻')} Режим памяти: <code>{utils.escape_html(ram_lbl)}</code>",
                 f"• {tr_line}",
                 "",
@@ -937,6 +942,7 @@ class GcfgPanelsMixin:
                 {"text": f"📋 Лог агента: {'вкл' if log_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("show_agent_log",)},
                 {"text": f"⌨️ Лог команд: {'вкл' if cmd_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("show_agent_commands",)},
                 {"text": f"📰 Rich: {'вкл' if rich_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("rich_messages",)},
+                {"text": f"🤖 ЛС бота (бета): {'вкл' if bot_pm_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("bot_pm_chat",)},
             ],
             [
                 {"text": f"🌍 Общая память: {'вкл' if mem_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("global_memory",)},
@@ -983,8 +989,9 @@ class GcfgPanelsMixin:
                 f"<h4>{self._ui_icon('paint', '🎨')} Вид</h4>",
                 f"<p>Тема - <b>{utils.escape_html(theme_lbl)}</b><br>"
                 f"Rich-ответы - {onoff(rich_on)}<br>"
+                f"Чат в ЛС бота (бета, без {self._hint('g')}) - {onoff(bot_pm_on)}<br>"
                 f"Шапка {self._hint('g')} - {tpl_display} · разделитель - {div_display}</p>",
-                [[b["_gcfg_global_cycle_theme_cb"], b["rich_messages"]]],
+                [[b["_gcfg_global_cycle_theme_cb"], b["rich_messages"], b["bot_pm_chat"]]],
                 f"<h4>{self._ui_icon('stats', '📊')} Логи и вывод</h4>",
                 f"<p>Agent Log - {onoff(log_on)}<br>Лог команд - {onoff(cmd_on)}<br>Стриминг - {onoff(stream_on)}</p>",
                 [[b["show_agent_log"], b["show_agent_commands"], b["streaming"]]],
@@ -1004,6 +1011,9 @@ class GcfgPanelsMixin:
         self.config[cfg_key] = new_val
         if cfg_key == "sliding_window" and new_val:
             self._forget_agy_sessions()
+        if cfg_key == "bot_pm_chat" and hasattr(self, "_sync_bot_pm_commands"):
+            with contextlib.suppress(Exception):
+                await self._sync_bot_pm_commands()
         if cfg_key == "premium_emojis":
             if new_val:
                 self.config["ui_theme"] = "hybrid" if self._is_ascii_layout() else "premium"
@@ -1244,6 +1254,15 @@ class GcfgPanelsMixin:
             ])
         return text, self._theme_buttons(btns)
 
+    def _npm_missing_hint(self, platform: str, *, html: bool = True) -> str:
+        where = self._CLI_PLATFORM_NAMES[platform]
+        tip = "Установи Node.js с npm"
+        if platform == "userland":
+            tip = "Установи Node.js и npm через apt"
+        elif platform == "wsl":
+            tip += " внутри WSL2"
+        return f"{where} - npm не найден. {tip} и снова открой {self._hint('gcfg', html=html)} → CLI."
+
     def _gcfg_cli_provider_view(self, cli_provider: str):
         fields = self._gcfg_cli_fields(cli_provider)
         section_order = ["binary", "gen"]
@@ -1277,6 +1296,11 @@ class GcfgPanelsMixin:
                 if resolved_bin
                 else "Найден: <i>не найден - укажите путь или установите CLI</i>"
             )
+        npm_pkg = self.CLI_BOOTSTRAP_SPECS.get(cli_provider, {}).get("npm_package", "")
+        needs_npm = not resolved_bin and bool(npm_pkg)
+        can_install = needs_npm and bool(gnx_paths.find_npm())
+        if needs_npm and not can_install:
+            lines.append(self._npm_missing_hint(gnx_paths.detect_environment()))
         parts["run"] = lines[n0:]
         model_key = self.CLI_MODEL_KEYS.get(cli_provider, "")
         model_val = str(self.config.get(model_key, "") or "").strip() if model_key else ""
@@ -1358,8 +1382,7 @@ class GcfgPanelsMixin:
             btns.extend(self._cli_auth_buttons("cli", [cli_provider]))
         if resolved_bin and os.path.abspath(path_val or "") != resolved_bin:
             btns.append([{"text": "🔍 Взять найденный", "callback": self._gcfg_cli_detect_cb, "args": (cli_provider,)}])
-        npm_pkg = self.CLI_BOOTSTRAP_SPECS.get(cli_provider, {}).get("npm_package", "")
-        if not resolved_bin and npm_pkg and shutil.which("npm"):
+        if can_install:
             btns.append([{"text": f"📦 Установить ({npm_pkg.split('@latest')[0]})", "callback": self._gcfg_cli_install_cb, "args": (cli_provider,)}])
         for alias, meta in fields.items():
             if meta.get("type") == "choice" and meta.get("config_key"):
@@ -1484,37 +1507,32 @@ class GcfgPanelsMixin:
 
     async def _gcfg_cli_install_cb(self, call: InlineCall, provider: str):
         spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})
-        pkg = spec.get("npm_package", "")
-        npm = shutil.which("npm")
-        if provider not in self.CLI_PROVIDERS or not pkg or not npm:
-            return await call.answer("Установка недоступна (нет npm или пакета).", show_alert=True)
+        pkg = spec.get("npm_package")
+        if provider not in self.CLI_PROVIDERS or not pkg:
+            return await call.answer("Для этого CLI нет установки через npm.", show_alert=True)
+        platform = gnx_paths.detect_environment()
+        npm = gnx_paths.find_npm()
+        if not npm:
+            return await call.answer(self._npm_missing_hint(platform, html=False), show_alert=True)
         with contextlib.suppress(Exception):
             await call.answer(f"Устанавливаю {pkg}…")
         text, btns = self._gcfg_cli_provider_view(provider)
         with contextlib.suppress(Exception):
-            await self._ui_edit(call, text + f"\n\n⏳ <i>npm install -g {utils.escape_html(pkg)}…</i>", reply_markup=btns)
-        ok, detail = False, ""
+            await self._ui_edit(call, text + f"\n\n📦 <i>Устанавливаю {utils.escape_html(pkg)}…</i>", reply_markup=btns)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                npm, "install", "-g", pkg, "--no-audit", "--no-fund",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            found = await self._install_cli_npm(provider, npm, platform)
+        except (OSError, asyncio.TimeoutError, NotImplementedError):
+            found = ""
+        if found:
+            self.config[spec["path_cfg"]] = found
+            notice = "✅ CLI установлен."
+            if self._normalize_provider_name() != provider:
+                notice += " Нажми «Выбрать»."
+        else:
+            notice = (
+                f"⚠️ {self._CLI_PLATFORM_NAMES[platform]} - не удалось установить или найти CLI. "
+                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('gdoctor')}</code>."
             )
-            out, _ = await self._communicate_or_kill(proc, 300)
-            ok = proc.returncode == 0
-            detail = out.decode("utf-8", errors="replace").strip().splitlines()[-1:] if out else []
-            detail = detail[0] if detail else ""
-        except Exception as e:
-            detail = str(e)
-        found = self._get_cli_binary(provider) if ok else ""
-        path_key = spec.get("path_cfg", "")
-        if found and path_key:
-            self.config[path_key] = found
-        notice = (
-            f"✅ Установлено: <code>{utils.escape_html(found)}</code>" if found
-            else f"⚠️ Не удалось установить: <code>{utils.escape_html(detail[:300])}</code>"
-        )
         text, btns = self._gcfg_cli_provider_view(provider)
         await self._ui_edit(call, text + f"\n\n{notice}", reply_markup=btns)
 
@@ -1567,7 +1585,7 @@ class GcfgPanelsMixin:
         if field_alias == "path" and value:
             value = os.path.expanduser(value)
             if not os.path.isfile(value):
-                found = shutil.which(value)
+                found = shutil.which(value, path=gnx_paths.build_cli_path_env())
                 if not found:
                     return await _reject(f"Файл не найден: {value[:120]}")
                 value = found

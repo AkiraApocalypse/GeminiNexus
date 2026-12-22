@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 6)
+__version__ = (1, 2, 0)
 
 # meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -1140,7 +1140,7 @@ class GnxModuleConfig(loader.ModuleConfig):
         "gemini_tools": ("thinking_effort",),
         "images": ("image_auth_method", "image_model_name"),
         "memory_auto": ("max_history_length", "global_memory", "sliding_window", "vector_memory"),
-        "telegram_ui": ("ui_theme", "rich_messages", "premium_emojis"),
+        "telegram_ui": ("ui_theme", "rich_messages", "bot_pm_chat", "premium_emojis"),
         "telegram_bridge": ("bridge_enabled", "bridge_mode"),
         "network": ("timezone",),
     }
@@ -3875,10 +3875,44 @@ class OpenCodeRun:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Mapping
+
+
+def classify_environment(os_name: str, platform: str, env: Mapping[str, str],
+                         proc_version: str = "", userland_marker: bool = False) -> str:
+    if os_name == "nt" or platform == "win32":
+        return "windows"
+    if platform == "darwin":
+        return "macos"
+    release = proc_version.partition("(")[0]
+    if (env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP")
+            or re.search(r"\b(?:microsoft|wsl2?)\b", release, re.I)):
+        return "wsl"
+    if (userland_marker or env.get("USERLAND_PREFIX") or env.get("USERLAND")
+            or env.get("ANDROID_ROOT", "").rstrip("/") == "/system"):
+        return "userland"
+    for key in ("HOME", "PREFIX", "PATH"):
+        for path in env.get(key, "").lower().split(":"):
+            if (path.startswith("/support/") or "tech.ula" in path.split("/")
+                    or ("/userland/" in path and not path.startswith("/home/userland/"))):
+                return "userland"
+    return "linux"
+
+
+def detect_environment() -> str:
+    version, marker = "", False
+    if os.name != "nt" and sys.platform.startswith("linux"):
+        try:
+            with open("/proc/version", encoding="utf-8", errors="replace") as source:
+                version = source.readline(4096)
+        except OSError:
+            pass
+        marker = os.path.isfile("/etc/userland-release") or os.path.isdir("/support")
+    return classify_environment(os.name, sys.platform, os.environ, version, marker)
 
 
 def heroku_root() -> Path:
@@ -4089,23 +4123,30 @@ def custom_mcp_tools_dir() -> Path:
 
 
 def build_cli_path_env(existing_path: str | None = None) -> str:
-    codex_bin_dir = home_dir() / ".local" / "share" / "codexcli" / "codex" / "bin"
+    home = home_dir()
+    codex_bin_dir = home / ".local" / "share" / "codexcli" / "codex" / "bin"
     parts = [
         str(local_bin_dir()),
         str(venv_bin_dir()),
     ]
     if codex_bin_dir.is_dir():
         parts.append(str(codex_bin_dir))
-    parts.extend((existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep))
+    inherited = (existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep)
+    user_bins = [str(home / folder / "bin") for folder in (".opencode", ".bun", ".npm-global")]
+    prefix = os.environ.get("npm_config_prefix") or os.environ.get("NPM_CONFIG_PREFIX")
+    if prefix and os.path.isabs(prefix) and os.pathsep not in prefix:
+        user_bins.append(prefix if os.pathsep == ";" else os.path.join(prefix, "bin"))
     if os.pathsep == ";":
+        parts.extend(inherited)
         if os.environ.get("APPDATA"):
             parts.append(os.path.join(os.environ["APPDATA"], "npm"))
-        home = home_dir()
-        parts.extend(str(home / directory / sub) for directory, sub in (
-            (".opencode", "bin"), (".bun", "bin"), ("scoop", "shims"),
-        ))
+        parts.extend(user_bins)
+        parts.append(str(home / "scoop" / "shims"))
         if os.environ.get("ProgramFiles"):
             parts.append(os.path.join(os.environ["ProgramFiles"], "nodejs"))
+    else:
+        parts.extend(user_bins)
+        parts.extend(inherited)
     out: List[str] = []
     seen = set()
     for chunk in parts:
@@ -4115,6 +4156,17 @@ def build_cli_path_env(existing_path: str | None = None) -> str:
             seen.add(key)
             out.append(entry)
     return os.pathsep.join(out)
+
+
+def find_npm() -> str:
+    search = build_cli_path_env()
+    if os.pathsep == ";":
+        return shutil.which("npm.cmd", path=search) or shutil.which("npm", path=search) or ""
+    npm = shutil.which("npm", path=search) or ""
+    if npm.startswith("/mnt/") and os.path.isfile(npm + ".cmd") and detect_environment() == "wsl":
+        native = [p for p in search.split(":") if not re.match(r"^/mnt/[a-zA-Z]/", p)]
+        return shutil.which("npm", path=":".join(native)) or ""
+    return npm
 
 
 _WHISPER_MODELS = ("ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin")
@@ -6687,6 +6739,23 @@ class BridgeActionsMixin:
                 if value < rule.get("minimum", -math.inf) or value > rule.get("maximum", math.inf):
                     raise BridgeActionError("INVALID_ARGUMENT", f"{key} is outside the supported range")
 
+    @staticmethod
+    def _bridge_call_sender_id(call):
+        uid = getattr(getattr(call, "from_user", None), "id", None)
+        if uid is not None:
+            return uid
+        uid = getattr(call, "sender_id", None)
+        if uid is not None:
+            return uid
+        orig = getattr(call, "original_call", None)
+        uid = getattr(orig, "sender_id", None)
+        if uid is not None:
+            return uid
+        uid = getattr(getattr(orig, "query", None), "user_id", None)
+        if uid is not None:
+            return uid
+        return getattr(getattr(call, "message", None), "sender_id", None)
+
     def _bridge_is_owner(self, user_id) -> bool:
         if user_id is None:
             return False
@@ -8603,7 +8672,14 @@ from ..base import _IPC_PEER_ALIVE, _PictureB64, _spawn, logger
 
 class BridgeAskUserMixin:
     def _bridge_confirm_timeout(self) -> float:
-        return max(30, int(self.config["bridge_confirm_timeout"]))
+        timeout = max(30, int(self.config["bridge_confirm_timeout"]))
+        request = _BRIDGE_REQUEST.get()
+        if str(getattr(request, "provider", "") or "").strip().lower() == "agy":
+            timeout = min(timeout, 180)
+        return float(timeout)
+
+    def _bridge_confirm_reminder_delay(self) -> float:
+        return 30.0
 
     @staticmethod
     def _bridge_preview_value(value):
@@ -8745,19 +8821,68 @@ class BridgeAskUserMixin:
         where = (getattr(request, "origin_chat_id", 0) or 0) or status_entity
         if where is None:
             return False
-        token = uuid.uuid4().hex
+        token = uuid.uuid4().hex[:16]
         future = asyncio.get_running_loop().create_future()
         self._agent_tool_confirmation_waiters[token] = future
+        embedded_tokens = self.__dict__.setdefault("_agent_tool_confirm_embedded", set())
         timeout = self._bridge_confirm_timeout()
+        peer_alive = _IPC_PEER_ALIVE.get()
+        session = (getattr(self, "_request_sessions", None) or {}).get(where) if peer_alive else None
         form = None
+        bot_msg = None
+        ping_msg = None
+        ping_task = None
+        remind_at = None
+        ping_text = ""
+        live_state = None
         reply_to = ((getattr(request, "origin_message_id", 0) or 0)
                     or (getattr(request, "source_message_id", 0) or 0)) or None
-        try:
-            text = self._apply_ui_theme_text(await self._bridge_confirm_text(action_name, action), promote_leading=True)
-            markup = self._theme_buttons([[
-                {"text": self.strings["bridge_confirm_run"], "callback": self._agent_tool_confirm_callback, "args": (token, True)},
-                {"text": self.strings["bridge_confirm_cancel"], "callback": self._agent_tool_confirm_callback, "args": (token, False)},
-            ]])
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        is_bot_pm = bool(
+            isinstance(bot_id, int) and bot_id > 0
+            and where == bot_id
+            and isinstance(owner_id, int) and owner_id > 0
+            and bot is not None
+        )
+
+        async def open_standalone_card(text, markup):
+            nonlocal bot_msg, form
+            if is_bot_pm:
+                if self._rich_enabled() and hasattr(bot, "send_rich_message") and hasattr(self, "_rich_confirm_block"):
+                    rich_md = self._rich_confirm_block({"html": text, "rows": markup})
+                    if rich_md:
+                        try:
+                            from herokutl.tl import types as tl_types
+
+                            sent = await self._rich_send_keeping_emoji(
+                                lambda body: bot.send_rich_message(
+                                    owner_id,
+                                    rich_message=tl_types.InputRichMessageMarkdown(markdown=body),
+                                ),
+                                rich_md,
+                            )
+                            if sent is not None:
+                                bot_msg = sent
+                                return True
+                        except Exception:
+                            logger.debug("bridge: direct bot PM Rich confirm card failed, falling back to HTML", exc_info=True)
+                if hasattr(bot, "send_message") and hasattr(getattr(self, "inline", None), "generate_markup"):
+                    try:
+                        tg_markup = self.inline.generate_markup(markup)
+                        try:
+                            bot_msg = await bot.send_message(owner_id, text, reply_markup=tg_markup)
+                        except Exception as send_exc:
+                            if "EMOJI_INVALID" in str(send_exc).upper() and hasattr(self, "_rich_without_premium_emoji"):
+                                bot_msg = await bot.send_message(owner_id, self._rich_without_premium_emoji(text), reply_markup=tg_markup)
+                            else:
+                                raise
+                        if bot_msg is not None:
+                            return True
+                    except Exception:
+                        logger.debug("bridge: direct bot PM HTML confirm card failed, falling back to inline.form", exc_info=True)
+                        bot_msg = None
             try:
                 form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
                                               force_me=True, reply_to=reply_to)
@@ -8768,10 +8893,86 @@ class BridgeAskUserMixin:
             if not form and reply_to is not None:
                 form = await self.inline.form(text, message=where, reply_markup=markup, ttl=int(timeout) + 60,
                                               force_me=True, reply_to=None)
-            if not form:
-                return False
+            return bool(form)
+
+        try:
+            text = self._apply_ui_theme_text(await self._bridge_confirm_text(action_name, action), promote_leading=True)
+            markup = self._theme_buttons([[
+                {"text": self.strings["bridge_confirm_run"], "data": f"gemini:confirm:{token}:1", "style": "success"},
+                {"text": self.strings["bridge_confirm_cancel"], "data": f"gemini:confirm:{token}:0", "style": "danger"},
+            ]])
+            candidate_live = self._rich_live_state_for(where) if self._rich_enabled() else None
+            if (
+                candidate_live is not None
+                and not candidate_live.get("bot_pm_draft")
+                and not candidate_live.get("confirm")
+            ):
+                live_state = candidate_live
+                live_state["confirm"] = {"token": token, "html": text, "rows": markup}
+                embedded_tokens.add(token)
+                with contextlib.suppress(Exception):
+                    await live_state["_runner"](force=True)
+                if live_state.get("rich_failed") or live_state.get("stopped"):
+                    if (live_state.get("confirm") or {}).get("token") == token:
+                        live_state.pop("confirm", None)
+                    embedded_tokens.discard(token)
+                    live_state = None
+                elif (
+                    where != bot_id
+                    and isinstance(owner_id, int) and owner_id > 0
+                    and bot is not None and hasattr(bot, "send_message")
+                ):
+                    meta = (self._bridge_action_specs().get(action_name) or {}) if hasattr(self, "_bridge_action_specs") else {}
+                    action_label = str(meta.get("name") or action_name)
+                    ping_text = (
+                        f"🛡️ <b>Модель ждёт разрешения</b> (<code>{utils.escape_html(action_label)}</code>) "
+                        "- открой окно ответа модели."
+                    )
+                    remind_at = time.monotonic() + max(0.0, float(self._bridge_confirm_reminder_delay()))
+            if live_state is None:
+                if not await open_standalone_card(text, markup):
+                    return False
+            deadline = time.monotonic() + timeout
             with gnx_eval_worker.owner_wait():
-                return bool(await asyncio.wait_for(future, timeout=timeout))
+                while True:
+                    now = time.monotonic()
+                    left = deadline - now
+                    if left <= 0:
+                        return False
+                    if live_state is not None and form is None and bot_msg is None and live_state.get("rich_failed") and not live_state.get("stopped"):
+                        if (live_state.get("confirm") or {}).get("token") == token:
+                            live_state.pop("confirm", None)
+                        embedded_tokens.discard(token)
+                        live_state = None
+                        remind_at = None
+                        if not await open_standalone_card(text, markup):
+                            return False
+                    if remind_at is not None and ping_msg is None and ping_task is None and live_state is not None and not future.done():
+                        if now >= remind_at:
+                            remind_at = None
+
+                            async def _send_reminder():
+                                nonlocal ping_msg
+                                with contextlib.suppress(Exception):
+                                    ping_msg = await bot.send_message(
+                                        owner_id,
+                                        self._apply_ui_theme_text(ping_text, promote_leading=True),
+                                    )
+
+                            ping_task = asyncio.create_task(_send_reminder())
+                    wait_s = min(2.0, left)
+                    if remind_at is not None and ping_msg is None and ping_task is None and live_state is not None:
+                        wait_s = min(wait_s, max(0.02, remind_at - time.monotonic()))
+                    done, _ = await asyncio.wait({future}, timeout=wait_s)
+                    if done:
+                        if time.monotonic() >= deadline:
+                            return False
+                        return bool(future.result())
+                    if peer_alive is not None and not peer_alive():
+                        return False
+                    task = (session or {}).get("task")
+                    if task is not None and task.done():
+                        return False
         except asyncio.TimeoutError:
             return False
         except Exception:
@@ -8779,6 +8980,25 @@ class BridgeAskUserMixin:
             return False
         finally:
             self._agent_tool_confirmation_waiters.pop(token, None)
+            embedded_tokens.discard(token)
+            if live_state is not None:
+                if (live_state.get("confirm") or {}).get("token") == token:
+                    live_state.pop("confirm", None)
+                runner = live_state.get("_runner")
+                if callable(runner) and not live_state.get("stopped"):
+                    with contextlib.suppress(Exception):
+                        _spawn(runner(force=True))
+            if ping_task is not None:
+                if not ping_task.done():
+                    ping_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await ping_task
+            for m in (ping_msg, bot_msg):
+                if m is not None and bot is not None and hasattr(bot, "delete_message"):
+                    msg_id = getattr(m, "message_id", None) or getattr(m, "id", None)
+                    if msg_id:
+                        with contextlib.suppress(Exception):
+                            await bot.delete_message(owner_id, msg_id)
             if form:
                 with contextlib.suppress(Exception):
                     await form.delete()
@@ -9036,7 +9256,7 @@ class BridgeAskUserMixin:
         return True
 
     async def _ask_user_choice_cb(self, call: InlineCall, token: str, idx: int):
-        if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+        if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
             return
         entry = self._ask_user_waiters.get(str(token)) or {}
         options = entry.get("options") or []
@@ -9608,6 +9828,7 @@ CODEX_TG_SEND_ACTIONS = frozenset(
     {
         "telegram_chat_interact",
         "telegram_send",
+        "telegram_rich_send",
         "telegram_scheduled_send",
         "telegram_message_forward",
         "telegram_message_copy",
@@ -9829,6 +10050,12 @@ CODEX_TG_ACTION_ALIASES = {
     "telegram_python_eval": "telegram_eval",
     "telegram_command_eval": "telegram_eval",
     "tg_send": "telegram_send",
+    "session.reply.attach": "telegram_rich_attach",
+    "telegram_rich_attach": "telegram_rich_attach",
+    "rich_attach": "telegram_rich_attach",
+    "session.message.rich_send": "telegram_rich_send",
+    "telegram_rich_send": "telegram_rich_send",
+    "rich_send": "telegram_rich_send",
     "telegram_schedule_send": "telegram_scheduled_send",
     "telegram_forward": "telegram_message_forward",
     "telegram_copy": "telegram_message_copy",
@@ -9955,6 +10182,8 @@ CODEX_TG_V2_ACTION_GROUPS = {
     ),
     "send": (
         "session.message.send",
+        "session.message.rich_send",
+        "session.reply.attach",
         "session.message.schedule",
         "session.message.forward",
         "session.message.copy",
@@ -10266,6 +10495,8 @@ class BridgeRequest:
     topic_id: int = 0
     origin_chat_id: int = 0
     origin_message_id: int = 0
+    provider: str = ""
+    agy_conv_id: str = ""
 
 
 _BRIDGE_REQUEST = contextvars.ContextVar("gemini_bridge_request", default=None)
@@ -12121,6 +12352,7 @@ class BridgeExecuteMixin:
             "telegram_agent_session_list",
             "telegram_agent_session_use",
             "telegram_agent_thinking_note",
+            "telegram_rich_attach",
             "telegram_skill_list",
             "telegram_skill_create",
             "telegram_skill_get",
@@ -12189,6 +12421,7 @@ class BridgeExecuteMixin:
                 "telegram_chat_interact",
                 "telegram_media_group_send",
                 "telegram_scheduled_send",
+                "telegram_rich_send",
             }:
                 raw_target_alias = self._normalize_codex_bridge_target_alias(
                     str(raw_target or "")
@@ -12267,7 +12500,9 @@ class BridgeExecuteMixin:
         if not payload_data and raw_action_path:
             resolved_file_path = os.path.expanduser(raw_action_path)
             if not os.path.isabs(resolved_file_path):
-                cli_provider = self._normalize_provider_name()
+                req_obj = _BRIDGE_REQUEST.get()
+                req_provider = str(getattr(req_obj, "provider", "") or "").strip() if req_obj is not None else ""
+                cli_provider = self._normalize_provider_name(req_provider) if req_provider else self._normalize_provider_name()
                 workdir = self._resolve_cli_workdir(cli_provider) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
                 cand_path = os.path.join(workdir, resolved_file_path)
                 if os.path.isfile(cand_path):
@@ -12296,7 +12531,9 @@ class BridgeExecuteMixin:
                     continue
                 res_p = os.path.expanduser(p_str)
                 if not os.path.isabs(res_p):
-                    cli_provider = self._normalize_provider_name()
+                    req_obj = _BRIDGE_REQUEST.get()
+                    req_provider = str(getattr(req_obj, "provider", "") or "").strip() if req_obj is not None else ""
+                    cli_provider = self._normalize_provider_name(req_provider) if req_provider else self._normalize_provider_name()
                     workdir = self._resolve_cli_workdir(cli_provider) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
                     cand_p = os.path.join(workdir, res_p)
                     if os.path.isfile(cand_p):
@@ -12308,8 +12545,8 @@ class BridgeExecuteMixin:
                         items.append({"data": await self._bridge_read_server_file(real_p), "filename": os.path.basename(res_p)})
                     except BridgeActionError:
                         raise
-                    except Exception:
-                        pass
+                    except Exception as _err:
+                        logger.warning(f"Failed to read file from paths entry {res_p}: {_err}")
                 else:
                     shown_paths.append(p_str)
             if items:
@@ -13326,6 +13563,7 @@ from gnx.bridge.catalog import (
     BRIDGE_SENSITIVE_BOTS,
     BridgeActionError,
     BridgeResult,
+    _BRIDGE_REQUEST,
 )
 from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _scrub_secrets, _set_secret_source,
                     logger)
@@ -13421,7 +13659,7 @@ class BridgeGuardsMixin:
         return False
 
     @classmethod
-    def _bridge_agy_brain_media(cls, value: str) -> bool:
+    def _bridge_agy_brain_media(cls, value: str, *, allowed_conv_id: str | None = None) -> bool:
         raw = str(value or "").strip()
         if not raw:
             return False
@@ -13433,6 +13671,8 @@ class BridgeGuardsMixin:
                 return False
             parts = norm[at + len(cls._AGY_BRAIN_DIR):].split("/")
             if len(parts) < 2 or any(not part or part.startswith(".") for part in parts):
+                return False
+            if allowed_conv_id is not None and parts[0] != allowed_conv_id:
                 return False
             if len(parts) > 2 and parts[1] != "scratch":
                 return False
@@ -13456,6 +13696,14 @@ class BridgeGuardsMixin:
 
     @classmethod
     def _bridge_secret_file_reason(cls, value: str) -> str:
+        req = _BRIDGE_REQUEST.get()
+        if req is not None and getattr(req, "provider", ""):
+            if req.provider not in {"agy", "antigravity"}:
+                return cls._bridge_secret_reason(value)
+            allowed_cid = str(getattr(req, "agy_conv_id", "") or "").strip()
+            if not allowed_cid:
+                return cls._bridge_secret_reason(value)
+            return "" if cls._bridge_agy_brain_media(value, allowed_conv_id=allowed_cid) else cls._bridge_secret_reason(value)
         return "" if cls._bridge_agy_brain_media(value) else cls._bridge_secret_reason(value)
 
     _TOKEN_FIELD_RE = re.compile(r"^(access_?token|refresh_?token|id_?token|openai_api_key|(anthropic_?)?api_?key)$",
@@ -13582,7 +13830,7 @@ class BridgeGuardsMixin:
                     take(x)
                 return
             if isinstance(v, dict):
-                for key in ("path", "file", "url"):
+                for key in ("path", "file", "url", "src", "filepath", "local_path"):
                     if key in v:
                         take(v[key])
                 return
@@ -13920,6 +14168,22 @@ class BridgeGuardsMixin:
             return clean(result)
         return deep(result)
 
+    _OWN_BOT_LOCAL_ACTIONS = frozenset({
+        "telegram_rich_attach",
+        "telegram_ask_user",
+        "telegram_agent_thinking_note",
+        "telegram_agent_context_clear",
+        "telegram_agent_context_prune",
+        "telegram_agent_session_new",
+        "telegram_agent_session_list",
+        "telegram_agent_session_use",
+        "telegram_skill_list",
+        "telegram_skill_create",
+        "telegram_skill_get",
+        "telegram_skill_delete",
+        "telegram_skill_clear",
+    })
+
     async def _bridge_critical_reason(self, ctx, action_name: str, action: dict) -> str:
         action = action or {}
         reason = BRIDGE_CRITICAL_ACTIONS.get(action_name, "")
@@ -13953,7 +14217,7 @@ class BridgeGuardsMixin:
                     "Refused: this is Heroku's own service channel (database backups with keys, logs) - the bridge "
                     "never reads or writes it. Nothing was done.",
                 )
-            if kind == "own" and (effect != "read" or action_name == "telegram_inline_query"):
+            if kind == "own" and action_name not in self._OWN_BOT_LOCAL_ACTIONS and (effect != "read" or action_name == "telegram_inline_query"):
                 raise BridgeActionError(
                     "OWN_BOT",
                     "Refused: this is the userbot's own inline bot - its buttons and inline commands are the owner's "
@@ -13981,9 +14245,10 @@ class BridgeGuardsMixin:
         return rank.get(level, 3) >= rank.get(thresh, 2)
 
     async def _agent_tool_confirm_callback(self, call: InlineCall, token: str, approved: bool):
-        if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+        if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
             return
-        await self._safe_answer_call(call)
+        await self._safe_answer_call(call, "✅ Разрешено" if approved else "✖️ Отклонено")
+        logger.info("bridge: confirm callback token=%s approved=%s", str(token)[:8], bool(approved))
         future = self._agent_tool_confirmation_waiters.get(str(token))
         if future is None or future.done():
             return
@@ -13993,6 +14258,8 @@ class BridgeGuardsMixin:
             if isinstance(state, dict) and state.get("agent_confirm_token") == token:
                 state.pop("agent_confirm_token", None)
                 state.pop("agent_confirm_action", None)
+        if str(token) in (getattr(self, "_agent_tool_confirm_embedded", None) or ()):
+            return
         text = "<b>Action approved</b>" if approved else "<b>Action cancelled</b>"
         with contextlib.suppress(Exception):
             await self._safe_edit_entity(call, text, reply_markup=None)
@@ -14957,11 +15224,15 @@ class BridgeIpcMixin:
                              "chat_id, @username or 'me' (Saved Messages). Nothing was done.",
                 }
             is_send_action = action_payload.get("action") in (
-                "telegram_send", "session.message.send", "telegram_media_group_send", "telegram_scheduled_send"
+                "telegram_send", "session.message.send", "telegram_media_group_send",
+                "telegram_scheduled_send", "telegram_rich_send", "session.message.rich_send",
             ) or (
                 action_payload.get("action") in ("telegram_chat_interact", "session.chat.interact")
                 and bool(str(action_payload.get("text") or "").strip())
             )
+            if action_payload.get("action") in ("telegram_rich_attach", "session.reply.attach") and mcp_ctx is not None:
+                mcp_ctx.setdefault("rich_attachments", [])
+                action_payload["_mcp_ctx_id"] = ctx_id
 
             if raw_target and self._is_codex_bridge_saved_messages_target(raw_target):
                 action_payload["target"] = "me"
@@ -15013,6 +15284,8 @@ class BridgeIpcMixin:
                     topic_id=int(getattr(orig_req, "topic_id", 0) or 0),
                     origin_chat_id=origin_chat,
                     origin_message_id=origin_msg,
+                    provider=str((mcp_ctx or {}).get("provider") or ""),
+                    agy_conv_id=str((mcp_ctx or {}).get("agy_conv_id") or ""),
                 ))
                 reply_src = int((orig_req.reply_context or {}).get("message_id") or orig_req.source_message_id or 0) or None
             else:
@@ -15025,6 +15298,8 @@ class BridgeIpcMixin:
                     topic_id=0,
                     origin_chat_id=origin_chat,
                     origin_message_id=origin_msg,
+                    provider=str((mcp_ctx or {}).get("provider") or ""),
+                    agy_conv_id=str((mcp_ctx or {}).get("agy_conv_id") or ""),
                 ))
                 reply_src = None
             try:
@@ -15262,7 +15537,7 @@ class BridgeLoopsMixin:
         if impersonation_mode or not self.config["bridge_enabled"]:
             return None
         if call is not None:
-            if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+            if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
                 return None
             reply_ctx = {}
             topic_id_val = 0
@@ -20651,40 +20926,67 @@ class BridgeSearchMixin:
             )
             return matches, False
 
+        resolved_targets = None
         if reply_to_source:
-            message = await self.client.get_messages(
-                current_chat_id, ids=reply_to_source
-            )
-            if not message:
-                return [], True
-            sender = getattr(message, "sender", None)
-            if sender is None:
+            raw_target = str(action.get("target") or "").strip()
+            current_aliases = {
+                "", "current_chat", "this_chat", "here", "chat",
+                "чат", "в чат", "сюда", "этотчат", "текущий", "текущийчат", "здесь", "тут",
+            }
+            target_is_current = raw_target.lower() in current_aliases
+            if not target_is_current:
+                resolved_targets = await self._resolve_codex_message_search_targets(
+                    current_chat_id,
+                    raw_target,
+                    reply_user_ref=reply_user_ref,
+                )
+                try:
+                    cur_key = self._bridge_chat_key(current_chat_id)
+                    target_is_current = bool(resolved_targets) and all(
+                        self._bridge_chat_key(peer) == cur_key for peer in resolved_targets
+                    )
+                except Exception:
+                    target_is_current = bool(resolved_targets) and all(
+                        peer == current_chat_id for peer in resolved_targets
+                    )
+            if target_is_current:
+                message = await self.client.get_messages(
+                    current_chat_id, ids=reply_to_source
+                )
+                if not message:
+                    return [], True
+                sender = getattr(message, "sender", None)
+                if sender is None:
+                    with contextlib.suppress(Exception):
+                        sender = await message.get_sender()
+                peer = current_chat_id
                 with contextlib.suppress(Exception):
-                    sender = await message.get_sender()
-            peer = current_chat_id
-            with contextlib.suppress(Exception):
-                peer = await self.client.get_entity(current_chat_id)
-            return (
-                [
-                    {
-                        "peer": peer,
-                        "message": message,
-                        "sender": sender,
-                        "text": getattr(message, "raw_text", None)
-                        or getattr(message, "message", None)
-                        or "",
-                    }
-                ],
-                True,
-            )
+                    peer = await self.client.get_entity(current_chat_id)
+                return (
+                    [
+                        {
+                            "peer": peer,
+                            "message": message,
+                            "sender": sender,
+                            "text": getattr(message, "raw_text", None)
+                            or getattr(message, "message", None)
+                            or "",
+                        }
+                    ],
+                    True,
+                )
 
         recent_limit = self._resolve_codex_batch_action_scan_limit(
             action, default_limit=default_limit
         )
-        targets = await self._resolve_codex_message_search_targets(
-            current_chat_id,
-            str(action.get("target") or "current_chat"),
-            reply_user_ref=reply_user_ref,
+        targets = (
+            resolved_targets
+            if resolved_targets is not None
+            else await self._resolve_codex_message_search_targets(
+                current_chat_id,
+                str(action.get("target") or "current_chat"),
+                reply_user_ref=reply_user_ref,
+            )
         )
         recent_results = []
         seen = set()
@@ -24626,8 +24928,14 @@ class BridgeTgAgentMixin:
             text = f"<b>Файл загружен:</b> <code>{utils.escape_html(res.get('saved_path',''))}</code> ({res.get('size',0)} байт)"
         else:
             title = res.get("title") or url
-            snippet = res.get("text", "")[:400]
-            text = f"<b>{utils.escape_html(title)}</b>\n\n{utils.escape_html(snippet)}..."
+            raw_text = str(res.get("text") or "")
+            body = raw_text[:6000]
+            truncated = bool(res.get("truncated")) or len(raw_text) > 6000
+            suffix = "..." if truncated else ""
+            text = f"<b>{utils.escape_html(title)}</b>\n\n{utils.escape_html(body)}{suffix}"
+            imgs = [utils.escape_html(str(u)) for u in (res.get("images") or [])[:8] if u]
+            if imgs:
+                text += "\n\n<b>Изображения:</b>\n" + "\n".join(imgs)
         return BridgeResult(text, data=res, effect="read")
 
     async def _tg_act_skill_list(self, ctx) -> BridgeResult:
@@ -27969,6 +28277,8 @@ class BridgeTgPeopleMixin:
     _bundle['gnx.bridge.tg_send'] = (False, r'''
 import re
 import io
+import os
+import uuid
 import asyncio
 import contextlib
 import inspect
@@ -27985,12 +28295,13 @@ from gnx.bridge.catalog import (
     CODEX_TG_CAPTION_SAFE_LIMIT,
     _BRIDGE_EXPECTED_TL_ERRORS,
 )
+from gnx.ui import rich_media_upload as gnx_rich_media_upload
 from ..base import logger
 from gnx.bridge.results import clip_text
 
 
 class BridgeTgSendMixin:
-    async def _tg_act_scheduled_send(self, ctx) -> str:
+    async def _tg_act_scheduled_send(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         user_summary = ctx.user_summary
@@ -28027,7 +28338,10 @@ class BridgeTgSendMixin:
                 }
             ]
         successes = []
+        partial_targets = []
+        done_items = []
         failures = []
+        uncertain = False
         target_goal = max(
             1,
             min(
@@ -28073,35 +28387,75 @@ class BridgeTgSendMixin:
                         schedule=schedule_dt,
                         **kwargs,
                     )
+                    successes.append(send_target)
+                    done_items.append(send_target)
                 else:
-                    await self._send_codex_bridge_text_chunks(
-                        send_target,
-                        text_chunks,
-                        reply_to=reply_to if send_target == target_peer else None,
-                        schedule=schedule_dt,
-                        link_preview=(
-                            bool(action.get("link_preview"))
-                            if action.get("link_preview") is not None
-                            else False
-                        ),
+                    chunk_list = [str(chunk) for chunk in (text_chunks or []) if str(chunk)]
+                    if not chunk_list:
+                        raise RuntimeError(self.strings["codex_tg_action_no_content"])
+                    link_preview = (
+                        bool(action.get("link_preview"))
+                        if action.get("link_preview") is not None
+                        else False
                     )
-                successes.append(send_target)
+                    target_sent = 0
+                    for idx, text_chunk in enumerate(chunk_list):
+                        chunk_parse_mode = (
+                            "html" if self._text_contains_telegram_html(text_chunk) else None
+                        )
+                        try:
+                            await self.client.send_message(
+                                send_target,
+                                text_chunk,
+                                reply_to=reply_to if (send_target == target_peer and idx == 0) else None,
+                                parse_mode=chunk_parse_mode,
+                                link_preview=link_preview,
+                                schedule=schedule_dt,
+                            )
+                            target_sent += 1
+                            done_items.append(
+                                f"{send_target}#msg{idx + 1}" if len(chunk_list) > 1 else send_target
+                            )
+                        except Exception as exc:
+                            is_uncertain = isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError))
+                            if is_uncertain:
+                                uncertain = True
+                                reason = "outcome unknown (timeout/network) - check scheduled messages before retrying"
+                            else:
+                                reason = self._format_codex_bridge_send_error_reason(exc)
+                            if len(chunk_list) > 1:
+                                reason = f"msg {idx + 1}/{len(chunk_list)}: {reason}"
+                            failures.append((send_target, reason))
+                            break
+                    if target_sent == len(chunk_list):
+                        successes.append(send_target)
+                    elif target_sent > 0:
+                        partial_targets.append((send_target, target_sent, len(chunk_list)))
             except Exception as exc:
-                failures.append(
-                    (send_target, self._format_codex_bridge_send_error_reason(exc))
+                if isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError)):
+                    uncertain = True
+                    reason = "outcome unknown (timeout/network) - check scheduled messages before retrying"
+                else:
+                    reason = self._format_codex_bridge_send_error_reason(exc)
+                failures.append((send_target, reason))
+        if not successes and not partial_targets:
+            if uncertain:
+                raise BridgeActionError(
+                    "OUTCOME_UNKNOWN",
+                    "telegram_scheduled_send interrupted - check scheduled messages before retrying",
                 )
-        if not successes:
             reason = failures[0][1] if failures else "schedule failed"
             raise RuntimeError(f"telegram_scheduled_send failed: {reason}")
+        shown_targets = successes + [peer for peer, _sent, _total in partial_targets]
         self._remember_codex_bridge_user(
             current_chat_id,
-            successes[0] if successes else selected_send_peer or target_peer,
+            shown_targets[0] if shown_targets else selected_send_peer or target_peer,
         )
         base_label = "• scheduled"
         if raw_items:
             details = self._build_codex_bridge_multi_send_result(
                 base_label,
-                successes,
+                shown_targets,
                 source_peer=send_source_peer,
                 sent_text=caption or "",
                 filename=self._sanitize_attachment_filename(
@@ -28115,28 +28469,54 @@ class BridgeTgSendMixin:
             details = (
                 self._build_codex_bridge_multi_send_result(
                     base_label,
-                    successes,
+                    shown_targets,
                     source_peer=send_source_peer,
                     sent_text=send_preview_text,
                 )
-                if len(successes) > 1
+                if len(shown_targets) > 1
                 else self._build_codex_bridge_send_result(
                     base_label,
-                    successes[0],
+                    shown_targets[0],
                     source_peer=send_source_peer,
                     sent_text=send_preview_text,
                 )
             )
-            if len(text_chunks) > 1:
+            if len(text_chunks) > 1 and not partial_targets:
                 details = (
                     f"{details}\n• msgs/recipient: <code>{len(text_chunks)}</code>"
                 )
+        if partial_targets:
+            total_sent = sum(sent for _p, sent, _tot in partial_targets) + len(successes) * max(1, len(text_chunks))
+            total_goal = sum(tot for _p, _s, tot in partial_targets) + len(successes) * max(1, len(text_chunks))
+            details = f"{details}\n• Запланировано сообщений: <code>{total_sent}/{total_goal}</code>"
         details = f"{details}\n• Время отправки: <code>{utils.escape_html(schedule_text)}</code>"
         failure_summary = self._build_codex_bridge_send_failures_summary(failures)
         if failure_summary:
             details = f"{details}\n{failure_summary}"
-        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, details),
-                                         done=successes, failures=failures)
+        merged = self._merge_codex_bridge_result(user_summary, details)
+        if uncertain:
+            def _item_label(item):
+                if isinstance(item, (int, str)):
+                    return item
+                with contextlib.suppress(Exception):
+                    return get_peer_id(item)
+                return str(getattr(item, "id", "") or item)[:80]
+
+            return BridgeResult(
+                merged,
+                data={
+                    "done": [_item_label(item) for item in done_items],
+                    "failed": [{"item": _item_label(item), "reason": str(reason or "")[:300]} for item, reason in failures],
+                },
+                ok=False,
+                status="unknown",
+                effect="write",
+                error={
+                    "code": "OUTCOME_UNKNOWN",
+                    "message": "Check scheduled messages before retrying - some requests may already be scheduled",
+                },
+            )
+        return self._bridge_batch_result(merged, done=done_items, failures=failures)
 
     async def _tg_act_chat_interact(self, ctx) -> BridgeResult:
         action = ctx.action or {}
@@ -29805,6 +30185,365 @@ class BridgeTgSendMixin:
             preview = text.replace("\n", " ")[:60]
             lines.append(f"  · {name}: {preview}")
         return "\n".join(lines)
+
+    async def _collect_rich_action_attachments(self, action_name: str, ctx) -> list[dict]:
+        action = getattr(ctx, "action", {}) or {}
+        max_mb = int(self.config.get("bridge_max_file_mb", 25) or 25)
+        max_bytes = max_mb * 1024 * 1024
+        default_kind = str(action.get("kind") or "auto").strip().lower()
+        default_caption = str(action.get("caption") or "").strip()
+        default_credit = str(action.get("credit") or "").strip()
+        default_spoiler = bool(action.get("spoiler"))
+        default_group = str(action.get("group") or "single").strip().lower()
+        if default_group not in {"single", "collage", "slideshow"}:
+            default_group = "single"
+
+        def _safe_name(raw_name: str, fallback: str = "attachment.bin") -> str:
+            if hasattr(self, "_sanitize_attachment_filename"):
+                return self._sanitize_attachment_filename(raw_name, fallback=fallback)
+            return os.path.basename(str(raw_name or fallback)) or fallback
+
+        raw_entries = []
+        if action.get("data_items"):
+            for it in list(action.get("data_items") or []):
+                if isinstance(it, dict) and it.get("data"):
+                    raw_entries.append({
+                        "data": bytes(it["data"]),
+                        "filename": str(it.get("filename") or it.get("name") or "file"),
+                        "kind": str(it.get("kind") or default_kind),
+                        "caption": str(it.get("caption") if it.get("caption") is not None else default_caption),
+                        "credit": str(it.get("credit") if it.get("credit") is not None else default_credit),
+                        "spoiler": bool(it.get("spoiler")) if "spoiler" in it else default_spoiler,
+                        "group": str(it.get("group") or default_group),
+                        "mime_type": str(it.get("mime_type") or ""),
+                    })
+        elif getattr(ctx, "payload_data", None):
+            raw_entries.append({
+                "data": bytes(ctx.payload_data),
+                "filename": str(action.get("filename") or os.path.basename(str(action.get("path") or action.get("file") or "file")) or "file"),
+                "kind": default_kind,
+                "caption": default_caption,
+                "credit": default_credit,
+                "spoiler": default_spoiler,
+                "group": default_group,
+                "mime_type": str(action.get("mime_type") or ""),
+            })
+
+        for spec in list(action.get("attachments") or []):
+            if isinstance(spec, str):
+                spec = {"path": spec}
+            if not isinstance(spec, dict):
+                continue
+            p_raw = str(spec.get("path") or spec.get("file") or spec.get("src") or spec.get("filepath") or spec.get("local_path") or "").strip()
+            data_bytes = b""
+            fname = str(spec.get("filename") or spec.get("name") or "").strip()
+            if p_raw:
+                reason = self._bridge_secret_file_reason(p_raw) if hasattr(self, "_bridge_secret_file_reason") else ""
+                if reason:
+                    raise BridgeActionError(
+                        "SECRET_FILE",
+                        f"Refused: '{reason}' is a secret on the server. Nothing was done.",
+                    )
+                resolved = os.path.expanduser(p_raw)
+                if not os.path.isabs(resolved):
+                    prov = self._normalize_provider_name() if hasattr(self, "_normalize_provider_name") else ""
+                    workdir = self._resolve_cli_workdir(prov) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
+                    cand = os.path.join(workdir, resolved)
+                    if os.path.isfile(cand):
+                        resolved = cand
+                if not await asyncio.to_thread(os.path.isfile, resolved):
+                    raise BridgeActionError("FILE_NOT_FOUND", f"Attachment file not found: {p_raw}")
+                real_p = self._bridge_real_server_file(p_raw, resolved)
+                data_bytes = await self._bridge_read_server_file(real_p)
+                if not fname:
+                    fname = os.path.basename(resolved)
+            elif spec.get("content") is not None:
+                data_bytes = str(spec.get("content")).encode("utf-8")
+                if not fname:
+                    fname = "generated.txt"
+            else:
+                continue
+            raw_entries.append({
+                "data": bytes(data_bytes),
+                "filename": fname or "file",
+                "kind": str(spec.get("kind") or default_kind),
+                "caption": str(spec.get("caption") if spec.get("caption") is not None else default_caption),
+                "credit": str(spec.get("credit") if spec.get("credit") is not None else default_credit),
+                "spoiler": bool(spec.get("spoiler")) if "spoiler" in spec else default_spoiler,
+                "group": str(spec.get("group") or default_group),
+                "mime_type": str(spec.get("mime_type") or ""),
+            })
+
+        if not raw_entries and action.get("content") is not None:
+            raw_content = str(action.get("content"))
+            raw_entries.append({
+                "data": raw_content.encode("utf-8"),
+                "filename": str(action.get("filename") or "generated.txt"),
+                "kind": default_kind,
+                "caption": default_caption,
+                "credit": default_credit,
+                "spoiler": default_spoiler,
+                "group": default_group,
+                "mime_type": str(action.get("mime_type") or ""),
+            })
+
+        if not raw_entries:
+            return []
+        if len(raw_entries) > gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+            raise BridgeActionError(
+                "TOO_MANY_ATTACHMENTS",
+                f"Telegram Rich supports at most {gnx_rich_media_upload.RICH_MAX_ATTACHMENTS} attachments per message.",
+            )
+
+        out = []
+        for entry in raw_entries:
+            data = entry["data"]
+            fname = _safe_name(entry["filename"], fallback="file.bin")
+            if not data:
+                raise BridgeActionError("EMPTY_FILE", f"Attachment '{fname}' is empty.")
+            if len(data) > max_bytes:
+                raise BridgeActionError(
+                    "FILE_TOO_BIG",
+                    f"Attachment '{fname}' is {round(len(data) / (1024 * 1024), 2)} MB, limit is {max_mb} MB.",
+                )
+            if hasattr(self, "_bridge_outgoing_secret_guard"):
+                self._bridge_outgoing_secret_guard(action_name, {"text": fname, "content": data})
+            grp = str(entry.get("group") or "single").strip().lower()
+            if grp not in {"single", "collage", "slideshow"}:
+                grp = "single"
+            kind = gnx_rich_media_upload.detect_rich_media_kind(
+                fname,
+                mime_type=entry.get("mime_type") or "",
+                raw_bytes=data,
+                requested=entry.get("kind") or "auto",
+            )
+            media_id = f"gnx_{uuid.uuid4().hex[:8]}"
+            out.append({
+                "id": media_id,
+                "data": data,
+                "filename": fname,
+                "kind": kind,
+                "mime_type": gnx_rich_media_upload.guess_rich_mime(fname, kind, entry.get("mime_type") or ""),
+                "caption": str(entry.get("caption") or "").strip(),
+                "credit": str(entry.get("credit") or "").strip(),
+                "spoiler": bool(entry.get("spoiler")),
+                "group": grp,
+            })
+        return out
+
+    async def _tg_act_rich_attach(self, ctx) -> BridgeResult:
+        action = getattr(ctx, "action", {}) or {}
+        staged = None
+        ctx_id = str(action.get("_mcp_ctx_id") or "").strip()
+        if ctx_id:
+            mcp_ctx = (getattr(self, "_active_mcp_contexts", None) or {}).get(ctx_id)
+            if isinstance(mcp_ctx, dict):
+                staged = mcp_ctx.setdefault("rich_attachments", [])
+        if staged is None and isinstance(action.get("_rich_attachments"), list):
+            staged = action["_rich_attachments"]
+        if staged is None:
+            chat_id = getattr(ctx, "current_chat_id", None)
+            sess_map = getattr(self, "_request_sessions", None) or {}
+            sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            sess = sess_map.get(sess_key) if sess_key else None
+            if isinstance(sess, dict):
+                staged = sess.setdefault("rich_attachments", [])
+        if staged is None:
+            raise BridgeActionError(
+                "NO_ACTIVE_REPLY",
+                "No active reply session to attach files to. Use telegram_rich_send for a standalone message.",
+            )
+        new_items = await self._collect_rich_action_attachments("telegram_rich_attach", ctx)
+        if not new_items:
+            raise BridgeActionError(
+                "MISSING_ATTACHMENT",
+                "Provide path, paths, attachments, or content + filename to attach to the rich reply.",
+            )
+        if len(staged) + len(new_items) > gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+            raise BridgeActionError(
+                "TOO_MANY_ATTACHMENTS",
+                f"Cannot stage {len(new_items)} more file(s): already {len(staged)}, Telegram Rich limit is {gnx_rich_media_upload.RICH_MAX_ATTACHMENTS}.",
+            )
+        staged.extend(new_items)
+        hints = [gnx_rich_media_upload.format_embed_hint(it) for it in new_items]
+        lines = [
+            f"Staged {len(new_items)} attachment(s) for this Rich reply (total staged: {len(staged)}/{gnx_rich_media_upload.RICH_MAX_ATTACHMENTS}).",
+            "Place these snippets anywhere in your final answer (unreferenced items are appended automatically):",
+            *hints,
+        ]
+        return BridgeResult(
+            "\n".join(lines),
+            ok=True,
+            effect="write",
+            status="success",
+            data={
+                "attached": [
+                    {
+                        "id": it["id"],
+                        "kind": it["kind"],
+                        "filename": it["filename"],
+                        "group": it["group"],
+                        "embed": h,
+                    }
+                    for it, h in zip(new_items, hints)
+                ],
+                "total_staged": len(staged),
+            },
+        )
+
+    @staticmethod
+    def _build_rich_map_tag(map_spec) -> str:
+        if not isinstance(map_spec, dict):
+            return ""
+        try:
+            lat = float(map_spec.get("lat"))
+            lon = float(map_spec.get("long") if map_spec.get("long") is not None else map_spec.get("lon"))
+        except (TypeError, ValueError):
+            raise BridgeActionError("INVALID_MAP", "map requires numeric lat and lon/long.")
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise BridgeActionError("INVALID_MAP", "map lat must be in [-90, 90] and lon in [-180, 180].")
+        attrs = [f'lat="{lat}"', f'long="{lon}"']
+        if map_spec.get("zoom") is not None:
+            try:
+                zoom = int(map_spec["zoom"])
+            except (TypeError, ValueError):
+                raise BridgeActionError("INVALID_MAP", "map zoom must be an integer 0..24.")
+            if not (0 <= zoom <= 24):
+                raise BridgeActionError("INVALID_MAP", "map zoom must be in 0..24.")
+            attrs.append(f'zoom="{zoom}"')
+        w = map_spec.get("width")
+        h = map_spec.get("height")
+        if w is not None and h is not None:
+            try:
+                wi, hi = int(w), int(h)
+            except (TypeError, ValueError):
+                raise BridgeActionError("INVALID_MAP", "map width/height must be positive integers.")
+            if wi <= 0 or hi <= 0 or wi + hi > 10000 or max(wi / hi, hi / wi) > 20:
+                raise BridgeActionError("INVALID_MAP", "map width/height violate Telegram limits (w+h<=10000, ratio<=20).")
+            attrs.extend([f'width="{wi}"', f'height="{hi}"'])
+        tag = f"<tg-map {' '.join(attrs)}/>"
+        cap = str(map_spec.get("caption") or "").strip()
+        if cap:
+            return f"<figure>{tag}<figcaption>{utils.escape_html(cap)}</figcaption></figure>"
+        return tag
+
+    async def _tg_act_rich_send(self, ctx) -> BridgeResult:
+        action = getattr(ctx, "action", {}) or {}
+        target_peer = ctx.target_peer
+        reply_to = ctx.reply_to
+        silent = bool(action.get("silent")) if "silent" in action else None
+        noautolink = bool(action.get("noautolink")) if "noautolink" in action else None
+        rtl = bool(action.get("rtl")) if "rtl" in action else None
+
+        raw_html = action.get("html")
+        raw_md = action.get("markdown")
+        if raw_html is not None and raw_md is not None:
+            raise BridgeActionError("INVALID_ARGS", "Specify either markdown or html, not both.")
+        is_html = raw_html is not None
+        body = str(raw_html if is_html else (raw_md if raw_md is not None else (ctx.text_value or ""))).strip()
+        attachments = await self._collect_rich_action_attachments("telegram_rich_send", ctx)
+        map_tag = self._build_rich_map_tag(action.get("map")) if action.get("map") else ""
+
+        if not body and not attachments and not map_tag:
+            raise BridgeActionError("EMPTY_MESSAGE", "Provide markdown/html/text, attachments, or map for telegram_rich_send.")
+
+        allowed_ids = {a["id"] for a in attachments}
+        body = self._rich_tame_model_buttons(body)
+        body = self._rich_sanitize_model_media(body, allowed_ids=allowed_ids, live=False)
+        extra_blocks = []
+        if map_tag:
+            extra_blocks.append(map_tag)
+        if attachments:
+            att_blocks = gnx_rich_media_upload.render_rich_attachment_blocks(attachments, body)
+            if att_blocks:
+                extra_blocks.append(att_blocks)
+        full_body = "\n\n".join(p for p in [body, *extra_blocks] if p)
+
+        refs = gnx_rich_media_upload.find_referenced_rich_media_ids(full_body)
+        to_upload = [a for a in attachments if a["id"] in refs][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+        sent_rich = False
+        rich_err = ""
+        if hasattr(self.client, "send_rich_message"):
+            try:
+                uploaded_files = []
+                for item in to_upload:
+                    uploaded_files.append(
+                        await gnx_rich_media_upload.upload_rich_attachment(
+                            self.client, target_peer, item, owner_key="userbot"
+                        )
+                    )
+                if is_html:
+                    rich_obj = tg_types.InputRichMessageHTML(
+                        html=full_body,
+                        rtl=rtl,
+                        noautolink=noautolink,
+                        files=uploaded_files or None,
+                    )
+                else:
+                    rich_obj = tg_types.InputRichMessageMarkdown(
+                        markdown=full_body,
+                        rtl=rtl,
+                        noautolink=noautolink,
+                        files=uploaded_files or None,
+                    )
+                await self.client.send_rich_message(
+                    target_peer,
+                    rich_message=rich_obj,
+                    reply_to=reply_to,
+                    silent=silent,
+                )
+                sent_rich = True
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                raise BridgeActionError(
+                    "OUTCOME_UNKNOWN",
+                    f"Rich send timed out or lost connection; message may already be sent: {type(exc).__name__}",
+                )
+            except Exception as exc:
+                rich_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+                logger.info("telegram_rich_send: rich failed, falling back to HTML/files: %s", rich_err)
+
+        if sent_rich:
+            return BridgeResult(
+                f"✓ Sent Rich Message ({'HTML' if is_html else 'Markdown'}) with {len(to_upload)} attachment(s).",
+                ok=True,
+                effect="write",
+                status="success",
+                data={"format": "html" if is_html else "markdown", "attachments": len(to_upload), "fallback": ""},
+            )
+
+        plain_text = body
+        if not is_html and hasattr(self, "_markdown_to_html"):
+            with contextlib.suppress(Exception):
+                plain_text = self._markdown_to_html(body)
+        if map_tag:
+            ms = action.get("map") or {}
+            plain_text = (plain_text + f"\n\nMap: {ms.get('lat')}, {ms.get('long')}").strip()
+        try:
+            if plain_text:
+                chunks = self._split_codex_bridge_outbound_text(plain_text) if hasattr(self, "_split_codex_bridge_outbound_text") else [plain_text]
+                for idx, chunk in enumerate(chunks):
+                    await self.client.send_message(
+                        target_peer,
+                        chunk,
+                        reply_to=reply_to if idx == 0 else None,
+                        parse_mode="html",
+                        silent=silent,
+                    )
+            if attachments and hasattr(self, "_deliver_rich_attachments_fallback"):
+                await self._deliver_rich_attachments_fallback(target_peer, reply_to, attachments)
+        except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            raise BridgeActionError(
+                "OUTCOME_UNKNOWN",
+                f"Fallback send timed out or lost connection; outcome unknown: {type(exc).__name__}",
+            )
+        reason_note = f" (rich refused: {rich_err})" if rich_err else ""
+        return BridgeResult(
+            f"✓ Sent via HTML fallback with {len(attachments)} file(s){reason_note}.",
+            ok=True,
+            effect="write",
+            status="success",
+            data={"format": "html_fallback", "attachments": len(attachments), "fallback": "html", "rich_error": rich_err},
+        )
 ''')
     _bundle['gnx.bridge.tg_stickers'] = (False, r'''
 import re
@@ -30167,6 +30906,8 @@ class TelegramToolsMixin:
         "telegram_script": Agent._tg_act_script,
         "telegram_scheduled_send": Send._tg_act_scheduled_send,
         "telegram_send": Send._tg_act_send,
+        "telegram_rich_attach": Send._tg_act_rich_attach,
+        "telegram_rich_send": Send._tg_act_rich_send,
         "telegram_found_module_send": Send._tg_act_found_module_send,
         "telegram_message_forward": Send._tg_act_message_forward,
         "telegram_message_copy": Send._tg_act_message_copy,
@@ -30311,8 +31052,13 @@ import json
 import urllib.request
 import urllib.parse
 import ssl
+import warnings
 from gnx import net_security as gnx_net_security, safe_fs as gnx_safe_fs
-from ..base import BeautifulSoup, _has_secret_shape, logger
+from ..base import BeautifulSoup, _has_secret_shape, _scrub_secrets, logger
+try:
+    import bs4 as _bs4
+except ImportError:
+    _bs4 = None
 
 
 class BridgeWebMixin:
@@ -30502,11 +31248,28 @@ class BridgeWebMixin:
             data = resp.read()
             ws = workspace or tempfile.gettempdir()
             fname = os.path.basename(urllib.parse.urlsplit(safe_url).path) or "downloaded_file"
-            if not os.path.splitext(fname)[1]:
-                if "image/jpeg" in content_type: fname += ".jpg"
-                elif "image/png" in content_type: fname += ".png"
-                elif "image/webp" in content_type: fname += ".webp"
-            fname = self._sanitize_attachment_filename(fname, fallback="downloaded_file")[:160]
+            fname = self._sanitize_attachment_filename(fname, fallback="downloaded_file")
+            stem, ext = os.path.splitext(fname)
+            _short_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf", ".mp4", ".mov", ".webm", ".mp3", ".m4a", ".ogg", ".wav", ".flac", ".txt", ".json", ".zip"}
+            if not ext or len(ext) > 12 or ext.lower() not in _short_exts:
+                ct_ext = ""
+                if "image/jpeg" in content_type:
+                    ct_ext = ".jpg"
+                elif "image/png" in content_type:
+                    ct_ext = ".png"
+                elif "image/webp" in content_type:
+                    ct_ext = ".webp"
+                elif "image/gif" in content_type:
+                    ct_ext = ".gif"
+                elif "application/pdf" in content_type:
+                    ct_ext = ".pdf"
+                if ct_ext:
+                    stem = fname
+                    ext = ct_ext
+                elif len(ext) > 12:
+                    stem = fname
+                    ext = ""
+            fname = (stem[:max(1, 160 - len(ext))] or "downloaded_file") + ext
             save_path = os.path.join(ws, fname)
             if gnx_safe_fs:
                 gnx_safe_fs.write_bytes(save_path, data, ws)
@@ -30524,31 +31287,62 @@ class BridgeWebMixin:
         raw_bytes = resp.read()
         charset = resp.headers.get_content_charset() or "utf-8"
         text = raw_bytes.decode(charset, errors="replace")
+        mime = content_type.split(";", 1)[0].strip().lower()
+        head = text.lstrip("\ufeff \t\r\n")[:5].lower()
+        is_structured_text = mime != "application/xhtml+xml" and (
+            mime in {
+                "application/json",
+                "text/plain",
+                "application/xml",
+                "text/xml",
+                "application/rss+xml",
+                "application/atom+xml",
+            }
+            or mime.endswith("+json")
+            or mime.endswith("+xml")
+            or (
+                not mime
+                and (head.startswith("{") or head.startswith("[") or head.startswith("<?xml"))
+            )
+        )
         title = ""
         images = []
         body_text = ""
-        if BeautifulSoup:
-            soup = BeautifulSoup(text, "html.parser")
-            title_node = soup.find("title")
-            if title_node:
-                title = title_node.get_text(strip=True)
-            for s in soup(["script", "style", "noscript", "svg", "nav", "footer", "header"]):
-                s.decompose()
-            for img in soup.find_all("img"):
-                src = img.get("src")
-                if src:
-                    if src.startswith("//"): src = f"https:{src}"
-                    elif src.startswith("/"): src = urllib.parse.urljoin(safe_url, src)
-                    if src.startswith("http") and src not in images:
-                        images.append(src)
-            paragraphs = [p.get_text(separator=" ", strip=True) for p in soup.find_all(["p", "h1", "h2", "h3", "li"])]
-            body_text = "\n\n".join(p for p in paragraphs if len(p) > 20)[:10000]
-            if not body_text:
-                body_text = soup.get_text(separator="\n", strip=True)[:10000]
+        if is_structured_text:
+            title = ""
+            images = []
+            full_text = _scrub_secrets(text.lstrip("\ufeff").strip())
+            truncated = len(full_text) > 6000
+            body_text = full_text[:6000]
         else:
-            title_m = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
-            title = title_m.group(1).strip() if title_m else ""
-            body_text = re.sub(r"<[^>]+>", " ", text)[:10000]
+            if BeautifulSoup:
+                xml_warn = getattr(_bs4, "XMLParsedAsHTMLWarning", None)
+                with warnings.catch_warnings():
+                    if xml_warn is not None:
+                        warnings.filterwarnings("ignore", category=xml_warn)
+                    soup = BeautifulSoup(text, "html.parser")
+                title_node = soup.find("title")
+                if title_node:
+                    title = title_node.get_text(strip=True)
+                for s in soup(["script", "style", "noscript", "svg", "nav", "footer", "header"]):
+                    s.decompose()
+                for img in soup.find_all("img"):
+                    src = img.get("src")
+                    if src:
+                        if src.startswith("//"): src = f"https:{src}"
+                        elif src.startswith("/"): src = urllib.parse.urljoin(safe_url, src)
+                        if src.startswith("http") and src not in images and not _has_secret_shape(src):
+                            images.append(src)
+                paragraphs = [p.get_text(separator=" ", strip=True) for p in soup.find_all(["p", "h1", "h2", "h3", "li"])]
+                body_text = "\n\n".join(p for p in paragraphs if len(p) > 20)[:10000]
+                if not body_text:
+                    body_text = soup.get_text(separator="\n", strip=True)[:10000]
+            else:
+                title_m = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+                title = title_m.group(1).strip() if title_m else ""
+                body_text = re.sub(r"<[^>]+>", " ", text)[:10000]
+            body_text = _scrub_secrets(body_text)
+            truncated = len(body_text) > 6000
 
         return {
             "url": safe_url,
@@ -30557,6 +31351,7 @@ class BridgeWebMixin:
             "images": images[:8],
             "content_type": content_type,
             "downloaded": False,
+            "truncated": truncated,
         }
 ''')
     _bundle['gnx.cli.agy'] = (False, r'''
@@ -30838,6 +31633,8 @@ class CliAgyMixin:
         target_model: str,
         keep_conversation: bool = True,
         file_paths=None,
+        rebind_conversation=None,
+        mcp_ctx=None,
     ) -> str:
         pool = getattr(self, "agy_pool", None)
         if pool is None:
@@ -30875,6 +31672,8 @@ class CliAgyMixin:
                 t_start=t_start,
                 file_paths=file_paths,
                 keep_conversation=keep_conversation,
+                rebind_conversation=rebind_conversation,
+                mcp_ctx=mcp_ctx,
             )
             if result_text:
                 return _scrub_secrets(result_text.strip())
@@ -30929,6 +31728,8 @@ class CliAgyMixin:
         t_start: float,
         file_paths=None,
         keep_conversation: bool = True,
+        rebind_conversation=None,
+        mcp_ctx=None,
     ) -> tuple:
         run_cmd, run_env, workdir = await self._agy_sandbox_wrap(cmd, attempt_env, workdir, chat_id, file_paths)
         proc = await asyncio.create_subprocess_exec(
@@ -30991,8 +31792,8 @@ class CliAgyMixin:
                     cid = ev.get("conversation_id") or ev.get("result", {}).get("conversation_id") or ev.get("init", {}).get("conversation_id")
                     if cid:
                         agy_conv_id = cid
-                        if chat_key and keep_conversation and not is_sliding:
-                            self._agy_rebind(chat_key, cid)
+                        if isinstance(mcp_ctx, dict):
+                            mcp_ctx["agy_conv_id"] = cid
                     usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
                     if usage:
                         u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
@@ -31137,6 +31938,16 @@ class CliAgyMixin:
                                 agy_tool_trace.append(item)
                             await _sync_trace()
 
+                    _agy_u = ev.get("usage") if isinstance(ev.get("usage"), dict) else (
+                        (ev.get("step_update") or {}).get("usage") if isinstance((ev.get("step_update") or {}).get("usage"), dict) else None
+                    )
+                    if _agy_u and isinstance(getattr(on_chunk, "state", None), dict):
+                        _ui = int(_agy_u.get("input_tokens") or _agy_u.get("prompt_tokens") or 0)
+                        _uo = int(_agy_u.get("output_tokens") or _agy_u.get("completion_tokens") or 0)
+                        if _ui:
+                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), _ui)
+                        if _uo:
+                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), _uo)
                     delta = ""
                     if ev.get("event") == "step_update":
                         delta = ev.get("step_update", {}).get("text_delta") or ""
@@ -31254,10 +32065,15 @@ class CliAgyMixin:
                 stdout_lines = []
             if killed_after_result:
                 returncode = 0
+        allow_rebind = bool(keep_conversation and not is_sliding) if rebind_conversation is None else bool(rebind_conversation)
+        attempt_ok = bool(result_text) or (returncode == 0 and not agy_error_text and result_seen)
+        if chat_key and agy_conv_id and allow_rebind and attempt_ok:
+            self._agy_rebind(chat_key, agy_conv_id)
         return result_text, stdout_lines, stderr_lines, agy_error_text, returncode
 ''')
     _bundle['gnx.cli.auth'] = (False, r'''
 import re
+import errno
 import os
 import shutil
 import asyncio
@@ -31279,12 +32095,45 @@ class CliAuthMixin:
         return os.path.join(os.path.expanduser("~"), ".local", "share", "gemini-cli")
 
     def _get_local_cli_binary(self, provider: str) -> str:
-        spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})
-        binary = spec.get("binary_name", provider)
-        base = self._get_bootstrap_base_dir()
-        if os.name == "nt":
-            return os.path.join(base, binary, "bin", f"{binary}.cmd")
-        return os.path.join(base, binary, "bin", binary)
+        binary = self.CLI_BOOTSTRAP_SPECS.get(provider, {}).get("binary_name")
+        if not binary:
+            return ""
+        prefix = os.path.join(self._get_bootstrap_base_dir(), binary)
+        windows = os.name == "nt" or os.pathsep == ";"
+        for directory in (os.path.join("node_modules", ".bin"), "bin"):
+            for suffix in ((".cmd", ".exe", "") if windows else ("",)):
+                path = os.path.join(prefix, directory, binary + suffix)
+                if os.path.isfile(path) and (windows or os.access(path, os.X_OK)):
+                    return path
+        return ""
+
+    async def _install_cli_npm(self, provider: str, npm: str, platform: str) -> str:
+        spec = self.CLI_BOOTSTRAP_SPECS[provider]
+        pkg = spec["npm_package"]
+        prefix = os.path.join(self._get_bootstrap_base_dir(), spec["binary_name"])
+        env = {k: v for k, v in os.environ.items() if self._cli_env_allowed(k)}
+        env["PATH"] = gnx_paths.build_cli_path_env()
+        local = platform == "userland" or (platform in ("linux", "wsl") and os.geteuid() != 0)
+        for per_user in ([True] if local else [False, True]):
+            if per_user:
+                os.makedirs(prefix, mode=0o700, exist_ok=True)
+            flags = ("--prefix", prefix) if per_user else ("-g",)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    npm, "install", *flags, pkg, "--no-audit", "--no-fund", env=env,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                out, _ = await self._communicate_or_kill(proc, 300)
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or exc.errno == errno.EROFS:
+                    continue
+                raise
+            if proc.returncode == 0:
+                return self._get_local_cli_binary(provider) if per_user else self._get_cli_binary(provider)
+            if not re.search(rb"eacces|eperm|erofs|read[- ]only|permission denied", out or b"", re.I):
+                break
+        return ""
 
     @staticmethod
     async def _communicate_or_kill(proc, timeout: float):
@@ -31307,29 +32156,19 @@ class CliAuthMixin:
         if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
             return configured
         binary_name = spec.get("binary_name", provider)
-        search = gnx_paths.build_cli_path_env() if os.pathsep == ";" else None
-        system_bin = shutil.which(configured or binary_name, path=search) if search else shutil.which(binary_name)
-        if search and not system_bin and configured and configured != binary_name:
+        search = gnx_paths.build_cli_path_env()
+        system_bin = shutil.which(configured or binary_name, path=search)
+        if not system_bin and configured and configured != binary_name:
             system_bin = shutil.which(binary_name, path=search)
         if system_bin:
             return system_bin
-        if gnx_paths:
-            if provider == "claude_code":
-                dyn = gnx_paths.claude_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-            elif provider == "codex":
-                dyn = gnx_paths.codex_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-            elif provider == "agy":
-                dyn = gnx_paths.agy_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-        local = self._get_local_cli_binary(provider)
-        if os.path.isfile(local):
-            return local
-        return ""
+        fallback = {"claude_code": gnx_paths.claude_bin_path, "codex": gnx_paths.codex_bin_path,
+                    "agy": gnx_paths.agy_bin_path}.get(provider)
+        if fallback:
+            dyn = fallback()
+            if dyn and os.path.isfile(dyn) and os.access(dyn, os.X_OK):
+                return dyn
+        return self._get_local_cli_binary(provider)
 
     def _cli_program(self, provider: str) -> str:
         configured = str(self.config.get(self.CLI_BOOTSTRAP_SPECS[provider]["path_cfg"], "") or "").strip()
@@ -32088,8 +32927,25 @@ class CliClaudeCodexMixin:
                             await self._claude_code_trace_tools(ev, claude_tool_items, trace_sink, on_step)
                         if ev_type == "stream_event":
                             inner = ev.get("event") or {}
-                            if inner.get("type") == "message_start" and streamed_text and not streamed_text.endswith("\n\n"):
-                                streamed_text = streamed_text.rstrip() + "\n\n"
+                            if inner.get("type") == "message_start":
+                                mu = (inner.get("message") or {}).get("usage")
+                                if isinstance(mu, dict) and isinstance(getattr(on_chunk, "state", None), dict):
+                                    u_in = (
+                                        int(mu.get("input_tokens") or 0)
+                                        + int(mu.get("cache_read_input_tokens") or 0)
+                                        + int(mu.get("cache_creation_input_tokens") or 0)
+                                    )
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                if streamed_text and not streamed_text.endswith("\n\n"):
+                                    streamed_text = streamed_text.rstrip() + "\n\n"
+                            elif inner.get("type") == "message_delta":
+                                du = inner.get("usage")
+                                if isinstance(du, dict) and isinstance(getattr(on_chunk, "state", None), dict) and du.get("output_tokens"):
+                                    on_chunk.state["output_tokens"] = max(
+                                        int(on_chunk.state.get("output_tokens") or 0),
+                                        int(du.get("output_tokens") or 0),
+                                    )
                             if inner.get("type") == "content_block_delta":
                                 delta = inner.get("delta") or {}
                                 if delta.get("type") == "text_delta" and delta.get("text"):
@@ -32111,12 +32967,22 @@ class CliClaudeCodexMixin:
                                 u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                         elif ev_type == "result":
                             u = ev.get("usage")
                             if isinstance(u, dict):
                                 u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                             if ev.get("is_error"):
                                 err_from_events = str(ev.get("result") or ev.get("error") or err_from_events)
                             elif ev.get("result"):
@@ -32145,6 +33011,11 @@ class CliClaudeCodexMixin:
                                 u_in = int(u.get("input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                         elif ev_type in {"error", "turn.failed"}:
                             err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                             err_msg = str(ev.get("message") or err_obj.get("message") or "").strip()
@@ -32942,9 +33813,11 @@ class CliRunnerMixin:
         if untrusted:
             yolo = False
             skip_conv = True
+            keep_conversation = False
         orch_worker = self._orch_role() == "worker"
         if orch_worker:
             yolo = False
+            keep_conversation = False
         reasoning_keys = {
             "agy": "agy_reasoning_effort",
             "antigravity": "agy_reasoning_effort",
@@ -32972,7 +33845,8 @@ class CliRunnerMixin:
             if not memory_on:
                 skip_conv = True
                 keep_conversation = False
-            active_conv = force_conv or ("" if (untrusted or is_orch_worker or skip_conv) else self._get_agy_session_id(chat_key))
+            active_conv = force_conv or ("" if (untrusted or is_orch_worker or skip_conv or sliding_on) else self._get_agy_session_id(chat_key))
+            allow_rebind = bool(keep_conversation and not sliding_on and not untrusted and not is_orch_worker)
 
             if active_conv and not force_conv:
                 t_log = str(gnx_paths.antigravity_transcript_file(active_conv)) if gnx_paths else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain", str(active_conv), ".system_generated", "logs", "transcript.jsonl")
@@ -33115,15 +33989,21 @@ class CliRunnerMixin:
         if mcp_ctxs is None:
             mcp_ctxs = {}
             self._active_mcp_contexts = mcp_ctxs
+        _sess_map = getattr(self, "_request_sessions", None) or {}
+        _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+        _sess = _sess_map.get(_sess_key) if _sess_key else None
+        _rich_atts = _sess.setdefault("rich_attachments", []) if isinstance(_sess, dict) else []
         mcp_ctxs[mcp_ctx_id] = {
             "untrusted": untrusted,
             "no_telegram": self._orch_role() == "worker",
             "request": _BRIDGE_REQUEST.get(),
             "chat_id": chat_id,
             "provider": provider,
+            "agy_conv_id": active_conv if is_agy else "",
             "prompt": str(prompt or ""),
             "trace_sink": trace_sink,
             "on_step": on_step,
+            "rich_attachments": _rich_atts,
         }
         self._latest_mcp_context_id = mcp_ctx_id
         self._active_cli_chat_id = chat_id
@@ -33148,6 +34028,8 @@ class CliRunnerMixin:
                     target_model=target_model,
                     keep_conversation=keep_conversation,
                     file_paths=file_paths,
+                    rebind_conversation=allow_rebind,
+                    mcp_ctx=mcp_ctxs[mcp_ctx_id],
                 )
             if is_agy:
                 _t_start = time.time()
@@ -33203,6 +34085,8 @@ class CliRunnerMixin:
                         t_start=_t_start,
                         file_paths=file_paths,
                         keep_conversation=keep_conversation,
+                        rebind_conversation=allow_rebind,
+                        mcp_ctx=mcp_ctxs[mcp_ctx_id],
                     )
 
                     if result_text:
@@ -33712,7 +34596,7 @@ class CommandsAutoMixin:
         'from herokutl.tl.types import Message\n'
         'from pathlib import Path\n'
         'from gnx import net_egress as gnx_net_egress, paths as gnx_paths\n'
-        'from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait\n'
+        'from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, logger\n'
         '\n'
         '\n'
         'class CommandsChatMixin:\n'
@@ -33807,6 +34691,7 @@ class CommandsAutoMixin:
         '        reply_to_target = reply.id if reply else getattr(message, "reply_to_msg_id", None)\n'
         '        status_msg = None\n'
         '        status_task = None\n'
+        '        bot_pm_draft = (not warnings) and self._is_owner_bot_pm_draft(utils.get_chat_id(message), message)\n'
         '        if warnings:\n'
         '            status_msg = await self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)\n'
         '            if status_msg:\n'
@@ -33815,7 +34700,7 @@ class CommandsAutoMixin:
         '                    await status_msg.edit(self._normalize_tg_emoji(f"{initial_text}\\n\\n{warning_text}"))\n'
         '                except MessageTooLongError:\n'
         '                    await message.reply(warning_text)\n'
-        '        else:\n'
+        '        elif not bot_pm_draft:\n'
         '            status_task = asyncio.create_task(\n'
         '                self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)\n'
         '            )\n'
@@ -33829,6 +34714,209 @@ class CommandsAutoMixin:
         '            display_prompt=clean_args or None,\n'
         '            force_full_memory=force_full_memory,\n'
         '            memory_slice=memory_slice,\n'
+        '            bot_pm_draft=bot_pm_draft,\n'
+        '        )\n'
+        '\n'
+        '    def _bot_pm_command_prefixes(self, owner_id=None) -> list[str]:\n'
+        '        prefixes = set()\n'
+        '        if hasattr(self, "_bridge_command_prefixes"):\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                prefixes.update(str(p) for p in (self._bridge_command_prefixes() or ()))\n'
+        '        get_pref = getattr(self, "get_prefix", None)\n'
+        '        if callable(get_pref):\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                if owner_id is not None:\n'
+        '                    prefixes.add(str(get_pref(owner_id) or ""))\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                prefixes.add(str(get_pref() or ""))\n'
+        '        db = getattr(self, "db", None)\n'
+        '        if db is not None:\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                prefixes.update(str(p) for p in utils.user_prefixes(db, "heroku.main", owner_id, owner_id))\n'
+        '        return sorted((p for p in prefixes if p), key=len, reverse=True) or ["."]\n'
+        '\n'
+        '    def _bot_pm_is_command(self, text: str, owner_id=None) -> bool:\n'
+        '        raw = str(text or "").lstrip()\n'
+        '        if not raw:\n'
+        '            return False\n'
+        '        if raw.startswith("/"):\n'
+        '            return True\n'
+        '        if hasattr(self, "_bridge_text_is_command"):\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                if self._bridge_text_is_command(raw):\n'
+        '                    return True\n'
+        '        prefixes = self._bot_pm_command_prefixes(owner_id)\n'
+        '        for p in prefixes:\n'
+        '            if not raw.startswith(p) or len(raw) <= len(p):\n'
+        '                continue\n'
+        '            rest = raw[len(p):]\n'
+        '            if p == "." and rest.startswith("."):\n'
+        '                continue\n'
+        '            if not rest[0].isspace():\n'
+        '                return True\n'
+        '            if len(p) == 1 and not p.isalnum():\n'
+        '                first_tok = rest.lstrip().split(maxsplit=1)[0].split("@", 1)[0]\n'
+        '                if not first_tok:\n'
+        '                    continue\n'
+        '                if getattr(self, "allmodules", None) is not None and hasattr(self, "_bridge_command_exists"):\n'
+        '                    if self._bridge_command_exists(first_tok):\n'
+        '                        return True\n'
+        '                if p == "," and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", first_tok):\n'
+        '                    return True\n'
+        '        if (\n'
+        '            getattr(self, "allmodules", None) is not None\n'
+        '            and hasattr(self, "_bridge_command_exists")\n'
+        '            and raw.startswith(".")\n'
+        '            and not raw.startswith("..")\n'
+        '            and len(raw) > 1\n'
+        '            and not raw[1].isspace()\n'
+        '        ):\n'
+        '            tok = raw[1:].split(maxsplit=1)[0].split("@", 1)[0]\n'
+        '            if tok and self._bridge_command_exists(tok):\n'
+        '                return True\n'
+        '        return False\n'
+        '\n'
+        '    _BOT_PM_STOP_CMD = "stop"\n'
+        '    _BOT_PM_STOP_DESC = "Остановить активный запрос ИИ"\n'
+        '\n'
+        '    async def _sync_bot_pm_commands(self) -> bool:\n'
+        '        from herokutl.tl import types as tl_types\n'
+        '        from herokutl.tl.functions import bots as tl_bots\n'
+        '\n'
+        '        bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)\n'
+        '        if bot_client is None or not hasattr(self, "_rich_bot_upload_peer"):\n'
+        '            return False\n'
+        '        try:\n'
+        '            owner_peer = await self._rich_bot_upload_peer(bot_client)\n'
+        '            if owner_peer is None or isinstance(owner_peer, tl_types.InputPeerEmpty):\n'
+        '                return False\n'
+        '            scope = tl_types.BotCommandScopePeer(peer=owner_peer)\n'
+        '            try:\n'
+        '                existing = list(await bot_client(tl_bots.GetBotCommandsRequest(scope=scope, lang_code="")) or [])\n'
+        '            except Exception:\n'
+        '                existing = []\n'
+        '            enabled = bool(self.config.get("bot_pm_chat", False))\n'
+        '            if enabled:\n'
+        '                if any(str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD for c in existing):\n'
+        '                    return True\n'
+        '                base = existing\n'
+        '                if not base:\n'
+        '                    try:\n'
+        '                        base = list(await bot_client(tl_bots.GetBotCommandsRequest(\n'
+        '                            scope=tl_types.BotCommandScopeDefault(), lang_code="",\n'
+        '                        )) or [])\n'
+        '                    except Exception:\n'
+        '                        base = []\n'
+        '                if any(str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD for c in base):\n'
+        '                    return True\n'
+        '                updated = [*base, tl_types.BotCommand(command=self._BOT_PM_STOP_CMD, description=self._BOT_PM_STOP_DESC)]\n'
+        '                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=updated))\n'
+        '                return True\n'
+        '            remaining = [\n'
+        '                c for c in existing\n'
+        '                if not (\n'
+        '                    str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD\n'
+        '                    and str(getattr(c, "description", "") or "") == self._BOT_PM_STOP_DESC\n'
+        '                )\n'
+        '            ]\n'
+        '            if len(remaining) == len(existing):\n'
+        '                return True\n'
+        '            if remaining:\n'
+        '                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=remaining))\n'
+        '            elif hasattr(tl_bots, "ResetBotCommandsRequest"):\n'
+        '                await bot_client(tl_bots.ResetBotCommandsRequest(scope=scope, lang_code=""))\n'
+        '            else:\n'
+        '                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=[]))\n'
+        '            return True\n'
+        '        except Exception as exc:\n'
+        '            logger.debug("bot_pm_chat: failed to sync /stop bot command: %s", exc)\n'
+        '            return False\n'
+        '\n'
+        '    async def _handle_bot_pm_gstop(self, text: str, bot_id: int) -> bool:\n'
+        '        parts = str(text or "").strip().split(maxsplit=1)\n'
+        '        if not parts:\n'
+        '            return False\n'
+        '        cmd_raw = parts[0].split("@", 1)\n'
+        '        cmd = cmd_raw[0].lower()\n'
+        '        target_bot = cmd_raw[1].lower() if len(cmd_raw) > 1 else ""\n'
+        '        if cmd not in {"/gstop", "/гстоп", "/stop", "/стоп"}:\n'
+        '            return False\n'
+        '        bot_username = str(getattr(getattr(self, "inline", None), "bot_username", "") or "").lstrip("@").lower()\n'
+        '        if target_bot and bot_username and target_bot != bot_username:\n'
+        '            return False\n'
+        '        if cmd in {"/stop", "/стоп"} and not self.config.get("bot_pm_chat", False):\n'
+        '            reg = self._stop_registry() if hasattr(self, "_stop_registry") else {}\n'
+        '            has_active = any(self._chat_ids_match(e.get("chat_id"), bot_id) for e in reg.values())\n'
+        '            if not has_active:\n'
+        '                return False\n'
+        '        arg = parts[1].strip().lower() if len(parts) > 1 else ""\n'
+        '        stop_all = arg in {"all", "все", "всё"}\n'
+        '        lines, others = await self._stop_matching_sessions(chat_ids={bot_id}, stop_all=stop_all)\n'
+        '        if not lines:\n'
+        '            html_text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"\n'
+        '            if others:\n'
+        '                html_text += f"\\n<i>В других чатах: {others}</i> - <code>/gstop all</code>"\n'
+        '        else:\n'
+        '            head = "🛑 <b>Остановлено</b>" if len(lines) == 1 else f"🛑 <b>Остановлено: {len(lines)}</b>"\n'
+        '            html_text = head + "\\n<blockquote>" + "\\n".join(lines) + "</blockquote>"\n'
+        '        rich_md = self._rich_blocks_from_tg_html(html_text) if hasattr(self, "_rich_blocks_from_tg_html") else None\n'
+        '        if hasattr(self, "_send_bot_pm_notice"):\n'
+        '            await self._send_bot_pm_notice(html_text, rich_markdown=rich_md)\n'
+        '        return True\n'
+        '\n'
+        '    async def bot_watcher(self, message):\n'
+        '        owner_id = getattr(self, "tg_id", None)\n'
+        '        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)\n'
+        '        if not (isinstance(owner_id, int) and owner_id > 0 and isinstance(bot_id, int) and bot_id > 0):\n'
+        '            return\n'
+        '        sender_id = getattr(getattr(message, "from_user", None), "id", None) or getattr(message, "sender_id", None)\n'
+        '        if sender_id != owner_id:\n'
+        '            return\n'
+        '        raw_msg = getattr(message, "_message", None)\n'
+        '        if raw_msg is None or getattr(raw_msg, "out", False):\n'
+        '            return\n'
+        '        if getattr(raw_msg, "via_bot_id", None) or getattr(message, "via_bot_id", None):\n'
+        '            return\n'
+        '        text = str(getattr(message, "text", "") or getattr(raw_msg, "raw_text", "") or "").strip()\n'
+        '        if text.startswith("/") and await self._handle_bot_pm_gstop(text, bot_id):\n'
+        '            return\n'
+        '        if not self.config.get("bot_pm_chat", False):\n'
+        '            return\n'
+        '        if self._bot_pm_is_command(text, owner_id=owner_id):\n'
+        '            return\n'
+        '        has_media = bool(getattr(raw_msg, "media", None) or getattr(raw_msg, "sticker", None) or self._rich_has_media(raw_msg))\n'
+        '        if not text and not has_media:\n'
+        '            return\n'
+        '        if not self._has_any_model_access():\n'
+        '            return\n'
+        '        bot = getattr(getattr(self, "inline", None), "bot", None)\n'
+        '        bot_client = getattr(bot, "client", None)\n'
+        '        reply = None\n'
+        '        if hasattr(raw_msg, "get_reply_message"):\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                reply = await raw_msg.get_reply_message()\n'
+        '        reply_text = str(getattr(reply, "text", "") or "") if reply is not None else ""\n'
+        '        use_url_context = bool(re.search(r"https?://\\S+", f"{text} {reply_text}"))\n'
+        '        parts, warnings = await self._prepare_parts(raw_msg, custom_text=text, reply_obj=reply, media_client=bot_client)\n'
+        '        if not parts:\n'
+        '            return\n'
+        '        bot_pm_draft = (not warnings) and self._is_owner_bot_pm_draft(bot_id, raw_msg)\n'
+        '        status_msg = None\n'
+        '        if not bot_pm_draft and bot is not None and hasattr(bot, "send_message"):\n'
+        '            initial_text = self._normalize_tg_emoji(self.strings["processing"])\n'
+        '            if warnings:\n'
+        '                initial_text += "\\n" + "\\n".join(warnings)\n'
+        '            with contextlib.suppress(Exception):\n'
+        '                status_msg = await bot.send_message(owner_id, initial_text)\n'
+        '        await self._send_to_gemini(\n'
+        '            message=raw_msg,\n'
+        '            parts=parts,\n'
+        '            status_msg=status_msg,\n'
+        '            status_task=None,\n'
+        '            chat_id_override=bot_id,\n'
+        '            use_url_context=use_url_context,\n'
+        '            display_prompt=text or None,\n'
+        '            bot_pm_draft=bot_pm_draft,\n'
         '        )\n'
         '\n'
         '\n'
@@ -35741,7 +36829,7 @@ class CommandsMcpMixin:
     async def _gmcp_callback_dispatch(self, call: InlineCall, action: str, parts: list):
         if action == "gmcp_close":
             return await self._gmcp_close_cb(call)
-        from_user_id = getattr(getattr(call, "from_user", None), "id", None)
+        from_user_id = self._bridge_call_sender_id(call)
         if from_user_id is not None and not self._bridge_is_owner(from_user_id):
             return await call.answer("🔒 Только владелец может управлять MCP-тулами", show_alert=True)
 
@@ -36900,7 +37988,7 @@ class CommandsMemoryToolsMixin:
     _COMPACT_KEEP_PAIRS = 4
 
     def _compact_button_rows(self, chat_id) -> list:
-        if not self.config.get("rich_messages") or self.config.get("sliding_window"):
+        if self.config.get("sliding_window"):
             return []
         if not self._is_memory_enabled(str(chat_id)):
             return []
@@ -36912,7 +38000,7 @@ class CommandsMemoryToolsMixin:
         return [[{"text": label, "data": f"gemini:compact:{chat_id}{scope}"}]]
 
     def _window_button_rows(self, chat_id, base_message_id, window_used: int = None) -> list:
-        if not self.config.get("rich_messages") or not self.config.get("sliding_window"):
+        if not self.config.get("sliding_window"):
             return []
         if not self._is_memory_enabled(str(chat_id)):
             return []
@@ -38799,7 +39887,7 @@ class CommandsStopAnswerMixin:
                 break
             await asyncio.sleep(0.05)
 
-    async def _terminate_request_session(self, session: dict, cid=None):
+    async def _terminate_request_session(self, session: dict, cid=None, *, notify_bot_pm: bool = False):
         if not session:
             return
         ev = session.get("cancel_event")
@@ -38824,6 +39912,12 @@ class CommandsStopAnswerMixin:
 
         await self._freeze_live_states(session.get("live_states"))
         stop_text = self._stop_status_text(session)
+        if session.get("bot_pm_draft"):
+            if notify_bot_pm and hasattr(self, "_send_bot_pm_notice"):
+                rich_md = self._rich_blocks_from_tg_html(stop_text) if hasattr(self, "_rich_blocks_from_tg_html") else None
+                await self._send_bot_pm_notice(stop_text, rich_markdown=rich_md)
+            elif hasattr(self, "_clear_rich_draft"):
+                await self._clear_rich_draft()
         if not await self._stop_edit_status(session.get("status_msg"), stop_text):
             async def _retry_notice(st_msg=session.get("status_msg")):
                 await asyncio.sleep(2.0)
@@ -39094,29 +40188,36 @@ class CommandsStopAnswerMixin:
             return
         await self._gans_delete_command(message)
 
-    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
-    async def gstop(self, message: Message):
-        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
-        args = utils.get_args_raw(message).strip().lower()
+    async def _stop_matching_sessions(self, *, chat_ids=None, stop_all: bool = False) -> tuple[list[str], int]:
         reg = self._stop_registry()
-        if args in ("all", "все", "всё"):
+        if stop_all:
             targets = list(reg.values())
         else:
-            chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}
-            targets = [e for e in reg.values() if any(self._chat_ids_match(e.get("chat_id"), c) for c in chat_ids)]
+            cids = set(chat_ids or ())
+            targets = [e for e in reg.values() if any(self._chat_ids_match(e.get("chat_id"), c) for c in cids)]
         if not targets:
-            others = len(reg)
-            text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"
-            if others:
-                text += f"\n<i>В других чатах: {others}</i> - <code>.gstop all</code>"
-            return await self._ui_answer(message, text)
+            return [], len(reg)
         lines = []
         for entry in targets:
             elapsed = self._fmt_elapsed(time.time() - float(entry.get("start_time") or time.time()))
             lines.append(f"• {utils.escape_html(str(entry.get('label') or 'Запрос'))} · {elapsed}")
             chat_key = self._match_session_key(entry.get("chat_id"))
-            await self._terminate_request_session(entry, chat_key)
-        head = "🛑 <b>Остановлено</b>" if len(targets) == 1 else f"🛑 <b>Остановлено: {len(targets)}</b>"
+            await self._terminate_request_session(entry, chat_key, notify_bot_pm=False)
+        return lines, len(reg)
+
+    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
+    async def gstop(self, message: Message):
+        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
+        args = utils.get_args_raw(message).strip().lower()
+        stop_all = args in ("all", "все", "всё")
+        chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}
+        lines, others = await self._stop_matching_sessions(chat_ids=chat_ids, stop_all=stop_all)
+        if not lines:
+            text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"
+            if others:
+                text += f"\n<i>В других чатах: {others}</i> - <code>.gstop all</code>"
+            return await self._ui_answer(message, text)
+        head = "🛑 <b>Остановлено</b>" if len(lines) == 1 else f"🛑 <b>Остановлено: {len(lines)}</b>"
         await self._ui_answer(message, head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>")
 ''')
     _bundle['gnx.commands.subscriptions'] = (False, r'''
@@ -40596,23 +41697,28 @@ class MediaPrepareMixin:
             sorted(self.memory_disabled_chats),
         )
 
-    async def _prepare_parts(self, message: Message, custom_text: str=None, reply_obj=None):
+    async def _prepare_parts(self, message: Message, custom_text: str=None, reply_obj=None, *, media_client=None):
+        dl_client = media_client or getattr(self, "client", None)
         final_parts, warnings=[], []
         prompt_text_chunks=[]
         user_args=custom_text if custom_text is not None else utils.get_args_raw(message)
         reply = reply_obj if reply_obj is not None else await message.get_reply_message()
         if types is None:
             text = user_args or ""
-            if reply and (getattr(reply, "message", None) or getattr(reply, "text", None)):
-                reply_txt = getattr(reply, "message", None) or getattr(reply, "text", "")
-                text = f"[Сообщение-реплай msg_id={reply.id}]: {reply_txt}\n\n[Текущее сообщение msg_id={message.id}]: {text}"
+            if reply:
+                reply_txt = getattr(reply, "message", None) or getattr(reply, "text", "") or self._rich_plain_text(reply)
+                if not reply_txt and (getattr(reply, "media", None) or getattr(reply, "sticker", None) or self._rich_has_media(reply)):
+                    reply_txt = "[Медиа/Стикер]"
+                if reply_txt:
+                    text = f"[Сообщение-реплай msg_id={reply.id}]: {reply_txt}\n\n[Текущее сообщение msg_id={message.id}]: {text}"
             return [text.strip() or " "], warnings
         if reply:
             try:
                 reply_sender = await reply.get_sender()
                 reply_author_name = get_display_name(reply_sender) if reply_sender else "Unknown"
                 reply_raw_text = getattr(reply, "text", "") or getattr(reply, "message", "") or ""
-                reply_body = self._text_with_custom_emoji_hints(reply, reply_raw_text) if reply_raw_text else ("[Медиа/Стикер]" if (reply.media or reply.sticker) else "")
+                has_media = bool(reply.media or reply.sticker or self._rich_has_media(reply))
+                reply_body = self._text_with_custom_emoji_hints(reply, reply_raw_text) if reply_raw_text else ("[Медиа/Стикер]" if has_media else "")
                 if reply_body:
                     prompt_text_chunks.append(
                         f"[Сообщение-реплай msg_id={reply.id}] {reply_author_name}: {reply_body}"
@@ -40652,7 +41758,7 @@ class MediaPrepareMixin:
         media_messages = []
         async def _fetch_album(m_source):
             try:
-                msgs = await self.client.get_messages(m_source.chat_id, limit=10, min_id=m_source.id - 10, max_id=m_source.id + 10)
+                msgs = await dl_client.get_messages(m_source.chat_id, limit=10, min_id=m_source.id - 10, max_id=m_source.id + 10)
                 msgs = [m for m in msgs if getattr(m, "grouped_id", None) == m_source.grouped_id and (m.media or m.sticker)]
                 if not any(m.id == m_source.id for m in msgs):
                     msgs.append(m_source)
@@ -40676,7 +41782,7 @@ class MediaPrepareMixin:
         has_media = bool(media_messages)
         async def get_bytes(m_obj):
             bio = io.BytesIO()
-            await self.client.download_media(m_obj, bio)
+            await dl_client.download_media(m_obj, bio)
             return bio.getvalue()
 
         processed_ids = set()
@@ -42164,6 +43270,15 @@ class MemoryNotesSkillsMixin:
             skills_lines = "\n".join(f"{i+1}. {s['name']} - {s.get('description', '')}" for i, s in enumerate(skills))
             skills_block = f"\n\n[SKILLS ({AI_SKILLS_FILE}) - применяй по контексту; полный текст через session.skill.get]:\n{skills_lines}"
             sys_instruct = (sys_instruct + skills_block) if sys_instruct else skills_block.strip()
+
+        if hasattr(self, "_rich_enabled") and self._rich_enabled() and "[RICH_FORMAT]" not in sys_instruct:
+            rich_guide = (
+                "\n\n[RICH_FORMAT]: Ответ рендерится в Telegram Rich (Markdown + LaTeX $...$/$$...$$, таблицы, "
+                "чеклисты - [x], сноски [^1], <tg-time unix=\"...\" format=\"r\">). "
+                "Для вложения файлов/фото/видео/аудио/коллажей прямо в ответ вызывай telegram_rich_attach; "
+                "для отдельного Rich-поста с картой <tg-map> - telegram_rich_send."
+            )
+            sys_instruct = (sys_instruct + rich_guide) if sys_instruct else rich_guide.strip()
 
         return self._with_secrets_directive(sys_instruct)
 
@@ -45258,33 +46373,55 @@ class NexusCliSubsPool:
         if not (self.get_claude_renewal() and chosen and chosen.id == acc.id
                 and acc.enabled and acc.logged_in and acc.auth_kind == "oauth"):
             return False, "выбор изменился, токен не трогаю"
-        proc = await asyncio.create_subprocess_exec(
-            claude_bin, "auth", "status", "--json",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=self._cli_env(acc, proxy),
-            cwd=self.home_dir if acc.server_linked else acc.profile_dir,
-        )
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-        left = self.claude_token_left(acc)
-        if left is not None and left > self._RENEW_MARGIN:
-            if acc.server_linked:
-                self.sync_server_claude()
-            return True, "токен обновлён"
-        oauth = self._claude_oauth(acc)
-        if oauth is not None and not oauth.get("refreshToken"):
-            reg = self._load_registry()
-            info = reg["claude"]["accounts"].get(acc.id)
-            if isinstance(info, dict):
-                info["logged_in"] = False
-                info["last_error"] = "вход отклонён сервером"
-                self._save_registry(reg)
-            return False, "вход отклонён - войдите в claude заново"
+
+        env = self._cli_env(acc, proxy)
+        cwd = self.home_dir if acc.server_linked else acc.profile_dir
+
+        async def _run(argv: List[str]) -> Optional[int]:
+            proc = await asyncio.create_subprocess_exec(
+                claude_bin, *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
+            )
+            try:
+                _out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                return proc.returncode
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return None
+
+        def _check_result() -> Optional[Tuple[bool, str]]:
+            left = self.claude_token_left(acc)
+            if left is not None and left > self._RENEW_MARGIN:
+                if acc.server_linked:
+                    self.sync_server_claude()
+                return True, "токен обновлён"
+            oauth = self._claude_oauth(acc)
+            if oauth is not None and not oauth.get("refreshToken"):
+                reg = self._load_registry()
+                info = reg["claude"]["accounts"].get(acc.id)
+                if isinstance(info, dict):
+                    info["logged_in"] = False
+                    info["last_error"] = "вход отклонён сервером"
+                    self._save_registry(reg)
+                return False, "вход отклонён - войдите в claude заново"
+            return None
+
+        rc = await _run(["plugin", "list"])
+        outcome = _check_result()
+        if outcome is not None:
+            return outcome
+        if rc not in (0, None):
+            logger.debug("claude plugin list returned rc=%s; falling back to auth status", rc)
+            rc = await _run(["auth", "status", "--json"])
+            outcome = _check_result()
+            if outcome is not None:
+                return outcome
+        logger.debug("claude token renewal did not refresh (rc=%s)", rc)
         return False, "токен не обновился, повторю позже"
 
     def prepare_env(self, acc: CliSubAccount, base_env: Optional[dict] = None) -> dict:
@@ -45741,6 +46878,7 @@ class NexusCliSubsPool:
                 "window": str(b.get("window") or "?"),
                 "remaining": max(0.0, min(100.0, rem)),
                 "eta": "" if was_reset or rem >= 99.5 else _fmt_reset_eta(reset_ts or b.get("resets_at")),
+                "reset_ts": float(reset_ts or 0.0),
                 "reset": was_reset,
                 "limited": (not was_reset) and (str(b.get("status") or "").lower() == "rejected" or rem <= 0.0),
             })
@@ -46110,6 +47248,14 @@ class ProvidersGoogleMixin:
                 final_response = None
                 async for chunk in stream_iter:
                     final_response = chunk
+                    t_in, t_out = self._extract_google_usage_tokens(chunk)
+                    tokens_in_last = t_in or tokens_in_last
+                    tokens_out_last = t_out or tokens_out_last
+                    if callable(on_chunk) and isinstance(getattr(on_chunk, "state", None), dict):
+                        if tokens_in_last:
+                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), int(tokens_in_last))
+                        if tokens_out_last:
+                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), int(tokens_out_last))
                     chunk_text = self._extract_google_response_text(chunk)
                     if chunk_text:
                         aggregated_text_parts.append(chunk_text)
@@ -46122,9 +47268,6 @@ class ProvidersGoogleMixin:
                                     await maybe_coro
                             except Exception:
                                 pass
-                    t_in, t_out = self._extract_google_usage_tokens(chunk)
-                    tokens_in_last = t_in or tokens_in_last
-                    tokens_out_last = t_out or tokens_out_last
                 full_text = "".join(aggregated_text_parts).strip()
                 if not full_text and final_response is not None:
                     full_text = self._extract_google_response_text(final_response)
@@ -46866,7 +48009,17 @@ async def send_anthropic_messages(
                             continue
                         async for evt in iter_sse_json_events(resp):
                             etype = evt.get("type") or ""
-                            if etype == "content_block_delta":
+                            if etype == "message_start":
+                                msg_usage = (evt.get("message") or {}).get("usage") or {}
+                                if isinstance(msg_usage, dict) and isinstance(getattr(on_chunk, "state", None), dict):
+                                    u_in = (
+                                        int(msg_usage.get("input_tokens") or 0)
+                                        + int(msg_usage.get("cache_read_input_tokens") or 0)
+                                        + int(msg_usage.get("cache_creation_input_tokens") or 0)
+                                    )
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                            elif etype == "content_block_delta":
                                 delta_obj = evt.get("delta") or {}
                                 if delta_obj.get("type") == "input_json_delta":
                                     accumulated += delta_obj.get("partial_json") or ""
@@ -46881,6 +48034,11 @@ async def send_anthropic_messages(
                                 usage = evt.get("usage") or {}
                                 if usage:
                                     remember_usage_fn("anthropic", model, usage)
+                                    if isinstance(getattr(on_chunk, "state", None), dict) and usage.get("output_tokens"):
+                                        on_chunk.state["output_tokens"] = max(
+                                            int(on_chunk.state.get("output_tokens") or 0),
+                                            int(usage.get("output_tokens") or 0),
+                                        )
                     if accumulated:
                         return accumulated.strip()
                     last_error = ValueError("Anthropic stream: пустой ответ")
@@ -47022,6 +48180,13 @@ async def send_openai_compatible(
                                             )
                             if chunk.get("usage"):
                                 usage_dict = chunk["usage"]
+                                if isinstance(getattr(on_chunk, "state", None), dict) and isinstance(usage_dict, dict):
+                                    p_tok = int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens") or 0)
+                                    c_tok = int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens") or 0)
+                                    if p_tok:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), p_tok)
+                                    if c_tok:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), c_tok)
                         if usage_dict:
                             remember_usage_fn(provider, model, usage_dict)
                     if accumulated:
@@ -48121,7 +49286,8 @@ class ProvidersKeyChecksMixin:
             f"🚀 <b>{MODULE_TITLE} ещё не подключён к модели</b>",
             "Выберите, как подключиться. Проще всего - бесплатный ключ Gemini: "
             "<code>aistudio.google.com/apikey</code> → Create API key → вставьте его кнопкой ниже.",
-            "<i>Подписки (Antigravity, Claude Code, Codex) - через кнопку «Подписка».</i>",
+            "<i>Подписки (Antigravity, Claude Code, Codex) - через кнопку «Подписка», "
+            "а бесплатный CLI-агент OpenCode - через кнопку «CLI-агенты».</i>",
         ]
         if notice:
             lines.extend(["", notice])
@@ -48135,6 +49301,7 @@ class ProvidersKeyChecksMixin:
             for prov, label, url in self._ONBOARD_PROVIDERS
         ]
         btns.append([{"text": "💸 Подписка: agy / Claude / Codex", "callback": self._onboard_subs_cb}])
+        btns.append([{"text": "🖥 CLI-агенты (бесплатный OpenCode)", "callback": self._gcfg_cli_home_cb}])
         btns.append([{"text": "❌ Закрыть", "callback": self._gcfg_close_cb}])
         return "\n".join(lines), btns
 
@@ -50859,6 +52026,10 @@ class ProvidersOrchestratorRuntimeMixin:
                 manual_win=window_cap,
             )
             orch_uid = self._orch_store_trace(orch_res)
+            _sess_map = getattr(self, "_request_sessions", None) or {}
+            _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+            _rich_atts = _active_sess.get("rich_attachments") if isinstance(_active_sess, dict) else None
             await self._dispatch_final_response(
                 chat_id=chat_id,
                 base_message_id=base_message_id,
@@ -50879,6 +52050,7 @@ class ProvidersOrchestratorRuntimeMixin:
                 orch_contrib_count=len(orch_res.contributions),
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=window_cap,
+                rich_attachments=_rich_atts,
             )
             return ""
         except Exception as e:
@@ -50966,7 +52138,7 @@ class ProvidersRequestMixin:
                 except Exception as exc:
                     logger.debug("Failed to re-prepare parts on regeneration: %s", exc)
         else:
-            chat_id = utils.get_chat_id(message) if message else None
+            chat_id = chat_id_override or (utils.get_chat_id(message) if message else None)
             base_message_id = message.id if message else None
             msg_obj = message
             if not chat_id and message and getattr(message, "sender_id", None):
@@ -51043,15 +52215,35 @@ class ProvidersRequestMixin:
         if not GOOGLE_AVAILABLE:
             status_msg = await self._resolve_status_msg(status_msg, status_task, chat_id)
             if not impersonation_mode:
+                _early_sess = (getattr(self, "_request_sessions", None) or {}).get(
+                    self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+                )
+                _early_text = self.strings["new_sdk_missing"]
                 if status_msg:
-                    await self._ui_answer(status_msg, self.strings["new_sdk_missing"])
+                    await self._ui_answer(status_msg, _early_text)
+                elif isinstance(_early_sess, dict) and _early_sess.get("bot_pm_draft") and hasattr(self, "_send_bot_pm_notice"):
+                    await self._send_bot_pm_notice(
+                        _early_text,
+                        rich_markdown=self._rich_blocks_from_tg_html(_early_text) if hasattr(self, "_rich_blocks_from_tg_html") else None,
+                    )
                 elif msg_obj:
-                    await self._ui_answer(msg_obj, self.strings["new_sdk_missing"])
+                    await self._ui_answer(msg_obj, _early_text)
             return None if impersonation_mode else ""
         api_keys_to_use = self._get_sorted_keys()
         if not api_keys_to_use:
             status_msg = await self._resolve_status_msg(status_msg, status_task, chat_id)
-            if not impersonation_mode and status_msg: await self._ui_answer(status_msg, self.strings['no_api_key'])
+            if not impersonation_mode:
+                _early_sess = (getattr(self, "_request_sessions", None) or {}).get(
+                    self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+                )
+                _early_text = self.strings["no_api_key"]
+                if status_msg:
+                    await self._ui_answer(status_msg, _early_text)
+                elif isinstance(_early_sess, dict) and _early_sess.get("bot_pm_draft") and hasattr(self, "_send_bot_pm_notice"):
+                    await self._send_bot_pm_notice(
+                        _early_text,
+                        rich_markdown=self._rich_blocks_from_tg_html(_early_text) if hasattr(self, "_rich_blocks_from_tg_html") else None,
+                    )
             return None if impersonation_mode else ""
         if regeneration:
             current_turn_parts, request_text_for_display = self.last_requests.get(f"{chat_id}:{base_message_id}", (parts, "[регенерация]"))
@@ -51112,6 +52304,12 @@ class ProvidersRequestMixin:
         tool_trace = []
         bridge_route = self._bridge_route(provider)
         stream_mode = bool(self.config.get("streaming", True))
+        _sess_map = getattr(self, "_request_sessions", None) or {}
+        _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+        _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+        _rich_atts = _active_sess.setdefault("rich_attachments", []) if isinstance(_active_sess, dict) else []
+        _bot_draft = bool(_active_sess.get("bot_pm_draft")) if isinstance(_active_sess, dict) else False
+        _draft_id = int(_active_sess.get("draft_id") or 0) if isinstance(_active_sess, dict) else 0
         shared_live_state = {
             "ts": 0.0,
             "text": "",
@@ -51124,6 +52322,9 @@ class ProvidersRequestMixin:
             "status_msg": status_msg,
             "status_task": status_task,
             "chat_id": chat_id,
+            "rich_attachments": _rich_atts,
+            "bot_pm_draft": _bot_draft,
+            "draft_id": _draft_id,
         }
         self._attach_live_state(chat_id, shared_live_state)
         _live_trace_cb = self._make_live_trace_debouncer(
@@ -51147,6 +52348,10 @@ class ProvidersRequestMixin:
             tool_trace=tool_trace,
             shared_state=shared_live_state,
         ) if (stream_mode and not impersonation_mode) else None
+        if shared_live_state.get("bot_pm_draft") and not impersonation_mode and (_stream_cb or _live_trace_cb):
+            _init_runner = shared_live_state.get("_runner")
+            if _init_runner:
+                shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
         for ladder_idx, win_step in enumerate(ladder):
             is_degraded = (ladder_idx > 0)
@@ -51278,6 +52483,8 @@ class ProvidersRequestMixin:
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=effective_auto_win or window_cap,
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
+                rich_attachments=shared_live_state.get("rich_attachments"),
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
         except Exception as e:
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
@@ -51294,6 +52501,7 @@ class ProvidersRequestMixin:
                 call=call,
                 status_msg=status_msg,
                 log_prefix="Gauto error",
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
         return None if impersonation_mode else ""
 
@@ -51382,6 +52590,12 @@ class ProvidersRequestMixin:
                 content_list = "\n\n".join(b.get("text", "") for b in content_list)
             target_model = self._resolve_effective_model(provider, self.config.get("model_name"), current_turn_parts, request_text_for_display)
             _t_start = time.time()
+            _sess_map = getattr(self, "_request_sessions", None) or {}
+            _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+            _rich_atts = _active_sess.setdefault("rich_attachments", []) if isinstance(_active_sess, dict) else []
+            _bot_draft = bool(_active_sess.get("bot_pm_draft")) if isinstance(_active_sess, dict) else False
+            _draft_id = int(_active_sess.get("draft_id") or 0) if isinstance(_active_sess, dict) else 0
             shared_live_state = {
                 "text": "",
                 "trace": tool_trace,
@@ -51394,6 +52608,9 @@ class ProvidersRequestMixin:
                 "status_msg": status_msg,
                 "status_task": status_task,
                 "chat_id": chat_id,
+                "rich_attachments": _rich_atts,
+                "bot_pm_draft": _bot_draft,
+                "draft_id": _draft_id,
             }
             self._attach_live_state(chat_id, shared_live_state)
             _live_trace_cb = self._make_live_trace_debouncer(
@@ -51431,6 +52648,10 @@ class ProvidersRequestMixin:
                 tool_trace=tool_trace,
                 shared_state=shared_live_state,
             ) if (stream_provider and not impersonation_mode) else None
+            if shared_live_state.get("bot_pm_draft") and not impersonation_mode and (_stream_cb or _live_trace_cb):
+                _init_runner = shared_live_state.get("_runner")
+                if _init_runner:
+                    shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
             ladder = self._get_window_ladder(len(raw_hist) // 2, force_full_memory=force_full_memory, window_cap=window_cap)
             effective_auto_win = None
@@ -51652,6 +52873,8 @@ class ProvidersRequestMixin:
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=effective_auto_win or window_cap,
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
+                rich_attachments=shared_live_state.get("rich_attachments"),
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
             return ""
         except Exception as e:
@@ -51669,6 +52892,7 @@ class ProvidersRequestMixin:
                 call=call,
                 status_msg=status_msg,
                 log_prefix="Gauto/Openrouter error",
+                bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
             )
             return None
 
@@ -51810,6 +53034,7 @@ class ProvidersRequestMixin:
 
     async def _send_to_gemini(self, message, parts: list, **kwargs):
         impersonation_mode = bool(kwargs.get("impersonation_mode"))
+        req_bot_pm_draft = bool(kwargs.pop("bot_pm_draft", False))
         chat_id = kwargs.get("chat_id_override")
         if not chat_id:
             chat_id = utils.get_chat_id(message) if message else None
@@ -51819,9 +53044,21 @@ class ProvidersRequestMixin:
         status_msg = kwargs.get("status_msg")
         status_task = kwargs.get("status_task")
         registered_chat = None
+        draft_id = 0
         if chat_id and not impersonation_mode:
             registered_chat = chat_id
             cancel_ev = asyncio.Event()
+            use_bot_draft = req_bot_pm_draft and self._is_owner_bot_pm_draft(
+                chat_id, message, impersonation_mode=impersonation_mode
+            )
+            if use_bot_draft:
+                import secrets
+                draft_id = secrets.randbits(63) or 1
+                self.__dict__.setdefault("_active_rich_drafts", {})[draft_id] = {
+                    "cancel_event": cancel_ev,
+                    "chat_id": chat_id,
+                }
+                self._ensure_rich_draft_stop_handler()
             session_entry = {
                 "task": asyncio.current_task(),
                 "cancel_event": cancel_ev,
@@ -51830,7 +53067,12 @@ class ProvidersRequestMixin:
                 "proc": None,
                 "chat_id": chat_id,
                 "start_time": time.time(),
+                "rich_attachments": [],
+                "bot_pm_draft": bool(use_bot_draft),
+                "draft_id": draft_id,
             }
+            if draft_id and draft_id in (getattr(self, "_active_rich_drafts", None) or {}):
+                self._active_rich_drafts[draft_id]["session"] = session_entry
             self._request_sessions[chat_id] = session_entry
             self._stop_register("chat", f"💬 {self._provider_label()}", chat_id, entry=session_entry)
             if status_task is not None and not status_task.done():
@@ -51859,11 +53101,25 @@ class ProvidersRequestMixin:
                     status_task.cancel()
             stop_target = status_msg or (message if not isinstance(message, int) else None)
             notified = bool(registered_chat and session_entry.get("stop_notified"))
-            if stop_target and not notified:
-                with contextlib.suppress(Exception):
-                    await self._ui_answer(stop_target, "🛑 <b>Остановлено</b>")
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            is_bot_pm = bool(
+                (registered_chat and session_entry.get("bot_pm_draft"))
+                or (bot_client is not None and getattr(message, "client", None) is bot_client)
+            )
+            if not notified:
+                if is_bot_pm and hasattr(self, "_send_bot_pm_notice"):
+                    if hasattr(self, "_clear_rich_draft"):
+                        with contextlib.suppress(Exception):
+                            await self._clear_rich_draft()
+                    with contextlib.suppress(Exception):
+                        await self._send_bot_pm_notice("🛑 <b>Остановлено</b>", rich_markdown="<p>🛑 <b>Остановлено</b></p>\n")
+                elif stop_target:
+                    with contextlib.suppress(Exception):
+                        await self._ui_answer(stop_target, "🛑 <b>Остановлено</b>")
             return ""
         finally:
+            if draft_id:
+                (getattr(self, "_active_rich_drafts", None) or {}).pop(draft_id, None)
             if status_task is not None and not status_task.done():
                 status_task.cancel()
             _BRIDGE_REQUEST.reset(token)
@@ -53112,6 +54368,7 @@ _ADV_TITLES = {
     "interactive_buttons": "Кнопки под ответом",
     "inline_pagination": "Листание длинных ответов",
     "rich_messages": "Rich-сообщения",
+    "bot_pm_chat": "Чат в ЛС бота (бета)",
     "report_as_file": "Большие отчёты файлом",
     "premium_emojis": "Премиум-эмодзи",
     "ui_theme": "Тема оформления",
@@ -53433,6 +54690,9 @@ class AdvancedSettingsMixin:
             self._adv_apply(name, value)
         except Exception as exc:
             notice = f"⚠️ {utils.escape_html(str(exc)[:200])}"
+        if name == "bot_pm_chat" and not notice and hasattr(self, "_sync_bot_pm_commands"):
+            with contextlib.suppress(Exception):
+                await self._sync_bot_pm_commands()
         await self._adv_show(call, self._adv_option_view(name, notice))
 
     async def _adv_toggle_item_cb(self, call: InlineCall, name: str, item: str, agreed: bool = False):
@@ -53556,6 +54816,11 @@ class UiCallbacksMixin:
         action = parts[1]
         if action == "noop":
             await call.answer()
+            return
+        if action == "confirm":
+            token = parts[2] if len(parts) > 2 else ""
+            approved = (parts[3] == "1") if len(parts) > 3 else False
+            await self._agent_tool_confirm_callback(call, token, approved)
             return
         if action == "orch":
             uid = parts[2] if len(parts) > 2 else ""
@@ -53782,14 +55047,154 @@ class UiCallbacksMixin:
 ''')
     _bundle['gnx.ui.dispatch'] = (False, r'''
 import re
+import io
 import asyncio
 import uuid
 import contextlib
 from gnx.providers import routing as gnx_provider_routing
+from gnx.ui import rich_media_upload as gnx_rich_media_upload
 from ..base import logger
 
 
 class UiDispatchMixin:
+    def _is_bot_pm_chat(self, chat_id, *, bot_pm_draft: bool = False) -> bool:
+        if bot_pm_draft:
+            return True
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        if not (isinstance(bot_id, int) and bot_id > 0):
+            return False
+        cand = chat_id
+        if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+            cand = cand.user_id
+        elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+            cand = cand.id
+        try:
+            return int(cand) == bot_id
+        except (TypeError, ValueError):
+            return False
+
+    async def _send_bot_pm_html_fallback(self, text: str, reply_markup=None) -> bool:
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        if bot is None or not (isinstance(owner_id, int) and owner_id > 0) or not hasattr(bot, "send_message"):
+            logger.warning("bot PM HTML fallback: bot client or owner id unavailable, skipping userbot self-send")
+            return False
+        pm_markup = None
+        if reply_markup:
+            try:
+                pm_markup = (
+                    self.inline.generate_markup(reply_markup)
+                    if hasattr(getattr(self, "inline", None), "generate_markup")
+                    else reply_markup
+                )
+            except Exception as exc:
+                logger.debug("bot PM HTML fallback: markup build failed: %s", exc)
+                pm_markup = None
+        fb_quote = text.replace('<blockquote expandable="true">', '<blockquote>').replace("<blockquote expandable='true'>", '<blockquote>')
+        fb_no_emoji = re.sub(r'<(?:tg-)?emoji[^>]*>(.*?)</(?:tg-)?emoji>', r'\1', fb_quote)
+        fb_no_emoji = re.sub(r'</?(?:tg-)?emoji[^>]*>', '', fb_no_emoji)
+        plain_text = re.sub(r'<[^>]+>', '', fb_quote)[:4000]
+        seen = set()
+        for cand, mk in [
+            (text, pm_markup),
+            (fb_no_emoji, pm_markup),
+            (fb_no_emoji, None),
+            (plain_text, None),
+        ]:
+            key = (cand, id(mk) if mk is not None else None)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if mk is not None:
+                    await bot.send_message(owner_id, cand, reply_markup=mk)
+                else:
+                    await bot.send_message(owner_id, cand)
+                return True
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                logger.warning("bot PM HTML fallback: send outcome unknown, stopping retries: %s", exc)
+                return False
+            except Exception as exc:
+                logger.debug("bot PM HTML fallback candidate failed: %s", exc)
+        return False
+
+    async def _deliver_rich_attachments_fallback(
+        self,
+        chat_id: int,
+        base_message_id: int,
+        attachments: list,
+        *,
+        bot_pm_draft: bool = False,
+    ) -> None:
+        items = [a for a in (attachments or []) if isinstance(a, dict) and a.get("data")]
+        if not items or not chat_id:
+            return
+        send_client = getattr(self, "client", None)
+        target_peer = chat_id
+        send_reply_to = base_message_id
+        is_bot_pm = self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft)
+        if is_bot_pm:
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot_client is not None and isinstance(owner_id, int) and owner_id > 0 and hasattr(bot_client, "send_file"):
+                send_client = bot_client
+                target_peer = owner_id
+                send_reply_to = None
+            else:
+                logger.warning("rich fallback: skipping bot PM delivery without bot client to avoid self-trigger loop")
+                return
+        if send_client is None:
+            return
+        i = 0
+        while i < len(items):
+            cur = items[i]
+            kind = str(cur.get("kind") or "document").lower()
+            if kind in {"photo", "video"}:
+                batch = [cur]
+                j = i + 1
+                while j < len(items) and len(batch) < 10 and str(items[j].get("kind") or "document").lower() in {"photo", "video"}:
+                    batch.append(items[j])
+                    j += 1
+                if len(batch) >= 2:
+                    files = []
+                    for it in batch:
+                        buf = io.BytesIO(bytes(it["data"]))
+                        if str(it.get("kind") or "document").lower() == "photo":
+                            buf.name = gnx_rich_media_upload.ensure_rich_photo_filename(str(it.get("filename") or "photo"))
+                        else:
+                            buf.name = str(it.get("filename") or "media")
+                        files.append(buf)
+                    caption = next((str(it.get("caption") or "").strip() for it in batch if it.get("caption")), "") or None
+                    try:
+                        await send_client.send_file(target_peer, files, caption=caption, reply_to=send_reply_to)
+                        i = j
+                        continue
+                    except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                        logger.warning("rich fallback: album send outcome unknown, stopping to avoid duplicates: %s", exc)
+                        return
+                    except Exception as exc:
+                        logger.debug("rich fallback: album send failed, trying one by one: %s", exc)
+            buf = io.BytesIO(bytes(cur["data"]))
+            if kind == "photo":
+                buf.name = gnx_rich_media_upload.ensure_rich_photo_filename(str(cur.get("filename") or "photo"))
+            else:
+                buf.name = str(cur.get("filename") or "file")
+            caption = str(cur.get("caption") or "").strip() or None
+            try:
+                await send_client.send_file(
+                    target_peer,
+                    buf,
+                    caption=caption,
+                    reply_to=send_reply_to,
+                    force_document=(kind == "document"),
+                )
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                logger.warning("rich fallback: file send outcome unknown (%s), stopping to avoid duplicates: %s", buf.name, exc)
+                return
+            except Exception as exc:
+                logger.warning("rich fallback: failed to deliver attachment %s: %s", buf.name, exc)
+            i += 1
+
     async def _dispatch_final_response(
         self,
         *,
@@ -53814,6 +55219,8 @@ class UiDispatchMixin:
         private: bool = False,
         window_used: int = None,
         window_fixed: bool = False,
+        rich_attachments: list = None,
+        bot_pm_draft: bool = False,
     ):
         await self._refresh_dynamic_placeholders()
         text_to_send = self._compose_response_html(
@@ -53848,12 +55255,24 @@ class UiDispatchMixin:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
         target = status_msg or call
+        staged_attachments = []
+        seen_att_ids = set()
+        for item in (rich_attachments or []):
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("id") or "")
+            if not gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(aid) or aid in seen_att_ids:
+                continue
+            seen_att_ids.add(aid)
+            staged_attachments.append(item)
+            if len(staged_attachments) >= gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+                break
+        inline_rows = []
+        if buttons is not None and not private:
+            inline_rows = self._compact_button_rows(chat_id) + (
+                [] if window_fixed else self._window_button_rows(chat_id, base_message_id, window_used))
         if self.config.get("rich_messages"):
             rich_buttons = buttons
-            inline_rows = []
-            if buttons is not None and not private:
-                inline_rows = self._compact_button_rows(chat_id) + (
-                    [] if window_fixed else self._window_button_rows(chat_id, base_message_id, window_used))
 
             def compose_rich(inline, keyboard, place="blocks"):
                 return self._compose_rich_markdown(
@@ -53872,10 +55291,12 @@ class UiDispatchMixin:
                     buttons=keyboard,
                     inline_buttons=inline,
                     inline_place=place,
+                    attachments=staged_attachments or None,
                 )
 
             refused = self.__dict__.setdefault("_rich_refused_places", set())
             places = [p for p in ("title", "blocks") if p not in refused] + ["end"] if inline_rows else ["end"]
+            rich_noautolink = True if self._rich_needs_noautolink(result_text) else None
             sent, failed = False, []
             rich_md = ""
             for place in places:
@@ -53888,7 +55309,16 @@ class UiDispatchMixin:
                 rich_md = compose_rich(shown_inline, shown_rows, place)
                 if not rich_md:
                     continue
-                if await self._send_rich_final(target, rich_md):
+                send_kw = {}
+                if staged_attachments:
+                    send_kw["attachments"] = staged_attachments
+                if rich_noautolink is not None:
+                    send_kw["noautolink"] = rich_noautolink
+                if bot_pm_draft and target is None:
+                    send_ok = await self._send_rich_bot_pm_final(rich_md, **send_kw)
+                else:
+                    send_ok = await self._send_rich_final(target, rich_md, **send_kw)
+                if send_ok:
                     sent = True
                     rich_buttons, inline_rows = shown_rows, shown_inline
                     break
@@ -53896,10 +55326,43 @@ class UiDispatchMixin:
             if sent and failed:
                 refused.update(p for p in failed if p != "end")
             if sent:
-                self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
+                if target is not None:
+                    self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
                 return
+        if staged_attachments:
+            ids_pat = "|".join(re.escape(str(a["id"])) for a in staged_attachments)
+            cleaned_result = re.sub(
+                rf'!\[[^\]]*\]\(tg://(?:photo|video|audio|document)\?id=(?:{ids_pat})(?:\s+(?:"[^"]*"|\'[^\']*\'))?\)',
+                "",
+                result_text,
+                flags=re.I,
+            )
+            cleaned_result = re.sub(
+                rf'<(?:figure>)?<(?:img|video|audio|tg-document)\b[^>]*src=["\']tg://(?:photo|video|audio|document)\?id=(?:{ids_pat})["\'][^>]*>(?:</(?:video|audio|tg-document)>)?(?:<figcaption>.*?</figcaption></figure>)?',
+                "",
+                cleaned_result,
+                flags=re.I | re.S,
+            )
+            cleaned_result = re.sub(r"\n{3,}", "\n\n", cleaned_result).strip()
+            if cleaned_result != result_text:
+                result_text = cleaned_result
+                text_to_send = self._compose_response_html(
+                    provider=provider,
+                    model=target_model,
+                    request_text=request_text_for_display,
+                    result_text=result_text,
+                    mem_indicator=mem_indicator,
+                    elapsed=_elapsed,
+                    input_tokens=_tokens_in,
+                    output_tokens=_tokens_out,
+                    attempt=attempt,
+                    search_icon=search_icon,
+                    tool_trace=tool_trace,
+                )
+                if low_line:
+                    text_to_send += f"\n\n{low_line}"
         tool_html = self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         rendered_total = self._rendered_len(text_to_send)
 
@@ -53977,13 +55440,16 @@ class UiDispatchMixin:
             if target_peer:
                 logger.warning("All edit attempts failed in dispatch, sending fresh message to chat...")
                 sent = False
-                for candidate, mode in [(txt, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
-                    try:
-                        await self.client.send_message(target_peer, candidate, reply_to=base_message_id, parse_mode=mode)
-                        sent = True
-                        break
-                    except Exception as send_err:
-                        logger.debug("Terminal send candidate failed: %s", send_err)
+                if self._is_bot_pm_chat(target_peer, bot_pm_draft=bot_pm_draft):
+                    sent = await self._send_bot_pm_html_fallback(txt, reply_markup=markup)
+                else:
+                    for candidate, mode in [(txt, "html"), (fb_no_emoji, "html"), (plain_text, None)]:
+                        try:
+                            await self.client.send_message(target_peer, candidate, reply_to=base_message_id, parse_mode=mode)
+                            sent = True
+                            break
+                        except Exception as send_err:
+                            logger.debug("Terminal send candidate failed: %s", send_err)
                 if sent:
                     if target and hasattr(target, "delete"):
                         with contextlib.suppress(Exception):
@@ -53994,9 +55460,20 @@ class UiDispatchMixin:
                     return True
             return False
 
+        html_buttons = [list(r) for r in buttons] if buttons is not None else None
+        if html_buttons is not None and inline_rows:
+            themed_extra = self._theme_buttons(inline_rows) or inline_rows
+            html_buttons.extend(list(r) for r in themed_extra if r)
         if rendered_total <= 4000:
-            ok = await _safe_send_with_fallbacks(text_to_send, markup=buttons)
+            if self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft) and target is None:
+                await self._send_bot_pm_html_fallback(text_to_send, reply_markup=html_buttons)
+                if staged_attachments:
+                    await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=True)
+                return
+            ok = await _safe_send_with_fallbacks(text_to_send, markup=html_buttons)
             if ok:
+                if staged_attachments:
+                    await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
                 return
 
         is_min = self._is_minimal_layout()
@@ -54066,11 +55543,15 @@ class UiDispatchMixin:
                     "orch_uid": orch_trace_uid or "",
                     "orch_count": int(orch_contrib_count or 0),
                     "private": bool(private),
+                    "window_used": window_used,
+                    "window_fixed": bool(window_fixed),
                 },
             )
             if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                 self._orch_trace_cache[orch_trace_uid]["pager_uid"] = uid
             await self._render_page(uid, 0, target)
+            if staged_attachments:
+                await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
             return
 
         if len(result_text) <= 15000:
@@ -54080,7 +55561,7 @@ class UiDispatchMixin:
                 part0_text += f"\n\n{tool_html}"
             part0_text = self._clamp_rendered_html(part0_text, 4000)
 
-            await _safe_send_with_fallbacks(part0_text, markup=buttons if len(chunks) == 1 else None)
+            await _safe_send_with_fallbacks(part0_text, markup=html_buttons if len(chunks) == 1 else None)
 
             for idx, chunk in enumerate(chunks[1:], start=1):
                 chunk_body = self._format_response_with_smart_separation(self._markdown_to_html(chunk), use_quotes=True)
@@ -54090,13 +55571,18 @@ class UiDispatchMixin:
                 if is_last and tool_html and self._rendered_len(chunk_text) + self._rendered_len(tool_html) + 2 <= 4000:
                     chunk_text += f"\n\n{tool_html}"
                 chunk_text = self._clamp_rendered_html(chunk_text, 4000)
-                btn = buttons if is_last else None
+                btn = html_buttons if is_last else None
                 try:
                     target_peer = chat_id or (getattr(status_msg, "chat_id", None) if status_msg else None)
                     if target_peer:
-                        await self.client.send_message(target_peer, chunk_text, reply_to=base_message_id, reply_markup=btn, parse_mode="html")
+                        if self._is_bot_pm_chat(target_peer, bot_pm_draft=bot_pm_draft):
+                            await self._send_bot_pm_html_fallback(chunk_text, reply_markup=btn)
+                        else:
+                            await self.client.send_message(target_peer, chunk_text, reply_to=base_message_id, reply_markup=btn, parse_mode="html")
                 except Exception as send_err:
                     logger.warning("Failed to send chunk %d: %s", idx, send_err)
+            if staged_attachments:
+                await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
             return
 
         fallback_name = f"{self._provider_response_style(provider)['file']}_response.txt"
@@ -54113,9 +55599,10 @@ class UiDispatchMixin:
                 tool_trace=tool_trace,
                 fallback_name=fallback_name,
             )
-        elif status_msg:
-            with contextlib.suppress(Exception):
-                await status_msg.delete()
+        elif status_msg or self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft):
+            if status_msg:
+                with contextlib.suppress(Exception):
+                    await status_msg.delete()
             await self._send_answer_file(
                 chat_id,
                 provider,
@@ -54127,6 +55614,8 @@ class UiDispatchMixin:
                 tool_trace=tool_trace,
                 fallback_name=fallback_name,
             )
+        if staged_attachments:
+            await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
 
     @staticmethod
     async def _stop_live_callbacks(live_trace_cb, stream_cb=None) -> None:
@@ -54171,6 +55660,7 @@ class UiDispatchMixin:
         call,
         status_msg,
         log_prefix: str = "Gemini error",
+        bot_pm_draft: bool = False,
     ) -> None:
         error_text = self._handle_error(error)
         error_buttons = gnx_provider_routing.build_retry_error_markup(
@@ -54193,6 +55683,12 @@ class UiDispatchMixin:
             await call.edit(error_text, reply_markup=self._theme_buttons(error_buttons))
         elif status_msg:
             await self._ui_answer(status_msg, error_text, reply_markup=error_buttons)
+        elif bot_pm_draft:
+            bot = getattr(getattr(self, "inline", None), "bot", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot is not None and owner_id and hasattr(bot, "send_message"):
+                with contextlib.suppress(Exception):
+                    await bot.send_message(owner_id, error_text, reply_markup=self._theme_buttons(error_buttons))
 ''')
     _bundle['gnx.ui.gcfg_panels'] = (False, r'''
 from __future__ import annotations
@@ -54206,6 +55702,7 @@ import sys
 from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
+from gnx import paths as gnx_paths
 from gnx.providers import orchestrator as gnx_orchestrator
 from gnx.ui import theme_engine as gnx_theme_engine
 from ..base import (
@@ -54351,6 +55848,7 @@ class GcfgPanelsMixin:
             "vector": {"label": f"Векторная память ({self._hint('gthemes', html=False)})", "type": "bool", "config_key": "vector_memory"},
             "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming"},
             "rich": {"label": "Rich-ответы", "type": "bool", "config_key": "rich_messages"},
+            "botpm": {"label": f"Чат в ЛС бота (бета, без {self._hint('g', html=False)})", "type": "bool", "config_key": "bot_pm_chat"},
             "ai_notes": {"label": "Заметки ИИ", "type": "bool", "config_key": "ai_notes"},
             "inject_notes": {"label": "Подмешивать заметки", "type": "bool", "config_key": "inject_notes"},
             "ai_notes_max": {"label": "Лимит заметок ИИ", "type": "int", "config_key": "ai_notes_max"},
@@ -55050,6 +56548,7 @@ class GcfgPanelsMixin:
         mem_on = bool(self.config.get("global_memory", False))
         stream_on = bool(self.config.get("streaming", True))
         rich_on = bool(self.config.get("rich_messages", False))
+        bot_pm_on = bool(self.config.get("bot_pm_chat", False))
         notes_on = bool(self.config.get("ai_notes", True))
         inject_notes_on = bool(self.config.get("inject_notes", True))
         notes_max = int(self.config.get("ai_notes_max", 5) or 5)
@@ -55093,6 +56592,7 @@ class GcfgPanelsMixin:
             f"• Лог агента: <code>{'вкл' if log_on else 'выкл'}</code> · Лог команд: <code>{'вкл' if cmd_on else 'выкл'}</code>",
             f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code> · Стриминг: <code>{'вкл' if stream_on else 'выкл'}</code>",
             f"• Rich-ответы: <code>{'вкл' if rich_on else 'выкл'}</code> (таблицы, формулы, свёрнутый Agent Log)",
+            f"• Чат в ЛС бота (бета, без {self._hint('g')}): <code>{'вкл' if bot_pm_on else 'выкл'}</code> (только владелец)",
             f"• Режим памяти: <code>{utils.escape_html(ram_lbl)}</code>",
             f"• {tr_line}",
         ]
@@ -55110,6 +56610,7 @@ class GcfgPanelsMixin:
                 f"• Общая память: <code>{'вкл' if mem_on else 'выкл'}</code>",
                 f"• Стриминг: <code>{'вкл' if stream_on else 'выкл'}</code>",
                 f"• Rich-ответы: <code>{'вкл' if rich_on else 'выкл'}</code> (таблицы, формулы, свёрнутый Agent Log)",
+                f"• Чат в ЛС бота (бета, без {self._hint('g')}): <code>{'вкл' if bot_pm_on else 'выкл'}</code> (только владелец)",
                 f"{self._ui_icon('pc', '💻')} Режим памяти: <code>{utils.escape_html(ram_lbl)}</code>",
                 f"• {tr_line}",
                 "",
@@ -55132,6 +56633,7 @@ class GcfgPanelsMixin:
                 {"text": f"📋 Лог агента: {'вкл' if log_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("show_agent_log",)},
                 {"text": f"⌨️ Лог команд: {'вкл' if cmd_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("show_agent_commands",)},
                 {"text": f"📰 Rich: {'вкл' if rich_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("rich_messages",)},
+                {"text": f"🤖 ЛС бота (бета): {'вкл' if bot_pm_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("bot_pm_chat",)},
             ],
             [
                 {"text": f"🌍 Общая память: {'вкл' if mem_on else 'выкл'}", "callback": self._gcfg_global_toggle_cb, "args": ("global_memory",)},
@@ -55178,8 +56680,9 @@ class GcfgPanelsMixin:
                 f"<h4>{self._ui_icon('paint', '🎨')} Вид</h4>",
                 f"<p>Тема - <b>{utils.escape_html(theme_lbl)}</b><br>"
                 f"Rich-ответы - {onoff(rich_on)}<br>"
+                f"Чат в ЛС бота (бета, без {self._hint('g')}) - {onoff(bot_pm_on)}<br>"
                 f"Шапка {self._hint('g')} - {tpl_display} · разделитель - {div_display}</p>",
-                [[b["_gcfg_global_cycle_theme_cb"], b["rich_messages"]]],
+                [[b["_gcfg_global_cycle_theme_cb"], b["rich_messages"], b["bot_pm_chat"]]],
                 f"<h4>{self._ui_icon('stats', '📊')} Логи и вывод</h4>",
                 f"<p>Agent Log - {onoff(log_on)}<br>Лог команд - {onoff(cmd_on)}<br>Стриминг - {onoff(stream_on)}</p>",
                 [[b["show_agent_log"], b["show_agent_commands"], b["streaming"]]],
@@ -55199,6 +56702,9 @@ class GcfgPanelsMixin:
         self.config[cfg_key] = new_val
         if cfg_key == "sliding_window" and new_val:
             self._forget_agy_sessions()
+        if cfg_key == "bot_pm_chat" and hasattr(self, "_sync_bot_pm_commands"):
+            with contextlib.suppress(Exception):
+                await self._sync_bot_pm_commands()
         if cfg_key == "premium_emojis":
             if new_val:
                 self.config["ui_theme"] = "hybrid" if self._is_ascii_layout() else "premium"
@@ -55439,6 +56945,15 @@ class GcfgPanelsMixin:
             ])
         return text, self._theme_buttons(btns)
 
+    def _npm_missing_hint(self, platform: str, *, html: bool = True) -> str:
+        where = self._CLI_PLATFORM_NAMES[platform]
+        tip = "Установи Node.js с npm"
+        if platform == "userland":
+            tip = "Установи Node.js и npm через apt"
+        elif platform == "wsl":
+            tip += " внутри WSL2"
+        return f"{where} - npm не найден. {tip} и снова открой {self._hint('gcfg', html=html)} → CLI."
+
     def _gcfg_cli_provider_view(self, cli_provider: str):
         fields = self._gcfg_cli_fields(cli_provider)
         section_order = ["binary", "gen"]
@@ -55472,6 +56987,11 @@ class GcfgPanelsMixin:
                 if resolved_bin
                 else "Найден: <i>не найден - укажите путь или установите CLI</i>"
             )
+        npm_pkg = self.CLI_BOOTSTRAP_SPECS.get(cli_provider, {}).get("npm_package", "")
+        needs_npm = not resolved_bin and bool(npm_pkg)
+        can_install = needs_npm and bool(gnx_paths.find_npm())
+        if needs_npm and not can_install:
+            lines.append(self._npm_missing_hint(gnx_paths.detect_environment()))
         parts["run"] = lines[n0:]
         model_key = self.CLI_MODEL_KEYS.get(cli_provider, "")
         model_val = str(self.config.get(model_key, "") or "").strip() if model_key else ""
@@ -55553,8 +57073,7 @@ class GcfgPanelsMixin:
             btns.extend(self._cli_auth_buttons("cli", [cli_provider]))
         if resolved_bin and os.path.abspath(path_val or "") != resolved_bin:
             btns.append([{"text": "🔍 Взять найденный", "callback": self._gcfg_cli_detect_cb, "args": (cli_provider,)}])
-        npm_pkg = self.CLI_BOOTSTRAP_SPECS.get(cli_provider, {}).get("npm_package", "")
-        if not resolved_bin and npm_pkg and shutil.which("npm"):
+        if can_install:
             btns.append([{"text": f"📦 Установить ({npm_pkg.split('@latest')[0]})", "callback": self._gcfg_cli_install_cb, "args": (cli_provider,)}])
         for alias, meta in fields.items():
             if meta.get("type") == "choice" and meta.get("config_key"):
@@ -55679,37 +57198,32 @@ class GcfgPanelsMixin:
 
     async def _gcfg_cli_install_cb(self, call: InlineCall, provider: str):
         spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})
-        pkg = spec.get("npm_package", "")
-        npm = shutil.which("npm")
-        if provider not in self.CLI_PROVIDERS or not pkg or not npm:
-            return await call.answer("Установка недоступна (нет npm или пакета).", show_alert=True)
+        pkg = spec.get("npm_package")
+        if provider not in self.CLI_PROVIDERS or not pkg:
+            return await call.answer("Для этого CLI нет установки через npm.", show_alert=True)
+        platform = gnx_paths.detect_environment()
+        npm = gnx_paths.find_npm()
+        if not npm:
+            return await call.answer(self._npm_missing_hint(platform, html=False), show_alert=True)
         with contextlib.suppress(Exception):
             await call.answer(f"Устанавливаю {pkg}…")
         text, btns = self._gcfg_cli_provider_view(provider)
         with contextlib.suppress(Exception):
-            await self._ui_edit(call, text + f"\n\n⏳ <i>npm install -g {utils.escape_html(pkg)}…</i>", reply_markup=btns)
-        ok, detail = False, ""
+            await self._ui_edit(call, text + f"\n\n📦 <i>Устанавливаю {utils.escape_html(pkg)}…</i>", reply_markup=btns)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                npm, "install", "-g", pkg, "--no-audit", "--no-fund",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            found = await self._install_cli_npm(provider, npm, platform)
+        except (OSError, asyncio.TimeoutError, NotImplementedError):
+            found = ""
+        if found:
+            self.config[spec["path_cfg"]] = found
+            notice = "✅ CLI установлен."
+            if self._normalize_provider_name() != provider:
+                notice += " Нажми «Выбрать»."
+        else:
+            notice = (
+                f"⚠️ {self._CLI_PLATFORM_NAMES[platform]} - не удалось установить или найти CLI. "
+                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('gdoctor')}</code>."
             )
-            out, _ = await self._communicate_or_kill(proc, 300)
-            ok = proc.returncode == 0
-            detail = out.decode("utf-8", errors="replace").strip().splitlines()[-1:] if out else []
-            detail = detail[0] if detail else ""
-        except Exception as e:
-            detail = str(e)
-        found = self._get_cli_binary(provider) if ok else ""
-        path_key = spec.get("path_cfg", "")
-        if found and path_key:
-            self.config[path_key] = found
-        notice = (
-            f"✅ Установлено: <code>{utils.escape_html(found)}</code>" if found
-            else f"⚠️ Не удалось установить: <code>{utils.escape_html(detail[:300])}</code>"
-        )
         text, btns = self._gcfg_cli_provider_view(provider)
         await self._ui_edit(call, text + f"\n\n{notice}", reply_markup=btns)
 
@@ -55762,7 +57276,7 @@ class GcfgPanelsMixin:
         if field_alias == "path" and value:
             value = os.path.expanduser(value)
             if not os.path.isfile(value):
-                found = shutil.which(value)
+                found = shutil.which(value, path=gnx_paths.build_cli_path_env())
                 if not found:
                     return await _reject(f"Файл не найден: {value[:120]}")
                 value = found
@@ -57437,14 +58951,15 @@ class GsubsPanelsMixin:
                         w = str(b.get("window") or "")
                         w = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
                         pct, when = nexus_agy_pool.usage_bucket_view(b)
-                        vals.append((w, round(pct), when))
+                        r_ts = float(nexus_agy_pool._bucket_reset_ts({"resets_at": b.get("reset_time")}) or 0.0)
+                        vals.append((w, round(pct), when, r_ts))
                     if vals:
                         quotas.append((name, vals, ""))
                 entries.append({
                     "idx": idx, "label": nexus_agy_pool.mask_email(acc.email),
                     "tier": {"ultra": "ULTRA", "pro": "PRO", "standard": "STD"}.get(acc.tier, "?"),
                     "status": st, "active": acc.email == active_email, "quotas": quotas,
-                    "age": self._rich_age(cache.get("ts")), "note": "",
+                    "age": self._rich_age(cache.get("ts")), "age_ts": cache.get("ts"), "note": "",
                 })
             meta = f"Только выбранный · авто-лимит <b>{auto_short}</b> · аккаунтов <b>{len(accounts)}</b>"
             empty = "Пул пуст. Войдите через <code>agy</code> на сервере или <code>.gsubs agy add</code>."
@@ -57499,16 +59014,28 @@ class GsubsPanelsMixin:
             out.append(f"<p><code>{esc(e['label'])}</code> · <b>{esc(e['tier'])}</b> · {esc(e['status'])}</p>")
             if e["quotas"]:
                 rows = []
+                now_ts = time.time()
                 for name, vals, tail in e["quotas"]:
                     for w, pct, *own in vals:
                         label = f"{name} {w}".strip()
                         when = own[0] if own else tail
+                        r_ts = own[1] if len(own) > 1 and isinstance(own[1], (int, float)) else 0.0
+                        when_html = esc(when) if when else ""
+                        if when and r_ts > now_ts and "сброшен" not in when:
+                            when_html = f'<tg-time unix="{int(r_ts)}" format="r">{esc(when)}</tg-time>'
                         rows.append(
                             f"<tr><td>{esc(label)}</td><td>{self._ascii_bar(pct, width=10)} <b>{pct}%</b>"
-                            + (f" {esc(when)}" if when else "") + "</td></tr>"
+                            + (f" {when_html}" if when_html else "") + "</td></tr>"
                         )
-                out.append(f"<table>{''.join(rows)}</table>")
-            foot = [f"обновлено {esc(e['age'])}"] if e["age"] else []
+                out.append(f'<table bordered striped compact>{"".join(rows)}</table>')
+            age_label = ""
+            if e["age"]:
+                raw_age_ts = e.get("age_ts")
+                if isinstance(raw_age_ts, (int, float)) and raw_age_ts > 0:
+                    age_label = f'<tg-time unix="{int(raw_age_ts)}" format="r">{esc(e["age"])}</tg-time>'
+                else:
+                    age_label = esc(e["age"])
+            foot = [f"обновлено {age_label}"] if age_label else []
             if e["note"]:
                 foot.append(esc(e["note"]))
             if foot:
@@ -57802,7 +59329,7 @@ class GsubsPanelsMixin:
                     tail = "↻ сброшен" if r.get("reset") else (f"↻ {r['eta']}" if r.get("eta") else "")
                     if r.get("limited"):
                         tail = (tail + " · лимит").strip(" ·")
-                    quotas.append((str(r["window"]), [("", round(float(r["remaining"])))], tail))
+                    quotas.append((str(r["window"]), [("", round(float(r["remaining"])), tail, float(r.get("reset_ts") or 0.0))], tail))
                 note = ""
                 last_err = str(getattr(acc, "last_error", "") or "").strip()
                 if last_err and (not acc.logged_in or float(getattr(acc, "cooldown_until", 0) or 0) > now):
@@ -58140,9 +59667,16 @@ class GsubsPanelsMixin:
     _bundle['gnx.ui.guide_panels'] = (False, r'''
 from __future__ import annotations
 
+import contextlib
+
 import pytz
 from heroku import utils
 from heroku.inline.types import InlineCall
+from gnx import paths as gnx_paths
+
+_OC_USER_INSTALL = 'npm install -g --prefix "$HOME/.npm-global" opencode-ai'
+_OC_GLOBAL_INSTALL = "npm install -g opencode-ai"
+_OC_TERMINAL_INSTALL = "curl -fsSL https://opencode.ai/install | bash"
 
 _GUIDE_PAGES = {
     "ask": ("💬 Как спрашивать", (
@@ -58156,13 +59690,36 @@ _GUIDE_PAGES = {
     "model": ("🔑 Модель и ключ", (
         "Проще всего - бесплатный ключ Gemini: aistudio.google.com/apikey → Create API key.",
         "<code>.gcfg</code> - настройки: открой Gemini и вставь ключ кнопкой.",
+        "Без ключа и подписки можно начать с бесплатного CLI-агента OpenCode - см. раздел «🖥 CLI-агенты».",
         "<code>.gsubs</code> - если есть подписка Antigravity, Claude или Codex.",
         "<code>.gauth</code> - быстро сменить провайдера.",
-        "Подписки работают через CLI-агентов, а они берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
+        "CLI-агенты берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
+    )),
+    "cli": ("🖥 CLI-агенты", (
+        "CLI-агент работает там же, где Heroku. Подключать его необязательно.",
+        "По умолчанию выбрана бесплатная модель OpenCode Zen. Список бесплатных моделей меняется. "
+        "За запросы к другим моделям по API-ключу может взиматься плата.",
+        "",
+        "Если есть npm, открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Установить».",
+        "Для ручной установки выбери свою систему.",
+        "",
+        "<b>UserLAnd (Android)</b> - без root, только для тебя. Если нет npm, установи его через apt.",
+        f"<code>{_OC_USER_INSTALL}</code>",
+        "<b>WSL2</b> - устанавливай и входи внутри WSL2. Держи Heroku в <code>~</code>, вне <code>/mnt/c</code>.",
+        f"<code>{_OC_USER_INSTALL}</code>",
+        "<b>Windows</b> - установи Node.js с npm, затем открой cmd. Eval и скрипты доступны только в Linux и WSL.",
+        f"<code>{_OC_GLOBAL_INSTALL}</code>",
+        "<b>Linux / macOS</b> - в терминале можно обойтись без npm.",
+        f"<code>{_OC_TERMINAL_INSTALL}</code>",
+        "",
+        "После установки открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Выбрать».",
+        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gdoctor</code>.",
+        "Подписки Antigravity (agy), Claude Code и Codex подключаются через <code>.gsubs</code>.",
+        "На запрос нужно около 400 МБ RAM. На телефоне лучше начать с бесплатного API-ключа Gemini.",
     )),
     "telegram": ("🌉 Доступ к Telegram", (
         "Модель по твоей просьбе ищет и читает сообщения, а если разрешить - пишет и управляет чатами.",
-        "По умолчанию выключен. Включить: «Настроить за 3 шага» или «Расширенные настройки».",
+        "По умолчанию выключен. Включить: «Настроить за 4 шага» или «Расширенные настройки».",
         "",
         "Примеры:",
         "<code>.g что обсуждали в этом чате сегодня?</code>",
@@ -58217,12 +59774,53 @@ _SETUP_ZONES = (
 
 
 class GuideMixin:
+    _CLI_PLATFORM_NAMES = {
+        "linux": "Linux", "macos": "macOS", "windows": "Windows", "wsl": "WSL2", "userland": "UserLAnd (Android)",
+    }
+
+    def _opencode_setup_lines(self, installed: bool, has_npm: bool) -> list:
+        platform = gnx_paths.detect_environment()
+        active = self._normalize_provider_name() == "opencode"
+        lines = [f"<b>{self._CLI_PLATFORM_NAMES[platform]}</b>"]
+        if platform in ("windows", "macos") and self.config.get("cli_isolation", True):
+            lines.append("С включённой изоляцией CLI здесь не запустится. Можно выбрать API-ключ Gemini.")
+        if installed and active:
+            return lines + ["OpenCode <b>найден и уже активен</b>."]
+        if platform == "userland":
+            lines.append("Установка только для тебя, без root. На телефоне лучше начать с бесплатного API-ключа Gemini.")
+        elif platform == "wsl":
+            lines.append("Устанавливай и входи внутри WSL2, не в Windows. Держи Heroku в <code>~</code>, вне <code>/mnt/c</code>.")
+        elif platform == "windows":
+            lines.append("Eval и скрипты доступны только в Linux и WSL.")
+        if installed:
+            lines.append("OpenCode <b>найден</b>. Нажми «Открыть OpenCode» → «Выбрать».")
+            return lines
+
+        if has_npm:
+            lines.append("Нажми «Установить OpenCode»." if active else "Нажми «Установить OpenCode» → «Выбрать».")
+        elif platform == "windows":
+            lines.append("Установи Node.js с npm. Открой cmd и выполни")
+        elif platform == "userland":
+            lines.append("Установи npm через apt. Затем выполни в UserLAnd")
+        else:
+            lines.append("Выполни в терминале")
+        if platform == "userland" or (platform == "wsl" and has_npm):
+            command = _OC_USER_INSTALL
+        elif has_npm or platform == "windows":
+            command = _OC_GLOBAL_INSTALL
+        else:
+            command = _OC_TERMINAL_INSTALL
+        lines.append(("Или вручную - " if has_npm else "") + f"<code>{command}</code>")
+        if not active and not has_npm:
+            lines.append("Затем нажми «Открыть OpenCode» → «Выбрать».")
+        return lines
+
     def _guide_pages(self) -> tuple:
         return tuple(_GUIDE_PAGES)
 
     def _setup_entry_row(self) -> list:
         return [
-            {"text": "🚀 Настроить за 3 шага", "callback": self._setup_cb, "args": ("access",)},
+            {"text": "🚀 Настроить за 4 шага", "callback": self._setup_cb, "args": ("access",)},
             {"text": "❓ Инструкция", "callback": self._guide_cb, "args": ("",)},
         ]
 
@@ -58269,7 +59867,7 @@ class GuideMixin:
         close = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
         if step == "access":
             lines = [
-                "🌉 <b>Шаг 1 из 3. Доступ к Telegram</b>",
+                "🌉 <b>Шаг 1 из 4. Доступ к Telegram</b>",
                 "Можно ли модели по твоей просьбе работать с твоим Telegram?",
                 "• <b>Не нужен</b> - только отвечает на вопросы.",
                 "• <b>Только читать</b> - ищет и читает чаты. Прочитанное уходит провайдеру ИИ.",
@@ -58280,14 +59878,14 @@ class GuideMixin:
                     [choice("✏️ Читать и действовать", "full")]]
         elif step == "memory":
             lines = [
-                "💾 <b>Шаг 2 из 3. Память</b>",
+                "💾 <b>Шаг 2 из 4. Память</b>",
                 "• <b>Своя в каждом чате</b> - разговоры не смешиваются.",
                 "• <b>Одна на все чаты</b> - помнит всё везде; сказанное в одном чате может всплыть в другом.",
             ]
             rows = [[choice("💬 Своя в каждом чате", "chat"), choice("🌐 Одна на все чаты", "global")]]
         elif step == "timezone":
             lines = [
-                "⏱ <b>Шаг 3 из 3. Часовой пояс</b>",
+                "⏱ <b>Шаг 3 из 4. Часовой пояс</b>",
                 "Чтобы модель знала, который у тебя час.",
                 f"Сейчас: <code>{utils.escape_html(str(self.config['timezone']))}</code>",
             ]
@@ -58297,6 +59895,35 @@ class GuideMixin:
                 {"text": "✏️ Другой", "input": "Например Europe/Minsk", "handler": self._setup_zone_input},
                 choice("✅ Оставить как есть", ""),
             ])
+        elif step == "cli":
+            oc_bin = ""
+            with contextlib.suppress(Exception):
+                oc_bin = self._get_cli_binary("opencode")
+            has_npm = not oc_bin and bool(gnx_paths.find_npm())
+            lines = [
+                "🖥 <b>Шаг 4 из 4. CLI-агенты</b>",
+                "Шаг необязательный. Чтобы пропустить его, нажми «Готово».",
+                "По умолчанию выбрана бесплатная модель OpenCode Zen. "
+                "Другие модели могут списывать деньги с баланса по API-ключу.",
+                "",
+                *self._opencode_setup_lines(bool(oc_bin), has_npm),
+                "",
+                f"Подписки (agy, Claude Code, Codex) - <code>{self._hint('gsubs')}</code>.",
+                "<i>На один CLI-запрос нужно около 400 МБ RAM.</i>",
+            ]
+            rows = [
+                [
+                    {"text": "🖥 Открыть OpenCode", "callback": self._gcfg_cli_open_cb, "args": ("opencode",)},
+                    {"text": "📦 Все CLI-агенты", "callback": self._gcfg_cli_home_cb},
+                ],
+                [
+                    {"text": f"💸 Подписки ({self._hint('gsubs', html=False)})", "callback": self._onboard_subs_cb},
+                    choice("✅ Готово", "skip"),
+                ],
+            ]
+            if has_npm:
+                rows.insert(0, [{"text": "📦 Установить OpenCode", "callback": self._gcfg_cli_install_cb,
+                                 "args": ("opencode",)}])
         else:
             lines = ["✅ <b>Настроено</b>", "Спроси что-нибудь: <code>.g привет</code>.",
                      "Всё это можно поменять в настройках."]
@@ -58320,15 +59947,17 @@ class GuideMixin:
         if step == "memory":
             self.config["global_memory"] = value == "global"
             return await self._setup_cb(call, "timezone")
-        if value:
-            self.config["timezone"] = value
+        if step == "timezone":
+            if value:
+                self.config["timezone"] = value
+            return await self._setup_cb(call, "cli")
         await self._setup_cb(call, "done")
 
     async def _setup_zone_input(self, call: InlineCall, query: str = None, *args, **kwargs):
         zone = str(query or "").strip()
         if zone in pytz.all_timezones_set:
             self.config["timezone"] = zone
-            return await self._setup_cb(call, "done")
+            return await self._setup_cb(call, "cli")
         await self._adv_show(call, self._setup_view(
             "timezone", f"⚠️ Такого пояса нет: <code>{utils.escape_html(zone[:60])}</code>. Пример: Europe/Minsk."))
 ''')
@@ -58661,7 +60290,7 @@ import html
 from heroku import utils
 from pathlib import Path
 from gnx.ui import placeholders as gnx_placeholders
-from ..base import GENERATED_FILE_RE, _scrub_secrets, _scrub_secrets_deep
+from ..base import GENERATED_FILE_RE, _scrub_secrets, _scrub_secrets_deep, logger
 
 
 class UiResponseMixin:
@@ -59054,6 +60683,29 @@ class UiResponseMixin:
         raw_caption = title_html or f"{style['icon']} <b>{utils.escape_html(self._provider_label(provider))}</b> · <code>{utils.escape_html(str(model))}</code>"
         raw_caption += "\n<b>Ответ слишком длинный, отправляю файлом.</b>"
         caption = self._normalize_tg_emoji(raw_caption)
+        if hasattr(self, "_is_bot_pm_chat"):
+            is_bot_pm = self._is_bot_pm_chat(target_entity)
+        else:
+            bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+            is_bot_pm = False
+            if isinstance(bot_id, int) and bot_id > 0:
+                cand = target_entity
+                if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+                    cand = cand.user_id
+                elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+                    cand = cand.id
+                try:
+                    is_bot_pm = int(cand) == bot_id
+                except (TypeError, ValueError):
+                    is_bot_pm = False
+        if is_bot_pm:
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot_client is not None and isinstance(owner_id, int) and owner_id > 0 and hasattr(bot_client, "send_file"):
+                await bot_client.send_file(owner_id, file_buf, caption=caption)
+                return
+            logger.warning("answer file: skipping bot PM send without bot client to avoid self-trigger loop")
+            return
         await self.client.send_file(target_entity, file_buf, caption=caption, reply_to=reply_to)
 
     def _compose_response_html(
@@ -59157,7 +60809,11 @@ import random
 import contextlib
 from heroku import utils
 from herokutl.tl import functions as tl_functions
-from gnx.ui import placeholders as gnx_placeholders, theme_engine as gnx_theme_engine
+from gnx.ui import (
+    placeholders as gnx_placeholders,
+    rich_media_upload as gnx_rich_media_upload,
+    theme_engine as gnx_theme_engine,
+)
 from ..base import logger
 
 
@@ -59336,7 +60992,9 @@ class UiRichMixin:
                 emoji_id = str(btn.get("emoji_id") or "").strip()
                 if emoji_id.isdigit():
                     label = f'<tg-emoji emoji-id="{emoji_id}">{emoji_chars.get(emoji_id, "⭐")}</tg-emoji> {label}'
-                if "url" in btn:
+                if btn.get("disabled"):
+                    attrs = 'type="disabled"'
+                elif "url" in btn:
                     attrs = f'type="url" url="{_attr(str(btn["url"]))}"'
                 elif "_callback_data" in btn:
                     attrs = f'type="callback_data" data="{_attr(str(btn["_callback_data"]))}"'
@@ -59349,7 +61007,7 @@ class UiRichMixin:
                 else:
                     continue
                 style = str(btn.get("style") or "")
-                if style in {"primary", "danger", "success"}:
+                if style in {"primary", "danger", "success"} or (style == "link" and 'type="callback_data"' in attrs):
                     attrs += f' style="{style}"'
                 cells.append(f"<tg-button {attrs}>{label}</tg-button>")
             flat.extend(cells)
@@ -59434,8 +61092,26 @@ class UiRichMixin:
             parts.append(buttons)
         return "\n\n".join(parts)
 
+    def _rich_confirm_block(self, confirm: dict) -> str:
+        if not isinstance(confirm, dict) or not confirm.get("html"):
+            return ""
+        parts = []
+        body = self._rich_blocks_from_tg_html(str(confirm["html"]))
+        if body:
+            parts.append(body)
+        buttons = self._rich_buttons_html(confirm.get("rows"))
+        if buttons:
+            parts.append(buttons)
+        return "\n\n".join(parts)
+
     _MODEL_BUTTON_TAG = re.compile(r"""(<tg-button\b(?:[^<>"']|"[^"]{0,1500}"|'[^']{0,1500}'){0,1500}>)|<tg-button""", re.I)
     _MODEL_BUTTON_ATTR = re.compile(r"""(?<![^\s"'<>/=])(?P<name>[^\s"'<>/=]+)(?P<eq>\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s>]+)""")
+    _MODEL_MD_IMAGE_RE = re.compile(r"""!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)""")
+    _MODEL_HTML_MEDIA_TAG_RE = re.compile(
+        r"""<(img|video|audio|source|tg-document)\b((?:[^<>"']|"[^"]{0,1500}"|'[^']{0,1500}'){0,1500})>""",
+        re.I,
+    )
+    _MODEL_SRC_ATTR_RE = re.compile(r"""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
 
     @classmethod
     def _rich_tame_model_buttons(cls, body: str) -> str:
@@ -59443,8 +61119,23 @@ class UiRichMixin:
             return body
 
         def attribute(match):
-            if html.unescape(match.group("name")).strip().lower() == "data":
+            name = html.unescape(match.group("name")).strip().lower()
+            raw_val = html.unescape(match.group("value").strip().strip("\"'")).strip().lower()
+            if name == "data":
                 return f'{match.group("name")}{match.group("eq")}"gemini:noop"'
+            if name == "type" and raw_val in {
+                "switch_inline_query_current_chat",
+                "switch_inline_query",
+                "switch_inline_query_chosen_chat",
+                "web_app",
+                "login_url",
+                "copy_text",
+            }:
+                return f'{match.group("name")}{match.group("eq")}"disabled"'
+            if name in {"query", "forward-text", "text"}:
+                return ""
+            if name == "style" and raw_val == "link":
+                return ""
             return match.group(0)
 
         def tame(match):
@@ -59454,6 +61145,61 @@ class UiRichMixin:
 
         return cls._MODEL_BUTTON_TAG.sub(tame, body)
 
+    @classmethod
+    def _rich_allowed_media_src(cls, src: str, allowed_ids: set[str], *, live: bool = False) -> bool:
+        s = html.unescape(str(src or "").strip())
+        if re.fullmatch(r"tg://emoji\?id=\d{5,20}", s, flags=re.I):
+            return True
+        if re.fullmatch(r"tg://time\?[^<>\"'\s]+", s, flags=re.I):
+            return True
+        if live or not allowed_ids:
+            return False
+        m = re.fullmatch(r"tg://(?:photo|video|audio|document)\?id=([A-Za-z0-9_-]{1,64})", s, flags=re.I)
+        return bool(m and m.group(1) in allowed_ids)
+
+    @classmethod
+    def _rich_sanitize_model_media(cls, body: str, allowed_ids: set[str] | None = None, *, live: bool = False) -> str:
+        text = str(body or "")
+        if not text:
+            return text
+        allowed = set(allowed_ids or ())
+
+        def md_repl(m):
+            alt, url = m.group(1), m.group(2)
+            if cls._rich_allowed_media_src(url, allowed, live=live):
+                return m.group(0)
+            if re.match(r"^https?://", url, flags=re.I):
+                label = alt.strip() or "media"
+                return f"[{label}]({url})"
+            label = alt.strip() or "[вложение]"
+            return utils.escape_html(label)
+
+        def html_repl(m):
+            attrs = m.group(2) or ""
+            sm = cls._MODEL_SRC_ATTR_RE.search(attrs)
+            src = next((g for g in sm.groups() if g is not None), "") if sm else ""
+            if src and cls._rich_allowed_media_src(src, allowed, live=live):
+                return m.group(0)
+            return html.escape(m.group(0), quote=False)
+
+        if "![" in text:
+            text = cls._MODEL_MD_IMAGE_RE.sub(md_repl, text)
+        if any(tok in text.lower() for tok in ("<img", "<video", "<audio", "<source", "<tg-document")):
+            text = cls._MODEL_HTML_MEDIA_TAG_RE.sub(html_repl, text)
+        return text
+
+    @staticmethod
+    def _rich_close_live_blocks(body: str) -> str:
+        if body.count("```") % 2:
+            body += "\n```"
+        opened = len(re.findall(r"<details\b[^>]*>", body, flags=re.I))
+        closed = len(re.findall(r"</details\s*>", body, flags=re.I))
+        if opened > closed:
+            body += "\n" + ("</details>" * (opened - closed))
+        if body.count("$$") % 2:
+            body += "\n$$"
+        return body
+
     _EMOJI_INNER_FORBIDDEN = re.compile(r"""[A-Za-z<>"'=&/\\]""")
 
     @classmethod
@@ -59461,11 +61207,88 @@ class UiRichMixin:
         text = text or ""
         return "\u200b" if not text or cls._EMOJI_INNER_FORBIDDEN.search(text) else text
 
+    _RICH_COPY_CODE_LANGS = frozenset({
+        "bash", "sh", "shell", "zsh", "python", "py", "sql", "json", "yaml", "yml",
+        "toml", "ini", "dockerfile", "nginx", "js", "javascript", "ts", "typescript",
+        "go", "rust", "c", "cpp", "diff",
+    })
+    _RICH_NOAUTOLINK_PATH_RE = re.compile(r"(?:/(?:etc|var|usr|root|tmp|opt|home|bin|proc|sys)/|\$[A-Z_]{3,})")
+    _RICH_SOURCES_BLOCK_RE = re.compile(
+        r"(?ms)^<b>Источники:</b>\s*\n((?:\d+\.\s+.+?\s+-\s+https?://\S+\s*\n?)+)"
+    )
+    _RICH_SOURCE_LINE_RE = re.compile(r"^\d+\.\s+(.+?)\s+-\s+(https?://\S+)\s*$")
+
+    @classmethod
+    def _rich_sources_to_footnotes(cls, body: str) -> str:
+        text = str(body or "")
+        if "<b>Источники:</b>" not in text:
+            return text
+
+        def repl(m):
+            lines = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
+            refs, defs = [], []
+            for idx, line in enumerate(lines, 1):
+                lm = cls._RICH_SOURCE_LINE_RE.match(line)
+                if not lm:
+                    return m.group(0)
+                title = lm.group(1).strip().replace("[", "(").replace("]", ")")
+                url = lm.group(2).strip()
+                fid = f"src{idx}"
+                refs.append(f"[^{fid}]")
+                defs.append(f"[^{fid}]: [{title}]({url})")
+            if not defs:
+                return m.group(0)
+            return "Источники: " + " ".join(refs) + "\n\n" + "\n".join(defs)
+
+        return cls._RICH_SOURCES_BLOCK_RE.sub(repl, text)
+
+    @classmethod
+    def _rich_code_copy_buttons(cls, body: str) -> str:
+        text = str(body or "")
+        if "```" not in text:
+            return ""
+        snippets = []
+        seen = set()
+        for m in re.finditer(r"(?m)^```[ \t]*([A-Za-z0-9_+.-]+)[ \t]*\n(.*?)\n```[ \t]*$", text, flags=re.S):
+            lang = m.group(1).strip().lower()
+            if lang not in cls._RICH_COPY_CODE_LANGS:
+                continue
+            code = m.group(2).strip()
+            if not (8 <= len(code) <= 250) or code in seen:
+                continue
+            seen.add(code)
+            snippets.append(code)
+            if len(snippets) >= 2:
+                break
+        if not snippets:
+            return ""
+        from html import escape as _attr
+        cells = []
+        for idx, code in enumerate(snippets, 1):
+            label = "📋 Копировать код" if len(snippets) == 1 else f"📋 Копировать #{idx}"
+            cells.append(f'<tg-button type="copy_text" text="{_attr(code, quote=True)}">{label}</tg-button>')
+        return '<tg-button-row align="left">' + "".join(cells) + "</tg-button-row>"
+
+    @classmethod
+    def _rich_needs_noautolink(cls, body: str) -> bool:
+        text = str(body or "")
+        if not text:
+            return False
+        has_code = "```" in text or "`" in text
+        return bool(has_code and cls._RICH_NOAUTOLINK_PATH_RE.search(text))
+
     def _compose_rich_markdown(self, *, provider, model, request_text, result_text, mem_indicator, elapsed,
                                input_tokens, output_tokens, attempt, search_icon="", tool_trace=None,
-                               extra_html="", buttons=None, live=False, ask=None, inline_buttons=None, inline_place="blocks") -> str:
+                               extra_html="", buttons=None, live=False, ask=None, confirm=None, inline_buttons=None,
+                               inline_place="blocks", attachments=None, omit_empty_placeholder=False) -> str:
+        staged = [
+            a for a in (attachments or [])
+            if isinstance(a, dict) and gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))
+        ][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+        allowed_ids = {str(a["id"]) for a in staged}
         body = self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip())
-        if not body and not live:
+        body = self._rich_sanitize_model_media(body, allowed_ids=allowed_ids, live=live)
+        if not body and not live and not staged:
             return ""
         tools_used = self._tool_trace_count(tool_trace) if tool_trace else 0
         mem = str(mem_indicator or "").strip()
@@ -59474,9 +61297,9 @@ class UiRichMixin:
         try:
             title = self._response_title_html(
                 provider, model, elapsed, attempt=attempt, is_live=live,
-                input_tokens=0 if live else int(input_tokens or 0),
-                output_tokens=0 if live else int(output_tokens or 0),
-                tool_count=0 if live else tools_used,
+                input_tokens=int(input_tokens or 0),
+                output_tokens=int(output_tokens or 0),
+                tool_count=tools_used,
                 memory_hint=re.sub(r"<[^>]+>", "", mem).strip() if self._is_minimal_layout() else "",
             )
         except Exception:
@@ -59499,14 +61322,33 @@ class UiRichMixin:
         parts = [f"<p>{title} {title_button}</p>" if title_button else f"<p>{title}</p>"]
         if body:
             body = self._rich_safe_emoji(body, live=live)
-            if live and body.count("```") % 2:
-                body += "\n```"
+            if live:
+                body = self._rich_close_live_blocks(body)
+            else:
+                body = self._rich_sources_to_footnotes(body)
             parts.append(body)
-        else:
+        elif not omit_empty_placeholder:
             parts.append("<p><i>" + ("агент выполняет действия…" if tool_trace else "думаю…") + "</i></p>")
+        if staged:
+            if live:
+                parts.append(f"<p><i>📎 Подготовлено вложений: {len(staged)}</i></p>")
+            else:
+                att_blocks = gnx_rich_media_upload.render_rich_attachment_blocks(staged, body)
+                if att_blocks:
+                    parts.append(att_blocks)
+        if not live and body:
+            if buttons is not None:
+                copy_row = self._rich_code_copy_buttons(body)
+                if copy_row:
+                    parts.append(copy_row)
+            if len(body) > 5000:
+                parts.append('<p><a href="#">↑ Наверх</a></p>')
         ask_block = self._rich_ask_block(ask) if ask else ""
         if ask_block:
             parts.append(ask_block)
+        confirm_block = self._rich_confirm_block(confirm) if confirm else ""
+        if confirm_block:
+            parts.append(confirm_block)
         if extra_html and not live:
             parts.append(self._rich_blocks_from_tg_html(str(extra_html)))
         prompt = str(request_text or "").strip()
@@ -59550,11 +61392,23 @@ class UiRichMixin:
             if not live:
                 return ""
             over = len(markdown) - self._RICH_MAX_CHARS + 200
+            if len(body) <= over:
+                return ""
+            cut = over
+            lt = body.rfind("<", 0, cut)
+            gt_before = body.rfind(">", 0, cut)
+            if lt > gt_before:
+                gt_after = body.find(">", cut)
+                if gt_after != -1:
+                    cut = gt_after + 1
+            if len(body) <= cut:
+                return ""
             return self._compose_rich_markdown(
-                provider=provider, model=model, request_text=request_text, result_text="…" + body[over:],
+                provider=provider, model=model, request_text=request_text, result_text="…" + body[cut:],
                 mem_indicator=mem_indicator, elapsed=elapsed, input_tokens=input_tokens, output_tokens=output_tokens,
-                attempt=attempt, search_icon=search_icon, tool_trace=tool_trace, live=True, ask=ask,
-            ) if len(body) > over else ""
+                attempt=attempt, search_icon=search_icon, tool_trace=tool_trace, live=True, ask=ask, confirm=confirm,
+                attachments=staged, omit_empty_placeholder=omit_empty_placeholder,
+            )
         return markdown
 
     @classmethod
@@ -59575,18 +61429,21 @@ class UiRichMixin:
         cache = self.__dict__.setdefault("_rich_emoji_alts", {})
         ids = {m.group(1).strip() for m in self._RICH_EMOJI_TAG_RE.finditer(markdown)}
         valid = {i for i in ids if i.isdigit() and int(i) < 2 ** 63}
-        missing = sorted(int(i) for i in valid if i not in cache)[:200]
+        missing = sorted(int(i) for i in valid if i not in cache)
         if missing:
+            found = {}
             try:
-                request = tl_functions.messages.GetCustomEmojiDocumentsRequest(document_id=missing)
-                docs = await self.client(request)
+                for start in range(0, len(missing), 200):
+                    chunk = missing[start:start + 200]
+                    request = tl_functions.messages.GetCustomEmojiDocumentsRequest(document_id=chunk)
+                    docs = await self.client(request)
+                    for d in docs or []:
+                        found[str(getattr(d, "id", ""))] = next(
+                            (a.alt for a in getattr(d, "attributes", []) if hasattr(a, "alt")), ""
+                        )
             except Exception as exc:
                 logger.info("rich: premium emoji could not be checked: %s", str(exc)[:200])
                 return None
-            found = {
-                str(getattr(d, "id", "")): next((a.alt for a in getattr(d, "attributes", []) if hasattr(a, "alt")), "")
-                for d in docs or []
-            }
             cache.update({str(i): found.get(str(i), "") for i in missing})
         unknown = sorted(i for i in ids if not cache.get(i))
         if unknown:
@@ -59615,30 +61472,724 @@ class UiRichMixin:
                 if not refused(exc):
                     raise
         logger.info("rich: an emoji was refused, sending without premium emoji")
-        await send(self._rich_without_premium_emoji(markdown))
+        return await send(self._rich_without_premium_emoji(markdown))
 
-    async def _send_rich_final(self, target, markdown: str, buttons=None) -> bool:
-        if target is None or not markdown:
+    def _is_owner_bot_pm_draft(self, chat_id, message=None, *, impersonation_mode: bool = False) -> bool:
+        if impersonation_mode or not self._rich_enabled() or not self.config.get("streaming", True):
+            return False
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        owner_id = getattr(self, "tg_id", None)
+        if not (isinstance(bot_id, int) and bot_id > 0 and isinstance(owner_id, int) and owner_id > 0):
+            return False
+        if chat_id != bot_id:
+            return False
+        if message is not None and not (getattr(message, "out", False) or getattr(message, "sender_id", None) == owner_id):
+            return False
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        return bool(bot is not None and getattr(bot, "client", None) is not None and hasattr(bot, "send_rich_message"))
+
+    def _ensure_rich_draft_stop_handler(self) -> None:
+        if getattr(self, "_rich_draft_stop_handler_installed", False):
+            return
+        bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+        if bot_client is None or not hasattr(bot_client, "add_event_handler"):
+            return
+        try:
+            from herokutl import events as tl_events
+            from herokutl.tl import types as tl_types
+        except Exception:
+            return
+        update_cls = getattr(tl_types, "UpdateUserTyping", None)
+        if update_cls is None:
+            return
+
+        async def _on_raw_typing(event):
+            owner_id = getattr(self, "tg_id", None)
+            if not owner_id or getattr(event, "user_id", None) != owner_id:
+                return
+            action = getattr(event, "action", None)
+            if type(action).__name__ != "SendMessageStopDraftAction":
+                return
+            rid = getattr(action, "random_id", None)
+            drafts = getattr(self, "_active_rich_drafts", None) or {}
+            info = drafts.get(rid)
+            if not isinstance(info, dict):
+                return
+            info["stopped_by_user"] = True
+            ev = info.get("cancel_event")
+            if ev is not None and hasattr(ev, "set"):
+                ev.set()
+            sess = info.get("session")
+            if sess is None and info.get("chat_id") is not None and hasattr(self, "_match_session_key"):
+                sess = (getattr(self, "_request_sessions", None) or {}).get(self._match_session_key(info.get("chat_id")))
+            if isinstance(sess, dict) and hasattr(self, "_terminate_request_session"):
+                await self._terminate_request_session(sess, info.get("chat_id"), notify_bot_pm=True)
+
+        try:
+            bot_client.add_event_handler(_on_raw_typing, tl_events.Raw(types=(update_cls,)))
+            self._rich_draft_stop_handler_installed = True
+        except Exception as exc:
+            logger.debug("rich: could not install draft stop handler: %s", exc)
+
+    async def _send_rich_bot_pm_final(
+        self,
+        markdown: str,
+        buttons=None,
+        *,
+        attachments=None,
+        noautolink: bool | None = None,
+    ) -> bool:
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        if not (isinstance(owner_id, int) and owner_id > 0 and bot is not None and hasattr(bot, "send_rich_message") and markdown):
+            return False
+        staged = [
+            a for a in (attachments or [])
+            if isinstance(a, dict) and gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))
+        ][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+        try:
+            from herokutl.tl import types as tl_types
+
+            refs = gnx_rich_media_upload.find_referenced_rich_media_ids(markdown)
+            to_upload = [a for a in staged if str(a["id"]) in refs][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+            uploaded_files = []
+            if to_upload:
+                bot_client = getattr(bot, "client", None)
+                if bot_client is None or not hasattr(bot_client, "upload_file"):
+                    logger.warning("rich bot PM: bot client cannot upload rich media, using HTML + send_file")
+                    return False
+                peer = await self._rich_bot_upload_peer(bot_client)
+                for item in to_upload:
+                    uploaded_files.append(
+                        await gnx_rich_media_upload.upload_rich_attachment(
+                            bot_client, peer, item, owner_key="inline_bot"
+                        )
+                    )
+            markup = self.inline.generate_markup(buttons) if buttons else None
+            await self._rich_send_keeping_emoji(
+                lambda body: bot.send_rich_message(
+                    owner_id,
+                    rich_message=tl_types.InputRichMessageMarkdown(
+                        markdown=body,
+                        noautolink=bool(noautolink) if noautolink is not None else None,
+                        files=uploaded_files or None,
+                    ),
+                    reply_markup=markup,
+                ),
+                markdown,
+            )
+            return True
+        except Exception as exc:
+            if "PeerIdInvalid" in type(exc).__name__ or "PEER_ID_INVALID" in str(exc).upper():
+                self._rich_bot_upload_peer_cache = None
+            logger.warning("rich bot PM: send_rich_message failed (%s): %s", type(exc).__name__, str(exc)[:300])
+            return False
+
+    async def _send_rich_draft(
+        self,
+        peer,
+        markdown: str,
+        draft_id: int,
+        *,
+        can_stop: bool = True,
+        keep_on_stop: bool = True,
+        top_msg_id: int | None = None,
+        client=None,
+    ) -> bool:
+        from herokutl.tl import types as tl_types
+
+        tg = client or getattr(getattr(self, "inline", None), "bot", None)
+        tg_client = getattr(tg, "client", tg)
+        if tg_client is None or not draft_id or not markdown:
+            return False
+        if not hasattr(tl_types, "InputSendMessageRichMessageDraftAction") or not hasattr(tl_functions.messages, "SetTypingRequest"):
             return False
         try:
-            inline_id = self._inline_id_of(target)
-            bot = getattr(getattr(self, "inline", None), "bot", None)
-            if inline_id and bot is not None and hasattr(bot, "edit_rich_message"):
-                markup = self.inline.generate_markup(buttons) if buttons else None
+            input_peer = await tg_client.get_input_entity(peer)
+            action = tl_types.InputSendMessageRichMessageDraftAction(
+                rich_message=tl_types.InputRichMessageMarkdown(markdown=str(markdown)),
+                can_stop=bool(can_stop) or None,
+                keep_on_stop=bool(keep_on_stop) or None,
+                random_id=int(draft_id),
+            )
+            await tg_client(tl_functions.messages.SetTypingRequest(
+                peer=input_peer,
+                action=action,
+                top_msg_id=top_msg_id,
+            ))
+            return True
+        except Exception as exc:
+            logger.warning("rich: draft failed (%s): %s", type(exc).__name__, str(exc)[:250])
+            return False
+
+    async def _clear_rich_draft(self, peer=None, *, client=None) -> bool:
+        target = peer if peer is not None else getattr(self, "tg_id", None)
+        tg = client or getattr(getattr(self, "inline", None), "bot", None)
+        tg_client = getattr(tg, "client", tg)
+        if tg_client is None or not target:
+            return False
+        try:
+            from herokutl.tl import types as tl_types
+
+            cancel_cls = getattr(tl_types, "SendMessageCancelAction", None)
+            if cancel_cls is None or not hasattr(tl_functions.messages, "SetTypingRequest"):
+                return False
+            input_peer = await tg_client.get_input_entity(target)
+            await tg_client(tl_functions.messages.SetTypingRequest(
+                peer=input_peer,
+                action=cancel_cls(),
+            ))
+            return True
+        except Exception as exc:
+            logger.debug("rich: clear draft failed (%s): %s", type(exc).__name__, str(exc)[:200])
+            return False
+
+    async def _send_bot_pm_notice(self, html_text: str, *, rich_markdown: str | None = None) -> bool:
+        owner_id = getattr(self, "tg_id", None)
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        if not (isinstance(owner_id, int) and owner_id > 0 and bot is not None):
+            return False
+        if self._rich_enabled() and rich_markdown and hasattr(bot, "send_rich_message"):
+            try:
+                from herokutl.tl import types as tl_types
+
                 await self._rich_send_keeping_emoji(
-                    lambda body: self._rich_edit_inline(target, markdown=body, reply_markup=markup), markdown
+                    lambda body: bot.send_rich_message(
+                        owner_id,
+                        rich_message=tl_types.InputRichMessageMarkdown(markdown=body),
+                    ),
+                    rich_markdown,
+                )
+                return True
+            except Exception as exc:
+                logger.debug("rich bot PM notice failed, falling back to HTML: %s", exc)
+        if not hasattr(bot, "send_message"):
+            return False
+        themed_html = self._apply_ui_theme_text(html_text, promote_leading=True) if hasattr(self, "_apply_ui_theme_text") else html_text
+        try:
+            await bot.send_message(owner_id, themed_html)
+            return True
+        except Exception as exc:
+            if "EMOJI_INVALID" in str(exc).upper():
+                with contextlib.suppress(Exception):
+                    await bot.send_message(owner_id, self._rich_without_premium_emoji(themed_html))
+                    return True
+            logger.debug("bot PM HTML notice failed: %s", exc)
+            return False
+
+    async def _rich_bot_upload_peer(self, bot_client):
+        from herokutl.tl import types as tl_types
+
+        cached = getattr(self, "_rich_bot_upload_peer_cache", None)
+        if cached is not None:
+            return cached
+        candidates = (
+            getattr(self, "tg_id", None),
+            getattr(getattr(self, "inline", None), "_me", None),
+            getattr(getattr(self, "client", None), "tg_id", None),
+            getattr(getattr(self, "me", None), "id", None),
+        )
+        for cand in candidates:
+            if isinstance(cand, int) and cand > 0 and hasattr(bot_client, "get_input_entity"):
+                try:
+                    peer = await bot_client.get_input_entity(cand)
+                    if peer is not None:
+                        self._rich_bot_upload_peer_cache = peer
+                        return peer
+                except Exception as exc:
+                    logger.debug("rich: bot upload peer lookup failed for %s: %s", cand, exc)
+        return tl_types.InputPeerEmpty()
+
+    async def _send_rich_final(self, target, markdown: str, buttons=None, *, attachments=None, noautolink: bool | None = None) -> bool:
+        if target is None or not markdown:
+            return False
+        staged = [
+            a for a in (attachments or [])
+            if isinstance(a, dict) and gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))
+        ][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+        use_object = bool(staged or noautolink is not None)
+        try:
+            from herokutl.tl import types as tl_types
+
+            inline_id = self._inline_id_of(target)
+            bot_ref = None if inline_id else self._bot_chat_msg_of(target)
+            bot = getattr(getattr(self, "inline", None), "bot", None)
+            if (inline_id or bot_ref) and bot is not None and hasattr(bot, "edit_rich_message"):
+                markup = self.inline.generate_markup(buttons) if buttons else None
+                if not use_object:
+                    await self._rich_send_keeping_emoji(
+                        lambda body: self._rich_edit_inline(target, markdown=body, reply_markup=markup), markdown
+                    )
+                    return True
+                refs = gnx_rich_media_upload.find_referenced_rich_media_ids(markdown)
+                to_upload = [a for a in staged if str(a["id"]) in refs][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+                uploaded_files = []
+                if to_upload:
+                    bot_client = getattr(bot, "client", None)
+                    if bot_client is None or not hasattr(bot_client, "upload_file"):
+                        logger.info("rich: inline bot client cannot upload rich media, using HTML + send_file")
+                        return False
+                    peer = await self._rich_bot_upload_peer(bot_client)
+                    for item in to_upload:
+                        uploaded_files.append(
+                            await gnx_rich_media_upload.upload_rich_attachment(
+                                bot_client, peer, item, owner_key="inline_bot"
+                            )
+                        )
+                await self._rich_send_keeping_emoji(
+                    lambda body: self._rich_edit_inline(
+                        target,
+                        rich_message=tl_types.InputRichMessageMarkdown(
+                            markdown=body,
+                            noautolink=bool(noautolink) if noautolink is not None else None,
+                            files=uploaded_files or None,
+                        ),
+                        reply_markup=markup,
+                    ),
+                    markdown,
                 )
                 return True
             if getattr(target, "peer_id", None) is not None and getattr(target, "out", False) and hasattr(self.client, "edit_rich_message"):
+                if not use_object:
+                    await self._rich_send_keeping_emoji(
+                        lambda body: self.client.edit_rich_message(target.peer_id, target, markdown=body), markdown
+                    )
+                    return True
+                refs = gnx_rich_media_upload.find_referenced_rich_media_ids(markdown)
+                to_upload = [a for a in staged if str(a["id"]) in refs][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+                uploaded_files = []
+                if to_upload:
+                    for item in to_upload:
+                        uploaded_files.append(
+                            await gnx_rich_media_upload.upload_rich_attachment(
+                                self.client, target.peer_id, item, owner_key="userbot"
+                            )
+                        )
                 await self._rich_send_keeping_emoji(
-                    lambda body: self.client.edit_rich_message(target.peer_id, target, markdown=body), markdown
+                    lambda body: self.client.edit_rich_message(
+                        target.peer_id,
+                        target,
+                        rich_message=tl_types.InputRichMessageMarkdown(
+                            markdown=body,
+                            noautolink=bool(noautolink) if noautolink is not None else None,
+                            files=uploaded_files or None,
+                        ),
+                    ),
+                    markdown,
                 )
                 return True
         except Exception as exc:
             if "MessageNotModified" in type(exc).__name__ or "NOT_MODIFIED" in str(exc).upper():
                 return True
-            logger.info("rich: Telegram refused the rich message, using HTML: %s", str(exc)[:200])
+            if "PeerIdInvalid" in type(exc).__name__ or "PEER_ID_INVALID" in str(exc).upper():
+                self._rich_bot_upload_peer_cache = None
+            if staged:
+                logger.warning("rich: failed with %d attachment(s) (%s): %s", len(staged), type(exc).__name__, str(exc)[:300])
+            else:
+                logger.info("rich: Telegram refused the rich message, using HTML: %s", str(exc)[:200])
         return False
+''')
+    _bundle['gnx.ui.rich_media_upload'] = (False, r'''
+from __future__ import annotations
+
+import asyncio
+import io
+import mimetypes
+import re
+from html import escape as _escape_attr
+from pathlib import Path
+from typing import Iterable
+
+from herokutl.tl import functions as tl_functions, types as tl_types
+
+RICH_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+RICH_MEDIA_REF_RE = re.compile(r"tg://(?:photo|video|audio|document)\?id=([A-Za-z0-9_-]{1,64})", re.I)
+RICH_MAX_ATTACHMENTS = 50
+
+_VALID_KINDS = frozenset({"auto", "photo", "video", "audio", "voice", "animation", "document"})
+_PHOTO_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v", ".webm", ".mkv"})
+_ANIM_EXTS = frozenset({".gif"})
+_VOICE_EXTS = frozenset({".ogg", ".opus", ".oga"})
+_AUDIO_EXTS = frozenset({".mp3", ".m4a", ".flac", ".wav", ".aac"})
+
+
+def detect_rich_media_kind(
+    filename: str,
+    mime_type: str = "",
+    raw_bytes: bytes = b"",
+    requested: str = "auto",
+) -> str:
+    req = str(requested or "auto").strip().lower()
+    if req in _VALID_KINDS and req != "auto":
+        return req
+    ext = Path(str(filename or "")).suffix.lower()
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if not mime and filename:
+        mime = str(mimetypes.guess_type(filename)[0] or "").lower()
+    head = bytes(raw_bytes[:16]) if raw_bytes else b""
+
+    if ext in _ANIM_EXTS or mime == "image/gif" or head[:6] in (b"GIF87a", b"GIF89a"):
+        return "animation"
+    if (
+        ext in _PHOTO_EXTS
+        or mime in {"image/jpeg", "image/png", "image/webp"}
+        or head.startswith(b"\xff\xd8\xff")
+        or head.startswith(b"\x89PNG\r\n\x1a\n")
+        or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    ):
+        return "photo"
+    if ext in _VOICE_EXTS or mime in {"audio/ogg", "audio/opus"} or head.startswith(b"OggS"):
+        return "voice"
+    if ext in _AUDIO_EXTS or mime.startswith("audio/"):
+        return "audio"
+    if ext in _VIDEO_EXTS or mime.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def scheme_for_kind(kind: str) -> str:
+    norm = str(kind or "document").strip().lower()
+    if norm == "photo":
+        return "photo"
+    if norm in {"video", "animation"}:
+        return "video"
+    if norm in {"audio", "voice"}:
+        return "audio"
+    return "document"
+
+
+def guess_rich_mime(filename: str, kind: str, mime_type: str = "") -> str:
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if mime:
+        return mime
+    guessed = mimetypes.guess_type(str(filename or ""))[0]
+    if guessed:
+        return guessed
+    return {
+        "photo": "image/jpeg",
+        "video": "video/mp4",
+        "animation": "image/gif",
+        "audio": "audio/mpeg",
+        "voice": "audio/ogg",
+        "document": "application/octet-stream",
+    }.get(kind, "application/octet-stream")
+
+
+def find_referenced_rich_media_ids(text: str) -> set[str]:
+    return {m.group(1) for m in RICH_MEDIA_REF_RE.finditer(str(text or ""))}
+
+
+def format_embed_hint(item: dict) -> str:
+    media_id = str(item.get("id") or "")
+    kind = str(item.get("kind") or "document")
+    scheme = scheme_for_kind(kind)
+    caption = str(item.get("caption") or "").replace('"', "'").replace("\n", " ").strip()
+    if item.get("spoiler") or item.get("credit"):
+        return render_rich_attachment_tag(item)
+    if caption:
+        return f'![](tg://{scheme}?id={media_id} "{caption}")'
+    return f"![](tg://{scheme}?id={media_id})"
+
+
+def _caption_html(caption: str, credit: str) -> str:
+    cap = _escape_attr(str(caption or "").strip(), quote=False)
+    cred = _escape_attr(str(credit or "").strip(), quote=False)
+    if cap and cred:
+        return f"<figcaption>{cap}<cite>{cred}</cite></figcaption>"
+    if cap:
+        return f"<figcaption>{cap}</figcaption>"
+    if cred:
+        return f"<figcaption><cite>{cred}</cite></figcaption>"
+    return ""
+
+
+def _inner_media_tag(item: dict) -> str:
+    media_id = _escape_attr(str(item.get("id") or ""), quote=True)
+    kind = str(item.get("kind") or "document").lower()
+    spoiler = " tg-spoiler" if item.get("spoiler") else ""
+    if kind == "photo":
+        return f'<img src="tg://photo?id={media_id}"{spoiler}/>'
+    if kind in {"video", "animation"}:
+        return f'<video src="tg://video?id={media_id}"{spoiler}></video>'
+    if kind in {"audio", "voice"}:
+        return f'<audio src="tg://audio?id={media_id}"></audio>'
+    return f'<tg-document src="tg://document?id={media_id}"></tg-document>'
+
+
+def render_rich_attachment_tag(item: dict) -> str:
+    tag = _inner_media_tag(item)
+    cap_html = _caption_html(item.get("caption") or "", item.get("credit") or "")
+    if cap_html:
+        return f"<figure>{tag}{cap_html}</figure>"
+    return tag
+
+
+def render_rich_attachment_blocks(attachments: Iterable[dict] | None, body: str = "") -> str:
+    items = [a for a in (attachments or []) if isinstance(a, dict) and RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))]
+    if not items:
+        return ""
+    referenced = find_referenced_rich_media_ids(body)
+    pending = [a for a in items if str(a["id"]) not in referenced]
+    if not pending:
+        return ""
+
+    blocks = []
+    i = 0
+    while i < len(pending):
+        cur = pending[i]
+        grp = str(cur.get("group") or "single").strip().lower()
+        kind = str(cur.get("kind") or "document").lower()
+        if grp in {"collage", "slideshow"} and kind in {"photo", "video", "animation"}:
+            run = [cur]
+            j = i + 1
+            while j < len(pending):
+                nxt = pending[j]
+                nxt_grp = str(nxt.get("group") or "single").strip().lower()
+                nxt_kind = str(nxt.get("kind") or "document").lower()
+                if nxt_grp == grp and nxt_kind in {"photo", "video", "animation"}:
+                    run.append(nxt)
+                    j += 1
+                else:
+                    break
+            if len(run) >= 2:
+                tag_name = "tg-collage" if grp == "collage" else "tg-slideshow"
+                inner = "".join(_inner_media_tag(x) for x in run)
+                cap_text = next((str(x.get("caption") or "").strip() for x in run if x.get("caption")), "")
+                cred_text = next((str(x.get("credit") or "").strip() for x in run if x.get("credit")), "")
+                cap_html = _caption_html(cap_text, cred_text)
+                blocks.append(f"<{tag_name}>{inner}{cap_html}</{tag_name}>")
+                i = j
+                continue
+        blocks.append(render_rich_attachment_tag(cur))
+        i += 1
+    return "\n\n".join(blocks)
+
+
+def build_rich_document_attributes(item: dict) -> list:
+    filename = str(item.get("filename") or "file").strip() or "file"
+    kind = str(item.get("kind") or "document").lower()
+    attrs = [tl_types.DocumentAttributeFilename(file_name=filename)]
+    if kind == "video":
+        attrs.append(
+            tl_types.DocumentAttributeVideo(
+                duration=float(item.get("duration") or 0.0),
+                w=int(item.get("width") or 0),
+                h=int(item.get("height") or 0),
+                supports_streaming=True,
+            )
+        )
+    elif kind == "animation":
+        attrs.append(tl_types.DocumentAttributeAnimated())
+        if item.get("width") or item.get("height") or item.get("duration"):
+            attrs.append(
+                tl_types.DocumentAttributeVideo(
+                    duration=float(item.get("duration") or 0.0),
+                    w=int(item.get("width") or 0),
+                    h=int(item.get("height") or 0),
+                    supports_streaming=True,
+                    nosound=True,
+                )
+            )
+    elif kind == "voice":
+        attrs.append(
+            tl_types.DocumentAttributeAudio(
+                duration=int(item.get("duration") or 0),
+                voice=True,
+            )
+        )
+    elif kind == "audio":
+        attrs.append(
+            tl_types.DocumentAttributeAudio(
+                duration=int(item.get("duration") or 0),
+                voice=False,
+                title=str(item.get("title") or "") or None,
+                performer=str(item.get("performer") or "") or None,
+            )
+        )
+    return attrs
+
+
+_PHOTO_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+_FMT_TO_PHOTO_EXT = {"JPEG": ".jpg", "JPG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+
+
+def ensure_rich_photo_filename(filename: str, fmt: str = "") -> str:
+    raw = str(filename or "photo").strip() or "photo"
+    base = Path(raw.replace("\\", "/")).name or "photo"
+    p = Path(base)
+    ext = p.suffix.lower()
+    fmt_ext = _FMT_TO_PHOTO_EXT.get(str(fmt or "").upper(), "")
+    if fmt_ext:
+        if ext in _PHOTO_UPLOAD_EXTS:
+            stem = p.stem or "photo"
+            if ext == fmt_ext or (fmt_ext == ".jpg" and ext == ".jpeg"):
+                return f"{stem[:max(1, 160 - len(ext))]}{ext}"
+            return f"{stem[:max(1, 160 - len(fmt_ext))]}{fmt_ext}"
+        stem = (p.stem if (ext and len(ext) <= 6) else base) or "photo"
+        return f"{stem[:max(1, 160 - len(fmt_ext))]}{fmt_ext}"
+    if ext in _PHOTO_UPLOAD_EXTS:
+        stem = p.stem or "photo"
+        return f"{stem[:max(1, 160 - len(ext))]}{ext}"
+    new_ext = ".jpg"
+    stem = (p.stem if (ext and len(ext) <= 6) else base) or "photo"
+    return f"{stem[:max(1, 160 - len(new_ext))]}{new_ext}"
+
+
+def _prepare_rich_photo_bytes(
+    data: bytes,
+    filename: str,
+    *,
+    max_side: int = 2560,
+    max_bytes: int = 10_000_000,
+) -> tuple[bytes, str]:
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return data, ensure_rich_photo_filename(filename)
+
+    try:
+        opened = Image.open(io.BytesIO(data))
+    except Exception:
+        return data, ensure_rich_photo_filename(filename)
+
+    img = opened
+    rgba = None
+    canvas = None
+    rgb = None
+    try:
+        fmt = str(img.format or "").upper()
+        transposed = False
+        try:
+            if int(img.getexif().get(274, 1) or 1) != 1:
+                transposed_img = ImageOps.exif_transpose(img)
+                if transposed_img is not None:
+                    img = transposed_img
+                    transposed = True
+        except Exception:
+            pass
+
+        w, h = img.size
+        if (
+            not transposed
+            and w <= max_side
+            and h <= max_side
+            and len(data) <= max_bytes
+            and img.mode == "RGB"
+            and fmt in {"JPEG", "JPG", "PNG", "WEBP"}
+        ):
+            return data, ensure_rich_photo_filename(filename, fmt)
+
+        resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+        img.thumbnail((max_side, max_side), resample)
+
+        has_alpha = (
+            bool(getattr(img, "has_transparency_data", False))
+            or img.mode in {"RGBA", "LA", "PA"}
+            or "transparency" in img.info
+        )
+        if has_alpha:
+            rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+            canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+            canvas.paste(rgba, mask=rgba.split()[-1])
+            rgb = canvas
+        elif img.mode == "I" or img.mode.startswith("I;16"):
+            rgb = img.point(lambda x: x / 257).convert("L").convert("RGB")
+        elif img.mode != "RGB":
+            rgb = img.convert("RGB")
+        else:
+            rgb = img
+
+        out_bytes = b""
+        for quality in (90, 80, 70):
+            out_buf = io.BytesIO()
+            rgb.save(out_buf, format="JPEG", quality=quality, progressive=True)
+            out_bytes = out_buf.getvalue()
+            if len(out_bytes) <= max_bytes:
+                break
+        out_name = ensure_rich_photo_filename(f"{Path(filename).stem or 'photo'}.jpg", "JPEG")
+        return out_bytes, out_name
+    except Exception:
+        return data, ensure_rich_photo_filename(filename)
+    finally:
+        seen: set[int] = set()
+        for obj in (rgb, canvas, rgba, img, opened):
+            if obj is not None and id(obj) not in seen:
+                seen.add(id(obj))
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+
+
+async def upload_rich_attachment(client, peer, item: dict, *, owner_key: str):
+    media_id = str(item.get("id") or "")
+    if not RICH_MEDIA_ID_RE.fullmatch(media_id):
+        raise ValueError(f"Invalid rich media id: {media_id!r}")
+    cache = item.setdefault("_uploaded_cache", {})
+    cached = cache.get(owner_key)
+    if cached is not None:
+        return cached
+
+    data = item.get("data")
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError(f"Empty attachment data for {media_id}")
+    filename = str(item.get("filename") or "file").strip() or "file"
+    kind = str(item.get("kind") or "document").lower()
+    mime = guess_rich_mime(filename, kind, str(item.get("mime_type") or ""))
+
+    raw = bytes(data)
+    if kind == "photo":
+        upload_bytes, upload_name = await asyncio.to_thread(_prepare_rich_photo_bytes, raw, filename)
+    else:
+        upload_bytes, upload_name = raw, filename
+
+    buf = io.BytesIO(upload_bytes)
+    buf.name = upload_name
+    uploaded = await client.upload_file(buf)
+
+    if kind == "photo":
+        input_media = tl_types.InputMediaUploadedPhoto(
+            file=uploaded,
+            spoiler=bool(item.get("spoiler")) or None,
+        )
+        res = await client(tl_functions.messages.UploadMediaRequest(peer=peer, media=input_media))
+        photo = getattr(res, "photo", None)
+        if not isinstance(photo, tl_types.Photo):
+            raise ValueError(f"UploadMediaRequest did not return Photo for {media_id}")
+        rich_file = tl_types.InputRichFilePhoto(
+            id=media_id,
+            photo=tl_types.InputPhoto(
+                id=photo.id,
+                access_hash=photo.access_hash,
+                file_reference=photo.file_reference,
+            ),
+        )
+    else:
+        attrs = build_rich_document_attributes(item)
+        input_media = tl_types.InputMediaUploadedDocument(
+            file=uploaded,
+            mime_type=mime,
+            attributes=attrs,
+            force_file=(kind == "document") or None,
+            nosound_video=(kind == "video") or None,
+            spoiler=bool(item.get("spoiler")) if kind in {"video", "animation"} else None,
+        )
+        res = await client(tl_functions.messages.UploadMediaRequest(peer=peer, media=input_media))
+        doc = getattr(res, "document", None)
+        if not isinstance(doc, tl_types.Document):
+            raise ValueError(f"UploadMediaRequest did not return Document for {media_id}")
+        rich_file = tl_types.InputRichFileDocument(
+            id=media_id,
+            document=tl_types.InputDocument(
+                id=doc.id,
+                access_hash=doc.access_hash,
+                file_reference=doc.file_reference,
+            ),
+        )
+
+    cache[owner_key] = rich_file
+    return rich_file
 ''')
     _bundle['gnx.ui.streaming'] = (False, r'''
 import re
@@ -59648,6 +62199,11 @@ import contextlib
 
 
 class UiStreamingMixin:
+    @staticmethod
+    def _estimate_live_tokens(text: str) -> int:
+        raw = str(text or "")
+        return max(1, int(len(raw) / 3.5)) if raw else 0
+
     def _clean_stream_chunk(self, text: str) -> str:
         raw = str(text or "")
         if not raw:
@@ -59722,7 +62278,7 @@ class UiStreamingMixin:
                                 status_task=st_task, chat_id=state.get("chat_id")
                             )
                             state["status_msg"] = resolved
-                            if not (resolved or call) and state.get("ask"):
+                            if not (resolved or call) and (state.get("ask") or state.get("confirm")):
                                 state["rich_failed"] = True
                             if not state.get("stopped") and state.get("pending") and (resolved or call):
                                 await _do_render(force=True)
@@ -59733,8 +62289,9 @@ class UiStreamingMixin:
                 )
                 state["status_msg"] = status_msg
                 target = status_msg or call
-            if not target:
-                if state.get("ask"):
+            use_bot_draft = bool(state.get("bot_pm_draft") and not state.get("draft_failed"))
+            if not target and not use_bot_draft:
+                if state.get("ask") or state.get("confirm"):
                     state["rich_failed"] = True
                 return
             now = time.time()
@@ -59763,12 +62320,53 @@ class UiStreamingMixin:
                 res_text = cur_text if cur_text else ("<i>агент выполняет действия...</i>" if cur_trace else "<i>думаю...</i>")
                 calc_elapsed = round(state.get("last_elapsed") or (state["ts"] - (state.get("t_start") or state["ts"])), 1)
                 cur_mem = state.get("mem_indicator", mem_indicator)
+                live_in = int(state.get("input_tokens") or 0)
+                live_out = int(state.get("output_tokens") or 0) or (self._estimate_live_tokens(cur_text) if cur_text else 0)
+                if use_bot_draft and state.get("draft_id") and self._rich_enabled():
+                    rich_live = self._compose_rich_markdown(
+                        provider=provider, model=model, request_text=request_text, result_text=cur_text,
+                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
+                        attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
+                        ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
+                        omit_empty_placeholder=True,
+                    )
+                    if rich_live:
+                        active_step = next(
+                            (
+                                str(x.get("action") or "").strip()
+                                for x in reversed(cur_trace[-2:])
+                                if isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
+                            ),
+                            "",
+                        )
+                        thinking_note = ""
+                        if active_step:
+                            thinking_note = f"<tg-thinking>выполняю: {active_step}…</tg-thinking>"
+                        elif not cur_text:
+                            thinking_note = "<tg-thinking>формирую ответ…</tg-thinking>" if cur_trace else "<tg-thinking>выполняю запрос…</tg-thinking>"
+                        draft_md = rich_live
+                        if thinking_note:
+                            head_body = rich_live.split("\n\n", 1)
+                            if len(head_body) == 2:
+                                draft_md = f"{head_body[0]}\n\n{thinking_note}\n\n{head_body[1]}"
+                            else:
+                                draft_md = f"{rich_live.rstrip()}\n\n{thinking_note}\n"
+                        if state.get("stopped") or draft_md == state.get("last_body"):
+                            return
+                        if await self._send_rich_draft(self.tg_id, draft_md, int(state["draft_id"]), can_stop=True, keep_on_stop=True):
+                            state["last_body"] = draft_md
+                            return
+                        state["draft_failed"] = True
+                        if not target:
+                            return
+                if not target:
+                    return
                 if self._rich_enabled() and not state.get("rich_failed"):
                     rich_live = self._compose_rich_markdown(
                         provider=provider, model=model, request_text=request_text, result_text=cur_text,
-                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=0, output_tokens=0,
+                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
-                        ask=state.get("ask"),
+                        ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
                     )
                     if rich_live:
                         if state.get("stopped") or rich_live == state.get("last_body"):
@@ -59779,7 +62377,7 @@ class UiStreamingMixin:
                             state["last_body"] = rich_live
                             return
                         state["rich_failed"] = True
-                    elif state.get("ask"):
+                    elif state.get("ask") or state.get("confirm"):
                         state["rich_failed"] = True
                 live_body = self._compose_response_html(
                     provider=provider,
@@ -59788,8 +62386,8 @@ class UiStreamingMixin:
                     result_text=res_text,
                     mem_indicator=cur_mem,
                     elapsed=calc_elapsed,
-                    input_tokens=0,
-                    output_tokens=0,
+                    input_tokens=live_in,
+                    output_tokens=live_out,
                     attempt=attempt,
                     search_icon=(search_icon or "") + " ⌛",
                     tool_trace=cur_trace,
@@ -59807,8 +62405,8 @@ class UiStreamingMixin:
                         result_text=capped_text,
                         mem_indicator=cur_mem,
                         elapsed=calc_elapsed,
-                        input_tokens=0,
-                        output_tokens=0,
+                        input_tokens=live_in,
+                        output_tokens=live_out,
                         attempt=attempt,
                         search_icon=(search_icon or "") + " ⌛",
                         tool_trace=cur_trace,
@@ -59881,10 +62479,14 @@ class UiStreamingMixin:
             mem_indicator=mem_indicator, attempt=attempt, search_icon=search_icon, interval=interval,
         )
 
-        async def on_chunk(partial_text: str, elapsed: float):
+        async def on_chunk(partial_text: str, elapsed: float, *, input_tokens: int = 0, output_tokens: int = 0):
             nonlocal state
-            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+            if not (target or state.get("status_msg") or state.get("status_task") or (state.get("bot_pm_draft") and not state.get("draft_failed"))) or state.get("stopped"):
                 return
+            if input_tokens > 0:
+                state["input_tokens"] = max(int(state.get("input_tokens") or 0), int(input_tokens))
+            if output_tokens > 0:
+                state["output_tokens"] = max(int(state.get("output_tokens") or 0), int(output_tokens))
             if not state.get("t_start"):
                 state["t_start"] = time.time() - max(0.0, elapsed)
             clean = self._clean_stream_chunk(partial_text)
@@ -59940,7 +62542,7 @@ class UiStreamingMixin:
         shared_state: dict = None,
     ):
         target = status_msg or call
-        has_target = bool(target or (isinstance(shared_state, dict) and (shared_state.get("status_msg") or shared_state.get("status_task"))))
+        has_target = bool(target or (isinstance(shared_state, dict) and (shared_state.get("status_msg") or shared_state.get("status_task") or shared_state.get("bot_pm_draft"))))
         if not has_target or not self.config.get("show_agent_log", True):
             return None
         state = shared_state if shared_state is not None else {"ts": 0.0, "task": None, "trace": [], "busy": False, "pending": False, "text": "", "last_body": "", "stopped": False}
@@ -59954,7 +62556,7 @@ class UiStreamingMixin:
 
         async def on_step(current_trace):
             nonlocal state
-            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+            if not (target or state.get("status_msg") or state.get("status_task") or (state.get("bot_pm_draft") and not state.get("draft_failed"))) or state.get("stopped"):
                 return
             state["trace"] = list(current_trace) if current_trace else []
             is_active = any(
@@ -60144,7 +62746,7 @@ class UiStylesMixin:
         return await entity.edit(themed_text, **kwargs)
 
     @staticmethod
-    async def _rich_edit_inline_on_its_dc(bot, html, markdown, inline_message_id, reply_markup) -> bool:
+    async def _rich_edit_inline_on_its_dc(bot, html, markdown, inline_message_id, reply_markup, rich_message=None) -> bool:
         client = getattr(bot, "client", None)
         try:
             msg_id = bot._coerce_inline_message_id(inline_message_id)
@@ -60156,9 +62758,9 @@ class UiStylesMixin:
 
             request = EditInlineBotMessageRequest(
                 id=msg_id,
-                message=bot._rich_fallback_text(html, markdown, None),
+                message=bot._rich_fallback_text(html, markdown, rich_message),
                 no_webpage=True,
-                rich_message=bot._rich_input(html, markdown, None),
+                rich_message=bot._rich_input(html, markdown, rich_message),
                 reply_markup=bot._build_reply_markup(reply_markup),
             )
         except Exception:
@@ -60177,12 +62779,41 @@ class UiStylesMixin:
         units = getattr(getattr(self, "inline", None), "_units", None) or {}
         return (units.get(getattr(entity, "unit_id", None)) or {}).get("inline_message_id") or None
 
-    async def _rich_edit_inline(self, entity, *, html=None, markdown=None, reply_markup=None) -> None:
+    @staticmethod
+    def _bot_chat_msg_of(entity):
+        if entity is None or getattr(entity, "peer_id", None) is not None or getattr(entity, "out", False):
+            return None
+        chat_id = getattr(entity, "chat_id", None)
+        msg_id = getattr(entity, "message_id", None) or getattr(entity, "id", None)
+        if isinstance(chat_id, int) and isinstance(msg_id, int) and msg_id > 0:
+            return (chat_id, msg_id)
+        return None
+
+    async def _rich_edit_inline(self, entity, *, html=None, markdown=None, rich_message=None, reply_markup=None) -> None:
         bot = self.inline.bot
-        kw = {"html": html} if html is not None else {"markdown": markdown}
+        if rich_message is not None:
+            kw = {"rich_message": rich_message}
+        elif html is not None:
+            kw = {"html": html}
+        else:
+            kw = {"markdown": markdown}
         inline_id = self._inline_id_of(entity)
+        if not inline_id:
+            bot_ref = self._bot_chat_msg_of(entity)
+            if not bot_ref:
+                raise ValueError("No inline_message_id or bot chat_id/message_id for rich edit")
+            chat_id, message_id = bot_ref
+            try:
+                await bot.edit_rich_message(**kw, chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            except Exception as exc:
+                if "MessageNotModified" in type(exc).__name__ or "NOT_MODIFIED" in str(exc).upper():
+                    return
+                raise
+            return
         try:
-            if not await self._rich_edit_inline_on_its_dc(bot, html, markdown, inline_id, reply_markup):
+            if not await self._rich_edit_inline_on_its_dc(
+                bot, html, markdown, inline_id, reply_markup, rich_message=rich_message
+            ):
                 await bot.edit_rich_message(**kw, inline_message_id=inline_id, reply_markup=reply_markup)
             return
         except Exception as exc:
@@ -60214,7 +62845,6 @@ class UiStylesMixin:
                     continue
                 rows = [list(r) for r in (sec or []) if r]
                 if rows:
-                    rows = [list(r) for r in (self._theme_buttons(rows) or rows)]
                     btn_html = self._rich_buttons_html(rows)
                     if btn_html:
                         blocks.append(btn_html)
@@ -60261,8 +62891,9 @@ class UiStylesMixin:
 
     async def _panel_try_rich(self, entity, text: str, reply_markup) -> bool:
         inline_id = self._inline_id_of(entity)
+        bot_ref = None if inline_id else self._bot_chat_msg_of(entity)
         bot = getattr(getattr(self, "inline", None), "bot", None)
-        if not inline_id or bot is None or not hasattr(bot, "edit_rich_message"):
+        if not (inline_id or bot_ref) or bot is None or not hasattr(bot, "edit_rich_message"):
             return False
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)
@@ -60929,6 +63560,12 @@ class UiTextMixin:
                 "data": f"gemini:regen:{chat_id}:{base_msg_id}"
             })
         rows = [nav_row, extra_row]
+        if not data.get("private") and chat_id and base_msg_id and self.config.get("interactive_buttons", True):
+            mem_rows = self._compact_button_rows(chat_id) + (
+                [] if data.get("window_fixed") else self._window_button_rows(chat_id, base_msg_id, data.get("window_used"))
+            )
+            if mem_rows:
+                rows.extend(mem_rows)
         if data.get("orch_uid") and data.get("orch_count"):
             orch_text = f"{'' if is_min else '👁 '}Ответы моделей ({data['orch_count']})"
             rows.append([{"text": orch_text, "data": f"gemini:orch:{data['orch_uid']}:0"}])
@@ -60992,13 +63629,34 @@ class UiTextMixin:
                     sent = False
                     fb_no_emoji = re.sub(r'</?(?:tg-)?emoji[^>]*>', '', text_to_show)
                     plain = re.sub(r'<[^>]+>', '', text_to_show)[:4000]
-                    for candidate, mode in [(text_to_show, "html"), (fb_no_emoji, "html"), (plain, None)]:
-                        try:
-                            await self.client.send_message(target_peer, candidate, reply_to=base_msg_id, reply_markup=buttons, parse_mode=mode)
-                            sent = True
-                            break
-                        except Exception as send_err:
-                            logger.debug("Render page terminal send candidate failed: %s", send_err)
+                    if hasattr(self, "_is_bot_pm_chat"):
+                        is_bot_pm = self._is_bot_pm_chat(target_peer)
+                    else:
+                        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+                        is_bot_pm = False
+                        if isinstance(bot_id, int) and bot_id > 0:
+                            cand = target_peer
+                            if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+                                cand = cand.user_id
+                            elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+                                cand = cand.id
+                            try:
+                                is_bot_pm = int(cand) == bot_id
+                            except (TypeError, ValueError):
+                                is_bot_pm = False
+                    if is_bot_pm:
+                        if hasattr(self, "_send_bot_pm_html_fallback"):
+                            sent = await self._send_bot_pm_html_fallback(text_to_show, reply_markup=buttons)
+                        else:
+                            logger.warning("Render page: skipping bot PM send without bot fallback to avoid self-trigger loop")
+                    else:
+                        for candidate, mode in [(text_to_show, "html"), (fb_no_emoji, "html"), (plain, None)]:
+                            try:
+                                await self.client.send_message(target_peer, candidate, reply_to=base_msg_id, reply_markup=buttons, parse_mode=mode)
+                                sent = True
+                                break
+                            except Exception as send_err:
+                                logger.debug("Render page terminal send candidate failed: %s", send_err)
                     if sent:
                         if entity and hasattr(entity, "delete"):
                             with contextlib.suppress(Exception):
@@ -63031,7 +65689,18 @@ def theme_buttons(
                                                                'text': {'type': 'string',
                                                                         'description': 'Message text to schedule '
                                                                                        '(caption if a path is '
-                                                                                       'given)'}}},
+                                                                                       'given)'},
+                                                               'path': {'type': 'string',
+                                                                        'description': 'Existing file path prepared '
+                                                                                       'in the agent workspace.'},
+                                                               'paths': {'type': 'array',
+                                                                         'items': {'type': 'string'},
+                                                                         'description': 'Existing prepared file '
+                                                                                        'paths.'},
+                                                               'texts': {'type': 'array',
+                                                                         'items': {'type': 'string'},
+                                                                         'description': 'Several separate message '
+                                                                                        'texts.'}}},
                     'telegram_found_module_send': {'properties': {'target': {'type': ['string', 'integer'],
                                                                              'description': 'Chat: current_chat '
                                                                                             '(default), @username, '
@@ -63183,7 +65852,150 @@ def theme_buttons(
                     'telegram_message_stats': {'properties': {'limit': {'type': 'integer',
                                                                         'minimum': 1,
                                                                         'maximum': 5000,
-                                                                        'description': 'How many, up to 5000.'}}}},
+                                                                        'description': 'How many, up to 5000.'}}},
+                    'telegram_rich_attach': {'description': 'Stage a server file, image, video, audio, voice note, '
+                                                            'GIF, or generated text file to embed inside the current '
+                                                            'Rich reply. Returns tg://...?id= embed snippets.',
+                                             'properties': {'path': {'type': 'string',
+                                                                     'description': 'Local file path to attach '
+                                                                                    'inside the Rich reply.'},
+                                                            'paths': {'type': 'array',
+                                                                      'items': {'type': 'string'},
+                                                                      'description': 'List of local file paths to '
+                                                                                     'attach.'},
+                                                            'attachments': {'type': 'array',
+                                                                            'items': {'type': 'object'},
+                                                                            'description': 'List of attachment '
+                                                                                           'objects ({path, kind, '
+                                                                                           'caption, credit, '
+                                                                                           'spoiler, group} or '
+                                                                                           '{content, filename, '
+                                                                                           'caption}).'},
+                                                            'content': {'type': 'string',
+                                                                        'description': 'Inline text/code content to '
+                                                                                       'attach as a downloadable '
+                                                                                       'document (pair with '
+                                                                                       'filename).'},
+                                                            'filename': {'type': 'string',
+                                                                         'description': 'Filename for the attached '
+                                                                                        'document (e.g. report.md, '
+                                                                                        'patch.diff).'},
+                                                            'kind': {'type': 'string',
+                                                                     'enum': ['auto',
+                                                                              'photo',
+                                                                              'video',
+                                                                              'audio',
+                                                                              'voice',
+                                                                              'animation',
+                                                                              'document'],
+                                                                     'description': 'Media type override (default '
+                                                                                    'auto).'},
+                                                            'caption': {'type': 'string',
+                                                                        'description': 'Caption shown under the '
+                                                                                       'embedded attachment.'},
+                                                            'credit': {'type': 'string',
+                                                                       'description': 'Optional credit/source shown '
+                                                                                      'inside <cite>.'},
+                                                            'spoiler': {'type': 'boolean',
+                                                                        'description': 'Hide photo or video behind a '
+                                                                                       'spoiler blur.'},
+                                                            'group': {'type': 'string',
+                                                                      'enum': ['single', 'collage', 'slideshow'],
+                                                                      'description': 'Layout grouping for '
+                                                                                     'consecutive photo/video '
+                                                                                     'items.'},
+                                                            'summary': {'type': 'string',
+                                                                        'description': 'Short intended action.'}},
+                                             'required': [],
+                                             'examples': [{'action': 'session.reply.attach',
+                                                           'path': '/tmp/chart.png',
+                                                           'caption': 'Benchmark chart'}]},
+                    'telegram_rich_send': {'description': 'Send a standalone Telegram Rich Message (Markdown or '
+                                                          'HTML) with optional embedded files/media, '
+                                                          'collage/slideshow, and map widget to a target chat.',
+                                           'properties': {'target': {'type': ['string', 'integer'],
+                                                                     'description': 'Target chat: current_chat, me, '
+                                                                                    '@username, chat title, or peer '
+                                                                                    'ID.'},
+                                                          'markdown': {'type': 'string',
+                                                                       'description': 'Rich Markdown content '
+                                                                                      '(mutually exclusive with '
+                                                                                      'html).'},
+                                                          'html': {'type': 'string',
+                                                                   'description': 'Rich HTML content (mutually '
+                                                                                  'exclusive with markdown).'},
+                                                          'text': {'type': 'string',
+                                                                   'description': 'Plain text/markdown fallback when '
+                                                                                  'neither markdown nor html is '
+                                                                                  'set.'},
+                                                          'path': {'type': 'string',
+                                                                   'description': 'Local file path to embed in the '
+                                                                                  'rich message.'},
+                                                          'paths': {'type': 'array',
+                                                                    'items': {'type': 'string'},
+                                                                    'description': 'List of local file paths to '
+                                                                                   'embed in the rich message.'},
+                                                          'attachments': {'type': 'array',
+                                                                          'items': {'type': 'object'},
+                                                                          'description': 'List of attachment objects '
+                                                                                         '({path, kind, caption, '
+                                                                                         'credit, spoiler, group} or '
+                                                                                         '{content, filename}).'},
+                                                          'content': {'type': 'string',
+                                                                      'description': 'Inline text/code content to '
+                                                                                     'embed as a document (pair with '
+                                                                                     'filename).'},
+                                                          'filename': {'type': 'string',
+                                                                       'description': 'Filename for the embedded '
+                                                                                      'document.'},
+                                                          'kind': {'type': 'string',
+                                                                   'enum': ['auto',
+                                                                            'photo',
+                                                                            'video',
+                                                                            'audio',
+                                                                            'voice',
+                                                                            'animation',
+                                                                            'document'],
+                                                                   'description': 'Media type override (default '
+                                                                                  'auto).'},
+                                                          'caption': {'type': 'string',
+                                                                      'description': 'Default caption for embedded '
+                                                                                     'attachments.'},
+                                                          'credit': {'type': 'string',
+                                                                     'description': 'Optional credit/source for '
+                                                                                    'embedded attachments.'},
+                                                          'spoiler': {'type': 'boolean',
+                                                                      'description': 'Hide embedded photos/videos '
+                                                                                     'behind a spoiler blur.'},
+                                                          'group': {'type': 'string',
+                                                                    'enum': ['single', 'collage', 'slideshow'],
+                                                                    'description': 'Layout grouping for consecutive '
+                                                                                   'photo/video items.'},
+                                                          'map': {'type': 'object',
+                                                                  'description': 'Optional map widget: {lat, lon, '
+                                                                                 'zoom (0-24), width, height, '
+                                                                                 'caption}.'},
+                                                          'reply_to': {'type': ['string', 'integer', 'boolean'],
+                                                                       'description': 'Message ID to reply to.'},
+                                                          'topic_id': {'type': 'integer',
+                                                                       'description': 'Forum topic ID if '
+                                                                                      'applicable.'},
+                                                          'silent': {'type': 'boolean',
+                                                                     'description': 'Send silently without '
+                                                                                    'notification sound.'},
+                                                          'noautolink': {'type': 'boolean',
+                                                                         'description': 'Disable automatic entity '
+                                                                                        'detection (URLs, /commands, '
+                                                                                        '$cashtags).'},
+                                                          'rtl': {'type': 'boolean',
+                                                                  'description': 'Render message right-to-left.'},
+                                                          'summary': {'type': 'string',
+                                                                      'description': 'Short intended action.'}},
+                                           'required': [],
+                                           'examples': [{'action': 'session.message.rich_send',
+                                                         'target': 'me',
+                                                         'markdown': '## Report\n\nSummary text.',
+                                                         'path': '/tmp/report.pdf'}]}},
  'action_metadata': {'telegram_chat_interact': {'name': 'session.chat.interact',
                                                 'description': 'Chat and converse in a Telegram chat: send a message '
                                                                'or reply, optionally wait for responses, and read '
@@ -63982,6 +66794,7 @@ def theme_buttons(
                                                               'the current chat.',
                                                'parameters': ['bot',
                                                               'bot_username',
+                                                              'deliver_target',
                                                               'index',
                                                               'inline_bot',
                                                               'limit',
@@ -63991,6 +66804,7 @@ def theme_buttons(
                                                               'send',
                                                               'silent',
                                                               'summary',
+                                                              'target',
                                                               'text',
                                                               'via'],
                                                'effect': 'mixed',
@@ -64584,7 +67398,7 @@ def theme_buttons(
                                                                    '(local file) OR ``url`` (http/https). Optional '
                                                                    '``fallback:true`` makes it a fallback photo '
                                                                    "(shown to people you haven't shared phone with).",
-                                                    'parameters': ['fallback', 'summary', 'url'],
+                                                    'parameters': ['fallback', 'path', 'summary', 'url'],
                                                     'effect': 'write',
                                                     'confirmation': 'medium'},
                      'telegram_profile_photos_send': {'name': 'session.profile.photos.send',
@@ -64664,12 +67478,17 @@ def theme_buttons(
                                                                 'force_document',
                                                                 'link_preview',
                                                                 'name',
+                                                                'path',
+                                                                'paths',
                                                                 'schedule_date',
                                                                 'schedule_in_hours',
                                                                 'schedule_in_minutes',
                                                                 'schedule_in_seconds',
                                                                 'summary',
                                                                 'supports_streaming',
+                                                                'target',
+                                                                'text',
+                                                                'texts',
                                                                 'video_note',
                                                                 'voice_note'],
                                                  'effect': 'write',
@@ -65034,7 +67853,54 @@ def theme_buttons(
                                                           'result has the answer.',
                                            'parameters': ['question', 'options', 'allow_text'],
                                            'effect': 'read',
-                                           'confirmation': ''}},
+                                           'confirmation': ''},
+                     'telegram_rich_attach': {'name': 'session.reply.attach',
+                                              'description': 'Stage a server file, media, or generated text/code '
+                                                             'snippet to embed inside the current Rich reply. '
+                                                             'Returns safe tg://...?id= snippets to place in your '
+                                                             'final answer (unreferenced items are appended '
+                                                             'automatically). Passes all secret-file guards.',
+                                              'parameters': ['path',
+                                                             'paths',
+                                                             'attachments',
+                                                             'content',
+                                                             'filename',
+                                                             'kind',
+                                                             'caption',
+                                                             'credit',
+                                                             'spoiler',
+                                                             'group',
+                                                             'summary'],
+                                              'effect': 'write',
+                                              'confirmation': 'medium'},
+                     'telegram_rich_send': {'name': 'session.message.rich_send',
+                                            'description': 'Send a standalone Telegram Rich Message (Markdown or '
+                                                           'HTML) with optional embedded files/media, '
+                                                           'collage/slideshow, and map widget to target chat. Falls '
+                                                           'back to HTML + files if Telegram refuses Rich.',
+                                            'parameters': ['target',
+                                                           'markdown',
+                                                           'html',
+                                                           'text',
+                                                           'path',
+                                                           'paths',
+                                                           'attachments',
+                                                           'content',
+                                                           'filename',
+                                                           'kind',
+                                                           'caption',
+                                                           'credit',
+                                                           'spoiler',
+                                                           'group',
+                                                           'map',
+                                                           'reply_to',
+                                                           'topic_id',
+                                                           'silent',
+                                                           'noautolink',
+                                                           'rtl',
+                                                           'summary'],
+                                            'effect': 'write',
+                                            'confirmation': 'medium'}},
  'action_aliases': {'session.ask_user': 'telegram_ask_user',
                     'session.user.ask': 'telegram_ask_user',
                     'utility.ask_user': 'telegram_ask_user',
@@ -65506,7 +68372,11 @@ def theme_buttons(
                     'session.skill.delete': 'telegram_skill_delete',
                     'session.skill.remove': 'telegram_skill_delete',
                     'session.skill.del': 'telegram_skill_delete',
-                    'session.skill.clear': 'telegram_skill_clear'}}
+                    'session.skill.clear': 'telegram_skill_clear',
+                    'session.reply.attach': 'telegram_rich_attach',
+                    'rich_attach': 'telegram_rich_attach',
+                    'session.message.rich_send': 'telegram_rich_send',
+                    'rich_send': 'telegram_rich_send'}}
 ''')
     _bundle['gnx.bridge._mcp_server_source'] = (False, r"""MCP_SERVER_SOURCE = r'''#!/usr/bin/env python3
 
@@ -70412,6 +73282,12 @@ class GeminiNexus(
                     "Если Telegram откажет или ответ не влезет - обычный HTML. Старые клиенты Telegram покажут rich как простой текст.",
                     validator=loader.validators.Boolean(),
                 ),
+                loader.ConfigValue(
+                    "bot_pm_chat",
+                    False,
+                    "Прямой чат с инлайн-ботом в личке без команды .g (бета, строго только для владельца; с Rich включает живой draft-стриминг с <tg-thinking> и кнопкой Стоп).",
+                    validator=loader.validators.Boolean(),
+                ),
                 loader.ConfigValue("report_as_file", False, "Отправлять отчет о ключах файлом.", validator=loader.validators.Boolean()),
                 loader.ConfigValue("premium_emojis", True, "Использовать Telegram Premium эмодзи в ответах и интерфейсе.", validator=loader.validators.Boolean()),
                 loader.ConfigValue(
@@ -71036,6 +73912,8 @@ class GeminiNexus(
     async def inline_ready(self):
         with contextlib.suppress(Exception):
             await self._send_welcome_once()
+        with contextlib.suppress(Exception):
+            await self._sync_bot_pm_commands()
 
     def _welcome_view(self, notice: str = ""):
         limit = self._memory_limit_mb()
@@ -71045,7 +73923,7 @@ class GeminiNexus(
             f"{self._ui_icon('wave', '👋')} <b>{MODULE_TITLE} установлен</b>",
             "",
             "<b>Начало:</b> напиши <code>.g привет</code> - если модель ещё не подключена, покажу кнопки: "
-            "бесплатный ключ Gemini (aistudio.google.com/apikey) или подписка agy / Claude / Codex.",
+            "бесплатный ключ Gemini (aistudio.google.com/apikey), бесплатный CLI OpenCode или подписка agy / Claude / Codex.",
             "Все настройки - <code>.gcfg</code>.",
             "",
         ]
@@ -71424,7 +74302,7 @@ class GeminiNexus(
     _BRIDGE_FILE_KEYS = (
         "path", "paths", "file", "files", "media", "document", "documents", "photo", "photos", "video",
         "audio", "voice", "attachment", "attachments", "thumb", "image", "images", "file_path", "local_path",
-        "filepath", "target_path",
+        "filepath", "target_path", "collage", "slideshow", "items",
     )
     _KNOWN_SECRET_OPTION_RE = re.compile(r"(key|token|secret|hash|passw|cookie|auth)", re.I)
 

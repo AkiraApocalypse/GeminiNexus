@@ -347,7 +347,7 @@ class CommandsMcpMixin:
     async def _gmcp_callback_dispatch(self, call: InlineCall, action: str, parts: list):
         if action == "gmcp_close":
             return await self._gmcp_close_cb(call)
-        from_user_id = getattr(getattr(call, "from_user", None), "id", None)
+        from_user_id = self._bridge_call_sender_id(call)
         if from_user_id is not None and not self._bridge_is_owner(from_user_id):
             return await call.answer("🔒 Только владелец может управлять MCP-тулами", show_alert=True)
 

@@ -44,7 +44,7 @@ class BridgeLoopsMixin:
         if impersonation_mode or not self.config["bridge_enabled"]:
             return None
         if call is not None:
-            if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+            if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
                 return None
             reply_ctx = {}
             topic_id_val = 0

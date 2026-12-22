@@ -299,6 +299,7 @@ class BridgeExecuteMixin:
             "telegram_agent_session_list",
             "telegram_agent_session_use",
             "telegram_agent_thinking_note",
+            "telegram_rich_attach",
             "telegram_skill_list",
             "telegram_skill_create",
             "telegram_skill_get",
@@ -367,6 +368,7 @@ class BridgeExecuteMixin:
                 "telegram_chat_interact",
                 "telegram_media_group_send",
                 "telegram_scheduled_send",
+                "telegram_rich_send",
             }:
                 raw_target_alias = self._normalize_codex_bridge_target_alias(
                     str(raw_target or "")
@@ -445,7 +447,9 @@ class BridgeExecuteMixin:
         if not payload_data and raw_action_path:
             resolved_file_path = os.path.expanduser(raw_action_path)
             if not os.path.isabs(resolved_file_path):
-                cli_provider = self._normalize_provider_name()
+                req_obj = _BRIDGE_REQUEST.get()
+                req_provider = str(getattr(req_obj, "provider", "") or "").strip() if req_obj is not None else ""
+                cli_provider = self._normalize_provider_name(req_provider) if req_provider else self._normalize_provider_name()
                 workdir = self._resolve_cli_workdir(cli_provider) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
                 cand_path = os.path.join(workdir, resolved_file_path)
                 if os.path.isfile(cand_path):
@@ -474,7 +478,9 @@ class BridgeExecuteMixin:
                     continue
                 res_p = os.path.expanduser(p_str)
                 if not os.path.isabs(res_p):
-                    cli_provider = self._normalize_provider_name()
+                    req_obj = _BRIDGE_REQUEST.get()
+                    req_provider = str(getattr(req_obj, "provider", "") or "").strip() if req_obj is not None else ""
+                    cli_provider = self._normalize_provider_name(req_provider) if req_provider else self._normalize_provider_name()
                     workdir = self._resolve_cli_workdir(cli_provider) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
                     cand_p = os.path.join(workdir, res_p)
                     if os.path.isfile(cand_p):
@@ -486,8 +492,8 @@ class BridgeExecuteMixin:
                         items.append({"data": await self._bridge_read_server_file(real_p), "filename": os.path.basename(res_p)})
                     except BridgeActionError:
                         raise
-                    except Exception:
-                        pass
+                    except Exception as _err:
+                        logger.warning(f"Failed to read file from paths entry {res_p}: {_err}")
                 else:
                     shown_paths.append(p_str)
             if items:

@@ -113,6 +113,7 @@ _ADV_TITLES = {
     "interactive_buttons": "Кнопки под ответом",
     "inline_pagination": "Листание длинных ответов",
     "rich_messages": "Rich-сообщения",
+    "bot_pm_chat": "Чат в ЛС бота (бета)",
     "report_as_file": "Большие отчёты файлом",
     "premium_emojis": "Премиум-эмодзи",
     "ui_theme": "Тема оформления",
@@ -434,6 +435,9 @@ class AdvancedSettingsMixin:
             self._adv_apply(name, value)
         except Exception as exc:
             notice = f"⚠️ {utils.escape_html(str(exc)[:200])}"
+        if name == "bot_pm_chat" and not notice and hasattr(self, "_sync_bot_pm_commands"):
+            with contextlib.suppress(Exception):
+                await self._sync_bot_pm_commands()
         await self._adv_show(call, self._adv_option_view(name, notice))
 
     async def _adv_toggle_item_cb(self, call: InlineCall, name: str, item: str, agreed: bool = False):

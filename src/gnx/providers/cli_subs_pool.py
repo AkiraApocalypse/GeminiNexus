@@ -1367,33 +1367,55 @@ class NexusCliSubsPool:
         if not (self.get_claude_renewal() and chosen and chosen.id == acc.id
                 and acc.enabled and acc.logged_in and acc.auth_kind == "oauth"):
             return False, "выбор изменился, токен не трогаю"
-        proc = await asyncio.create_subprocess_exec(
-            claude_bin, "auth", "status", "--json",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=self._cli_env(acc, proxy),
-            cwd=self.home_dir if acc.server_linked else acc.profile_dir,
-        )
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-        left = self.claude_token_left(acc)
-        if left is not None and left > self._RENEW_MARGIN:
-            if acc.server_linked:
-                self.sync_server_claude()
-            return True, "токен обновлён"
-        oauth = self._claude_oauth(acc)
-        if oauth is not None and not oauth.get("refreshToken"):
-            reg = self._load_registry()
-            info = reg["claude"]["accounts"].get(acc.id)
-            if isinstance(info, dict):
-                info["logged_in"] = False
-                info["last_error"] = "вход отклонён сервером"
-                self._save_registry(reg)
-            return False, "вход отклонён - войдите в claude заново"
+
+        env = self._cli_env(acc, proxy)
+        cwd = self.home_dir if acc.server_linked else acc.profile_dir
+
+        async def _run(argv: List[str]) -> Optional[int]:
+            proc = await asyncio.create_subprocess_exec(
+                claude_bin, *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
+            )
+            try:
+                _out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                return proc.returncode
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return None
+
+        def _check_result() -> Optional[Tuple[bool, str]]:
+            left = self.claude_token_left(acc)
+            if left is not None and left > self._RENEW_MARGIN:
+                if acc.server_linked:
+                    self.sync_server_claude()
+                return True, "токен обновлён"
+            oauth = self._claude_oauth(acc)
+            if oauth is not None and not oauth.get("refreshToken"):
+                reg = self._load_registry()
+                info = reg["claude"]["accounts"].get(acc.id)
+                if isinstance(info, dict):
+                    info["logged_in"] = False
+                    info["last_error"] = "вход отклонён сервером"
+                    self._save_registry(reg)
+                return False, "вход отклонён - войдите в claude заново"
+            return None
+
+        rc = await _run(["plugin", "list"])
+        outcome = _check_result()
+        if outcome is not None:
+            return outcome
+        if rc not in (0, None):
+            logger.debug("claude plugin list returned rc=%s; falling back to auth status", rc)
+            rc = await _run(["auth", "status", "--json"])
+            outcome = _check_result()
+            if outcome is not None:
+                return outcome
+        logger.debug("claude token renewal did not refresh (rc=%s)", rc)
         return False, "токен не обновился, повторю позже"
 
     def prepare_env(self, acc: CliSubAccount, base_env: Optional[dict] = None) -> dict:
@@ -1850,6 +1872,7 @@ class NexusCliSubsPool:
                 "window": str(b.get("window") or "?"),
                 "remaining": max(0.0, min(100.0, rem)),
                 "eta": "" if was_reset or rem >= 99.5 else _fmt_reset_eta(reset_ts or b.get("resets_at")),
+                "reset_ts": float(reset_ts or 0.0),
                 "reset": was_reset,
                 "limited": (not was_reset) and (str(b.get("status") or "").lower() == "rejected" or rem <= 0.0),
             })

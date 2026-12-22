@@ -125,7 +125,7 @@ class CommandsStopAnswerMixin:
                 break
             await asyncio.sleep(0.05)
 
-    async def _terminate_request_session(self, session: dict, cid=None):
+    async def _terminate_request_session(self, session: dict, cid=None, *, notify_bot_pm: bool = False):
         if not session:
             return
         ev = session.get("cancel_event")
@@ -150,6 +150,12 @@ class CommandsStopAnswerMixin:
 
         await self._freeze_live_states(session.get("live_states"))
         stop_text = self._stop_status_text(session)
+        if session.get("bot_pm_draft"):
+            if notify_bot_pm and hasattr(self, "_send_bot_pm_notice"):
+                rich_md = self._rich_blocks_from_tg_html(stop_text) if hasattr(self, "_rich_blocks_from_tg_html") else None
+                await self._send_bot_pm_notice(stop_text, rich_markdown=rich_md)
+            elif hasattr(self, "_clear_rich_draft"):
+                await self._clear_rich_draft()
         if not await self._stop_edit_status(session.get("status_msg"), stop_text):
             async def _retry_notice(st_msg=session.get("status_msg")):
                 await asyncio.sleep(2.0)
@@ -420,27 +426,34 @@ class CommandsStopAnswerMixin:
             return
         await self._gans_delete_command(message)
 
-    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
-    async def gstop(self, message: Message):
-        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
-        args = utils.get_args_raw(message).strip().lower()
+    async def _stop_matching_sessions(self, *, chat_ids=None, stop_all: bool = False) -> tuple[list[str], int]:
         reg = self._stop_registry()
-        if args in ("all", "все", "всё"):
+        if stop_all:
             targets = list(reg.values())
         else:
-            chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}
-            targets = [e for e in reg.values() if any(self._chat_ids_match(e.get("chat_id"), c) for c in chat_ids)]
+            cids = set(chat_ids or ())
+            targets = [e for e in reg.values() if any(self._chat_ids_match(e.get("chat_id"), c) for c in cids)]
         if not targets:
-            others = len(reg)
-            text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"
-            if others:
-                text += f"\n<i>В других чатах: {others}</i> - <code>.gstop all</code>"
-            return await self._ui_answer(message, text)
+            return [], len(reg)
         lines = []
         for entry in targets:
             elapsed = self._fmt_elapsed(time.time() - float(entry.get("start_time") or time.time()))
             lines.append(f"• {utils.escape_html(str(entry.get('label') or 'Запрос'))} · {elapsed}")
             chat_key = self._match_session_key(entry.get("chat_id"))
-            await self._terminate_request_session(entry, chat_key)
-        head = "🛑 <b>Остановлено</b>" if len(targets) == 1 else f"🛑 <b>Остановлено: {len(targets)}</b>"
+            await self._terminate_request_session(entry, chat_key, notify_bot_pm=False)
+        return lines, len(reg)
+
+    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
+    async def gstop(self, message: Message):
+        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
+        args = utils.get_args_raw(message).strip().lower()
+        stop_all = args in ("all", "все", "всё")
+        chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}
+        lines, others = await self._stop_matching_sessions(chat_ids=chat_ids, stop_all=stop_all)
+        if not lines:
+            text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"
+            if others:
+                text += f"\n<i>В других чатах: {others}</i> - <code>.gstop all</code>"
+            return await self._ui_answer(message, text)
+        head = "🛑 <b>Остановлено</b>" if len(lines) == 1 else f"🛑 <b>Остановлено: {len(lines)}</b>"
         await self._ui_answer(message, head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>")

@@ -708,7 +708,7 @@ class GnxModuleConfig(loader.ModuleConfig):
         "gemini_tools": ("thinking_effort",),
         "images": ("image_auth_method", "image_model_name"),
         "memory_auto": ("max_history_length", "global_memory", "sliding_window", "vector_memory"),
-        "telegram_ui": ("ui_theme", "rich_messages", "premium_emojis"),
+        "telegram_ui": ("ui_theme", "rich_messages", "bot_pm_chat", "premium_emojis"),
         "telegram_bridge": ("bridge_enabled", "bridge_mode"),
         "network": ("timezone",),
     }

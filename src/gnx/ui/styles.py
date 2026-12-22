@@ -160,7 +160,7 @@ class UiStylesMixin:
         return await entity.edit(themed_text, **kwargs)
 
     @staticmethod
-    async def _rich_edit_inline_on_its_dc(bot, html, markdown, inline_message_id, reply_markup) -> bool:
+    async def _rich_edit_inline_on_its_dc(bot, html, markdown, inline_message_id, reply_markup, rich_message=None) -> bool:
         client = getattr(bot, "client", None)
         try:
             msg_id = bot._coerce_inline_message_id(inline_message_id)
@@ -172,9 +172,9 @@ class UiStylesMixin:
 
             request = EditInlineBotMessageRequest(
                 id=msg_id,
-                message=bot._rich_fallback_text(html, markdown, None),
+                message=bot._rich_fallback_text(html, markdown, rich_message),
                 no_webpage=True,
-                rich_message=bot._rich_input(html, markdown, None),
+                rich_message=bot._rich_input(html, markdown, rich_message),
                 reply_markup=bot._build_reply_markup(reply_markup),
             )
         except Exception:
@@ -193,12 +193,41 @@ class UiStylesMixin:
         units = getattr(getattr(self, "inline", None), "_units", None) or {}
         return (units.get(getattr(entity, "unit_id", None)) or {}).get("inline_message_id") or None
 
-    async def _rich_edit_inline(self, entity, *, html=None, markdown=None, reply_markup=None) -> None:
+    @staticmethod
+    def _bot_chat_msg_of(entity):
+        if entity is None or getattr(entity, "peer_id", None) is not None or getattr(entity, "out", False):
+            return None
+        chat_id = getattr(entity, "chat_id", None)
+        msg_id = getattr(entity, "message_id", None) or getattr(entity, "id", None)
+        if isinstance(chat_id, int) and isinstance(msg_id, int) and msg_id > 0:
+            return (chat_id, msg_id)
+        return None
+
+    async def _rich_edit_inline(self, entity, *, html=None, markdown=None, rich_message=None, reply_markup=None) -> None:
         bot = self.inline.bot
-        kw = {"html": html} if html is not None else {"markdown": markdown}
+        if rich_message is not None:
+            kw = {"rich_message": rich_message}
+        elif html is not None:
+            kw = {"html": html}
+        else:
+            kw = {"markdown": markdown}
         inline_id = self._inline_id_of(entity)
+        if not inline_id:
+            bot_ref = self._bot_chat_msg_of(entity)
+            if not bot_ref:
+                raise ValueError("No inline_message_id or bot chat_id/message_id for rich edit")
+            chat_id, message_id = bot_ref
+            try:
+                await bot.edit_rich_message(**kw, chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+            except Exception as exc:
+                if "MessageNotModified" in type(exc).__name__ or "NOT_MODIFIED" in str(exc).upper():
+                    return
+                raise
+            return
         try:
-            if not await self._rich_edit_inline_on_its_dc(bot, html, markdown, inline_id, reply_markup):
+            if not await self._rich_edit_inline_on_its_dc(
+                bot, html, markdown, inline_id, reply_markup, rich_message=rich_message
+            ):
                 await bot.edit_rich_message(**kw, inline_message_id=inline_id, reply_markup=reply_markup)
             return
         except Exception as exc:
@@ -230,7 +259,6 @@ class UiStylesMixin:
                     continue
                 rows = [list(r) for r in (sec or []) if r]
                 if rows:
-                    rows = [list(r) for r in (self._theme_buttons(rows) or rows)]
                     btn_html = self._rich_buttons_html(rows)
                     if btn_html:
                         blocks.append(btn_html)
@@ -277,8 +305,9 @@ class UiStylesMixin:
 
     async def _panel_try_rich(self, entity, text: str, reply_markup) -> bool:
         inline_id = self._inline_id_of(entity)
+        bot_ref = None if inline_id else self._bot_chat_msg_of(entity)
         bot = getattr(getattr(self, "inline", None), "bot", None)
-        if not inline_id or bot is None or not hasattr(bot, "edit_rich_message"):
+        if not (inline_id or bot_ref) or bot is None or not hasattr(bot, "edit_rich_message"):
             return False
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)

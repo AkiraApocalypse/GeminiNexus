@@ -400,6 +400,15 @@ class MemoryNotesSkillsMixin:
             skills_block = f"\n\n[SKILLS ({AI_SKILLS_FILE}) - применяй по контексту; полный текст через session.skill.get]:\n{skills_lines}"
             sys_instruct = (sys_instruct + skills_block) if sys_instruct else skills_block.strip()
 
+        if hasattr(self, "_rich_enabled") and self._rich_enabled() and "[RICH_FORMAT]" not in sys_instruct:
+            rich_guide = (
+                "\n\n[RICH_FORMAT]: Ответ рендерится в Telegram Rich (Markdown + LaTeX $...$/$$...$$, таблицы, "
+                "чеклисты - [x], сноски [^1], <tg-time unix=\"...\" format=\"r\">). "
+                "Для вложения файлов/фото/видео/аудио/коллажей прямо в ответ вызывай telegram_rich_attach; "
+                "для отдельного Rich-поста с картой <tg-map> - telegram_rich_send."
+            )
+            sys_instruct = (sys_instruct + rich_guide) if sys_instruct else rich_guide.strip()
+
         return self._with_secrets_directive(sys_instruct)
 
     def _gnotes_view(self, chat_key: str) -> tuple:

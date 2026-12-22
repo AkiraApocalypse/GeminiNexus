@@ -16,6 +16,8 @@ class TelegramToolsMixin:
         "telegram_script": Agent._tg_act_script,
         "telegram_scheduled_send": Send._tg_act_scheduled_send,
         "telegram_send": Send._tg_act_send,
+        "telegram_rich_attach": Send._tg_act_rich_attach,
+        "telegram_rich_send": Send._tg_act_rich_send,
         "telegram_found_module_send": Send._tg_act_found_module_send,
         "telegram_message_forward": Send._tg_act_message_forward,
         "telegram_message_copy": Send._tg_act_message_copy,

@@ -1,6 +1,7 @@
 """Поиск программ CLI и вход: подписка или API-ключ."""
 
 import re
+import errno
 import os
 import shutil
 import asyncio
@@ -22,12 +23,45 @@ class CliAuthMixin:
         return os.path.join(os.path.expanduser("~"), ".local", "share", "gemini-cli")
 
     def _get_local_cli_binary(self, provider: str) -> str:
-        spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})
-        binary = spec.get("binary_name", provider)
-        base = self._get_bootstrap_base_dir()
-        if os.name == "nt":
-            return os.path.join(base, binary, "bin", f"{binary}.cmd")
-        return os.path.join(base, binary, "bin", binary)
+        binary = self.CLI_BOOTSTRAP_SPECS.get(provider, {}).get("binary_name")
+        if not binary:
+            return ""
+        prefix = os.path.join(self._get_bootstrap_base_dir(), binary)
+        windows = os.name == "nt" or os.pathsep == ";"
+        for directory in (os.path.join("node_modules", ".bin"), "bin"):
+            for suffix in ((".cmd", ".exe", "") if windows else ("",)):
+                path = os.path.join(prefix, directory, binary + suffix)
+                if os.path.isfile(path) and (windows or os.access(path, os.X_OK)):
+                    return path
+        return ""
+
+    async def _install_cli_npm(self, provider: str, npm: str, platform: str) -> str:
+        spec = self.CLI_BOOTSTRAP_SPECS[provider]
+        pkg = spec["npm_package"]
+        prefix = os.path.join(self._get_bootstrap_base_dir(), spec["binary_name"])
+        env = {k: v for k, v in os.environ.items() if self._cli_env_allowed(k)}
+        env["PATH"] = gnx_paths.build_cli_path_env()
+        local = platform == "userland" or (platform in ("linux", "wsl") and os.geteuid() != 0)
+        for per_user in ([True] if local else [False, True]):
+            if per_user:
+                os.makedirs(prefix, mode=0o700, exist_ok=True)
+            flags = ("--prefix", prefix) if per_user else ("-g",)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    npm, "install", *flags, pkg, "--no-audit", "--no-fund", env=env,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                out, _ = await self._communicate_or_kill(proc, 300)
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or exc.errno == errno.EROFS:
+                    continue
+                raise
+            if proc.returncode == 0:
+                return self._get_local_cli_binary(provider) if per_user else self._get_cli_binary(provider)
+            if not re.search(rb"eacces|eperm|erofs|read[- ]only|permission denied", out or b"", re.I):
+                break
+        return ""
 
     @staticmethod
     async def _communicate_or_kill(proc, timeout: float):
@@ -50,29 +84,19 @@ class CliAuthMixin:
         if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
             return configured
         binary_name = spec.get("binary_name", provider)
-        search = gnx_paths.build_cli_path_env() if os.pathsep == ";" else None
-        system_bin = shutil.which(configured or binary_name, path=search) if search else shutil.which(binary_name)
-        if search and not system_bin and configured and configured != binary_name:
+        search = gnx_paths.build_cli_path_env()
+        system_bin = shutil.which(configured or binary_name, path=search)
+        if not system_bin and configured and configured != binary_name:
             system_bin = shutil.which(binary_name, path=search)
         if system_bin:
             return system_bin
-        if gnx_paths:
-            if provider == "claude_code":
-                dyn = gnx_paths.claude_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-            elif provider == "codex":
-                dyn = gnx_paths.codex_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-            elif provider == "agy":
-                dyn = gnx_paths.agy_bin_path()
-                if dyn and os.path.isfile(dyn):
-                    return dyn
-        local = self._get_local_cli_binary(provider)
-        if os.path.isfile(local):
-            return local
-        return ""
+        fallback = {"claude_code": gnx_paths.claude_bin_path, "codex": gnx_paths.codex_bin_path,
+                    "agy": gnx_paths.agy_bin_path}.get(provider)
+        if fallback:
+            dyn = fallback()
+            if dyn and os.path.isfile(dyn) and os.access(dyn, os.X_OK):
+                return dyn
+        return self._get_local_cli_binary(provider)
 
     def _cli_program(self, provider: str) -> str:
         configured = str(self.config.get(self.CLI_BOOTSTRAP_SPECS[provider]["path_cfg"], "") or "").strip()

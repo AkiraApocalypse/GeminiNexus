@@ -3,10 +3,44 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Mapping
+
+
+def classify_environment(os_name: str, platform: str, env: Mapping[str, str],
+                         proc_version: str = "", userland_marker: bool = False) -> str:
+    if os_name == "nt" or platform == "win32":
+        return "windows"
+    if platform == "darwin":
+        return "macos"
+    release = proc_version.partition("(")[0]
+    if (env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP")
+            or re.search(r"\b(?:microsoft|wsl2?)\b", release, re.I)):
+        return "wsl"
+    if (userland_marker or env.get("USERLAND_PREFIX") or env.get("USERLAND")
+            or env.get("ANDROID_ROOT", "").rstrip("/") == "/system"):
+        return "userland"
+    for key in ("HOME", "PREFIX", "PATH"):
+        for path in env.get(key, "").lower().split(":"):
+            if (path.startswith("/support/") or "tech.ula" in path.split("/")
+                    or ("/userland/" in path and not path.startswith("/home/userland/"))):
+                return "userland"
+    return "linux"
+
+
+def detect_environment() -> str:
+    version, marker = "", False
+    if os.name != "nt" and sys.platform.startswith("linux"):
+        try:
+            with open("/proc/version", encoding="utf-8", errors="replace") as source:
+                version = source.readline(4096)
+        except OSError:
+            pass
+        marker = os.path.isfile("/etc/userland-release") or os.path.isdir("/support")
+    return classify_environment(os.name, sys.platform, os.environ, version, marker)
 
 
 def heroku_root() -> Path:
@@ -217,23 +251,30 @@ def custom_mcp_tools_dir() -> Path:
 
 
 def build_cli_path_env(existing_path: str | None = None) -> str:
-    codex_bin_dir = home_dir() / ".local" / "share" / "codexcli" / "codex" / "bin"
+    home = home_dir()
+    codex_bin_dir = home / ".local" / "share" / "codexcli" / "codex" / "bin"
     parts = [
         str(local_bin_dir()),
         str(venv_bin_dir()),
     ]
     if codex_bin_dir.is_dir():
         parts.append(str(codex_bin_dir))
-    parts.extend((existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep))
+    inherited = (existing_path or os.environ.get("PATH") or os.defpath).split(os.pathsep)
+    user_bins = [str(home / folder / "bin") for folder in (".opencode", ".bun", ".npm-global")]
+    prefix = os.environ.get("npm_config_prefix") or os.environ.get("NPM_CONFIG_PREFIX")
+    if prefix and os.path.isabs(prefix) and os.pathsep not in prefix:
+        user_bins.append(prefix if os.pathsep == ";" else os.path.join(prefix, "bin"))
     if os.pathsep == ";":
+        parts.extend(inherited)
         if os.environ.get("APPDATA"):
             parts.append(os.path.join(os.environ["APPDATA"], "npm"))
-        home = home_dir()
-        parts.extend(str(home / directory / sub) for directory, sub in (
-            (".opencode", "bin"), (".bun", "bin"), ("scoop", "shims"),
-        ))
+        parts.extend(user_bins)
+        parts.append(str(home / "scoop" / "shims"))
         if os.environ.get("ProgramFiles"):
             parts.append(os.path.join(os.environ["ProgramFiles"], "nodejs"))
+    else:
+        parts.extend(user_bins)
+        parts.extend(inherited)
     out: List[str] = []
     seen = set()
     for chunk in parts:
@@ -243,6 +284,17 @@ def build_cli_path_env(existing_path: str | None = None) -> str:
             seen.add(key)
             out.append(entry)
     return os.pathsep.join(out)
+
+
+def find_npm() -> str:
+    search = build_cli_path_env()
+    if os.pathsep == ";":
+        return shutil.which("npm.cmd", path=search) or shutil.which("npm", path=search) or ""
+    npm = shutil.which("npm", path=search) or ""
+    if npm.startswith("/mnt/") and os.path.isfile(npm + ".cmd") and detect_environment() == "wsl":
+        native = [p for p in search.split(":") if not re.match(r"^/mnt/[a-zA-Z]/", p)]
+        return shutil.which("npm", path=":".join(native)) or ""
+    return npm
 
 
 _WHISPER_MODELS = ("ggml-small.bin", "ggml-base.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin")

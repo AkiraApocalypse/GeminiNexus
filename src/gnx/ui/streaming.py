@@ -7,6 +7,11 @@ import contextlib
 
 
 class UiStreamingMixin:
+    @staticmethod
+    def _estimate_live_tokens(text: str) -> int:
+        raw = str(text or "")
+        return max(1, int(len(raw) / 3.5)) if raw else 0
+
     def _clean_stream_chunk(self, text: str) -> str:
         raw = str(text or "")
         if not raw:
@@ -81,7 +86,7 @@ class UiStreamingMixin:
                                 status_task=st_task, chat_id=state.get("chat_id")
                             )
                             state["status_msg"] = resolved
-                            if not (resolved or call) and state.get("ask"):
+                            if not (resolved or call) and (state.get("ask") or state.get("confirm")):
                                 state["rich_failed"] = True
                             if not state.get("stopped") and state.get("pending") and (resolved or call):
                                 await _do_render(force=True)
@@ -92,8 +97,9 @@ class UiStreamingMixin:
                 )
                 state["status_msg"] = status_msg
                 target = status_msg or call
-            if not target:
-                if state.get("ask"):
+            use_bot_draft = bool(state.get("bot_pm_draft") and not state.get("draft_failed"))
+            if not target and not use_bot_draft:
+                if state.get("ask") or state.get("confirm"):
                     state["rich_failed"] = True
                 return
             now = time.time()
@@ -122,12 +128,53 @@ class UiStreamingMixin:
                 res_text = cur_text if cur_text else ("<i>агент выполняет действия...</i>" if cur_trace else "<i>думаю...</i>")
                 calc_elapsed = round(state.get("last_elapsed") or (state["ts"] - (state.get("t_start") or state["ts"])), 1)
                 cur_mem = state.get("mem_indicator", mem_indicator)
+                live_in = int(state.get("input_tokens") or 0)
+                live_out = int(state.get("output_tokens") or 0) or (self._estimate_live_tokens(cur_text) if cur_text else 0)
+                if use_bot_draft and state.get("draft_id") and self._rich_enabled():
+                    rich_live = self._compose_rich_markdown(
+                        provider=provider, model=model, request_text=request_text, result_text=cur_text,
+                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
+                        attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
+                        ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
+                        omit_empty_placeholder=True,
+                    )
+                    if rich_live:
+                        active_step = next(
+                            (
+                                str(x.get("action") or "").strip()
+                                for x in reversed(cur_trace[-2:])
+                                if isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
+                            ),
+                            "",
+                        )
+                        thinking_note = ""
+                        if active_step:
+                            thinking_note = f"<tg-thinking>выполняю: {active_step}…</tg-thinking>"
+                        elif not cur_text:
+                            thinking_note = "<tg-thinking>формирую ответ…</tg-thinking>" if cur_trace else "<tg-thinking>выполняю запрос…</tg-thinking>"
+                        draft_md = rich_live
+                        if thinking_note:
+                            head_body = rich_live.split("\n\n", 1)
+                            if len(head_body) == 2:
+                                draft_md = f"{head_body[0]}\n\n{thinking_note}\n\n{head_body[1]}"
+                            else:
+                                draft_md = f"{rich_live.rstrip()}\n\n{thinking_note}\n"
+                        if state.get("stopped") or draft_md == state.get("last_body"):
+                            return
+                        if await self._send_rich_draft(self.tg_id, draft_md, int(state["draft_id"]), can_stop=True, keep_on_stop=True):
+                            state["last_body"] = draft_md
+                            return
+                        state["draft_failed"] = True
+                        if not target:
+                            return
+                if not target:
+                    return
                 if self._rich_enabled() and not state.get("rich_failed"):
                     rich_live = self._compose_rich_markdown(
                         provider=provider, model=model, request_text=request_text, result_text=cur_text,
-                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=0, output_tokens=0,
+                        mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
-                        ask=state.get("ask"),
+                        ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
                     )
                     if rich_live:
                         if state.get("stopped") or rich_live == state.get("last_body"):
@@ -138,7 +185,7 @@ class UiStreamingMixin:
                             state["last_body"] = rich_live
                             return
                         state["rich_failed"] = True
-                    elif state.get("ask"):
+                    elif state.get("ask") or state.get("confirm"):
                         state["rich_failed"] = True
                 live_body = self._compose_response_html(
                     provider=provider,
@@ -147,8 +194,8 @@ class UiStreamingMixin:
                     result_text=res_text,
                     mem_indicator=cur_mem,
                     elapsed=calc_elapsed,
-                    input_tokens=0,
-                    output_tokens=0,
+                    input_tokens=live_in,
+                    output_tokens=live_out,
                     attempt=attempt,
                     search_icon=(search_icon or "") + " ⌛",
                     tool_trace=cur_trace,
@@ -166,8 +213,8 @@ class UiStreamingMixin:
                         result_text=capped_text,
                         mem_indicator=cur_mem,
                         elapsed=calc_elapsed,
-                        input_tokens=0,
-                        output_tokens=0,
+                        input_tokens=live_in,
+                        output_tokens=live_out,
                         attempt=attempt,
                         search_icon=(search_icon or "") + " ⌛",
                         tool_trace=cur_trace,
@@ -240,10 +287,14 @@ class UiStreamingMixin:
             mem_indicator=mem_indicator, attempt=attempt, search_icon=search_icon, interval=interval,
         )
 
-        async def on_chunk(partial_text: str, elapsed: float):
+        async def on_chunk(partial_text: str, elapsed: float, *, input_tokens: int = 0, output_tokens: int = 0):
             nonlocal state
-            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+            if not (target or state.get("status_msg") or state.get("status_task") or (state.get("bot_pm_draft") and not state.get("draft_failed"))) or state.get("stopped"):
                 return
+            if input_tokens > 0:
+                state["input_tokens"] = max(int(state.get("input_tokens") or 0), int(input_tokens))
+            if output_tokens > 0:
+                state["output_tokens"] = max(int(state.get("output_tokens") or 0), int(output_tokens))
             if not state.get("t_start"):
                 state["t_start"] = time.time() - max(0.0, elapsed)
             clean = self._clean_stream_chunk(partial_text)
@@ -299,7 +350,7 @@ class UiStreamingMixin:
         shared_state: dict = None,
     ):
         target = status_msg or call
-        has_target = bool(target or (isinstance(shared_state, dict) and (shared_state.get("status_msg") or shared_state.get("status_task"))))
+        has_target = bool(target or (isinstance(shared_state, dict) and (shared_state.get("status_msg") or shared_state.get("status_task") or shared_state.get("bot_pm_draft"))))
         if not has_target or not self.config.get("show_agent_log", True):
             return None
         state = shared_state if shared_state is not None else {"ts": 0.0, "task": None, "trace": [], "busy": False, "pending": False, "text": "", "last_body": "", "stopped": False}
@@ -313,7 +364,7 @@ class UiStreamingMixin:
 
         async def on_step(current_trace):
             nonlocal state
-            if not (target or state.get("status_msg") or state.get("status_task")) or state.get("stopped"):
+            if not (target or state.get("status_msg") or state.get("status_task") or (state.get("bot_pm_draft") and not state.get("draft_failed"))) or state.get("stopped"):
                 return
             state["trace"] = list(current_trace) if current_trace else []
             is_active = any(

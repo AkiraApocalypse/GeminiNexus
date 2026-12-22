@@ -276,7 +276,17 @@ async def send_anthropic_messages(
                             continue
                         async for evt in iter_sse_json_events(resp):
                             etype = evt.get("type") or ""
-                            if etype == "content_block_delta":
+                            if etype == "message_start":
+                                msg_usage = (evt.get("message") or {}).get("usage") or {}
+                                if isinstance(msg_usage, dict) and isinstance(getattr(on_chunk, "state", None), dict):
+                                    u_in = (
+                                        int(msg_usage.get("input_tokens") or 0)
+                                        + int(msg_usage.get("cache_read_input_tokens") or 0)
+                                        + int(msg_usage.get("cache_creation_input_tokens") or 0)
+                                    )
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                            elif etype == "content_block_delta":
                                 delta_obj = evt.get("delta") or {}
                                 if delta_obj.get("type") == "input_json_delta":
                                     accumulated += delta_obj.get("partial_json") or ""
@@ -291,6 +301,11 @@ async def send_anthropic_messages(
                                 usage = evt.get("usage") or {}
                                 if usage:
                                     remember_usage_fn("anthropic", model, usage)
+                                    if isinstance(getattr(on_chunk, "state", None), dict) and usage.get("output_tokens"):
+                                        on_chunk.state["output_tokens"] = max(
+                                            int(on_chunk.state.get("output_tokens") or 0),
+                                            int(usage.get("output_tokens") or 0),
+                                        )
                     if accumulated:
                         return accumulated.strip()
                     last_error = ValueError("Anthropic stream: пустой ответ")
@@ -432,6 +447,13 @@ async def send_openai_compatible(
                                             )
                             if chunk.get("usage"):
                                 usage_dict = chunk["usage"]
+                                if isinstance(getattr(on_chunk, "state", None), dict) and isinstance(usage_dict, dict):
+                                    p_tok = int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens") or 0)
+                                    c_tok = int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens") or 0)
+                                    if p_tok:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), p_tok)
+                                    if c_tok:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), c_tok)
                         if usage_dict:
                             remember_usage_fn(provider, model, usage_dict)
                     if accumulated:

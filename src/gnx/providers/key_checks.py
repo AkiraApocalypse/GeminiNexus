@@ -318,7 +318,8 @@ class ProvidersKeyChecksMixin:
             f"🚀 <b>{MODULE_TITLE} ещё не подключён к модели</b>",
             "Выберите, как подключиться. Проще всего - бесплатный ключ Gemini: "
             "<code>aistudio.google.com/apikey</code> → Create API key → вставьте его кнопкой ниже.",
-            "<i>Подписки (Antigravity, Claude Code, Codex) - через кнопку «Подписка».</i>",
+            "<i>Подписки (Antigravity, Claude Code, Codex) - через кнопку «Подписка», "
+            "а бесплатный CLI-агент OpenCode - через кнопку «CLI-агенты».</i>",
         ]
         if notice:
             lines.extend(["", notice])
@@ -332,6 +333,7 @@ class ProvidersKeyChecksMixin:
             for prov, label, url in self._ONBOARD_PROVIDERS
         ]
         btns.append([{"text": "💸 Подписка: agy / Claude / Codex", "callback": self._onboard_subs_cb}])
+        btns.append([{"text": "🖥 CLI-агенты (бесплатный OpenCode)", "callback": self._gcfg_cli_home_cb}])
         btns.append([{"text": "❌ Закрыть", "callback": self._gcfg_close_cb}])
         return "\n".join(lines), btns
 

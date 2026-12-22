@@ -33,6 +33,7 @@
 | `gnx/timezone_utils.py` | часовые пояса (CLI-агенты всегда в UTC) |
 | `gnx/agy_cleanup.py` | чистка старых диалогов agy и их папок `brain` |
 | `gnx/media/ffinput.py` | безопасный запуск ffmpeg на чужих файлах |
+| `gnx/ui/rich_media_upload.py` | загрузка и подготовка медиа-вложений для Telegram Rich Messages |
 | `nexus_agy_pool.py` | аккаунты Antigravity |
 | `nexus_themes_engine.py` | долгая память по темам |
 | `nexus_mcp_tools.py` | ваши собственные инструменты для модели |

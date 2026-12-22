@@ -16,8 +16,9 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
 - **Много провайдеров.** Gemini API, Anthropic, OpenAI и совместимые (OpenRouter, DeepSeek, Groq, xAI, NVIDIA,
   Perplexity, Qwen, Cohere, Hugging Face, свой сервер через Custom). Подписки через CLI: Antigravity (`agy`),
   Claude Code, Codex, а также OpenCode, GitHub Copilot CLI, Qwen CLI.
-- **Медиа.** Фото, альбомы, стикеры (анимированные - раскадровкой), голосовые, видео, PDF, DOCX, ZIP.
-- **Мост в Telegram** (выключен по умолчанию, включается в `.gcfg` → «Настроить за 3 шага»). Модель может искать, читать и отправлять
+- **Медиа.** Фото, альбомы, стикеры (анимированные - раскадровкой), голосовые, видео, PDF, DOCX, ZIP. В Rich-ответах
+  модель может прикреплять фото, коллажи, слайдшоу, видео, аудио и файлы (`telegram_rich_attach`, `telegram_rich_send`).
+- **Мост в Telegram** (выключен по умолчанию, включается в `.gcfg` → «Настроить за 4 шага»). Модель может искать, читать и отправлять
   сообщения, но только по вашей команде; рискованные действия - после кнопки подтверждения. Если запрос неоднозначен
   или данных мало, модель уточняет кнопками и ждёт ответа.
 - **Оркестратор.** Несколько моделей работают вместе: совет, конвейер или делегирование.
@@ -25,6 +26,9 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
   В Rich-ответе, сразу под свёрнутыми блоками памяти и Agent Log, - маленькая кнопка на случай, если авто-окно не
   спасло: «🖱️ Окно 15» (окно включено: тот же вопрос ещё раз с окном на ступень меньше, 25 → 15 → 10 → 5 → 3 пар) или
   «🗜 Сжать память» (окно выключено: старые реплики в одну сводку, то же, что `.gcompact`).
+- **Чат в ЛС бота (бета)** (опция `bot_pm_chat`, по умолчанию выключен, строго только для владельца). Можно писать прямо
+  в личку инлайн-бота без `.g`: с Rich-ответами работает живой draft-стриминг с `<tg-thinking>`, метриками токенов и
+  кнопкой остановки (`/stop`, `/gstop`; при включении `/stop` добавляется в меню команд бота только для владельца).
 - **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md). Изменения по версиям:
   [CHANGELOG.md](CHANGELOG.md).
 
@@ -48,8 +52,9 @@ Python-зависимости Heroku поставит сам при загруз
 1. После установки бот Heroku пришлёт вам в личку короткую инструкцию и проверку памяти сервера.
 2. Напишите `.g привет`. Если модель ещё не подключена, появятся кнопки:
    - **бесплатный ключ Gemini** - [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → Create API key → вставить кнопкой;
+   - **бесплатный CLI OpenCode** - автоматическая настройка для Linux, UserLAnd (Android), Windows и WSL2: кнопка «Установить OpenCode» в мастере или `.gcfg` → CLI → OpenCode (работает без root, бинарник находится сам);
    - **подписка** - Antigravity / Claude Code / Codex через `.gsubs`.
-3. В `.gcfg` есть «🚀 Настроить за 3 шага» (доступ к Telegram, память, часовой пояс) и «📖 Инструкция».
+3. В `.gcfg` есть «🚀 Настроить за 4 шага» (доступ к Telegram, память, часовой пояс, CLI-агенты) и «📖 Инструкция» (включая раздел «🖥 CLI-агенты»).
 4. Всё остальное - `.gcfg` → «🛠 Расширенные настройки»: каждая опция с объяснением.
 
 ### Основные команды
@@ -238,8 +243,9 @@ GeminiNexus is a module for the Heroku userbot. It answers your questions with A
 - **Many providers.** Gemini API, Anthropic, OpenAI and compatible APIs (OpenRouter, DeepSeek, Groq, xAI, NVIDIA,
   Perplexity, Qwen, Cohere, Hugging Face, your own server via Custom). Subscriptions through CLI agents: Antigravity
   (`agy`), Claude Code, Codex, plus OpenCode, GitHub Copilot CLI, Qwen CLI.
-- **Media.** Photos, albums, stickers (animated ones as a 3-frame strip), voice, video, PDF, DOCX, ZIP.
-- **Telegram bridge** (off by default, enable it in `.gcfg` → «Настроить за 3 шага»). The model can search, read and send messages - only
+- **Media.** Photos, albums, stickers (animated ones as a 3-frame strip), voice, video, PDF, DOCX, ZIP. In Rich answers
+  the model can attach photos, collages, slideshows, video, audio and files (`telegram_rich_attach`, `telegram_rich_send`).
+- **Telegram bridge** (off by default, enable it in `.gcfg` → «Настроить за 4 шага»). The model can search, read and send messages - only
   from your own commands; risky actions need a confirmation button. When a request is ambiguous or gives too little to go on,
   the model asks you with buttons and waits.
 - **Orchestrator.** Several models work together: council, pipeline or delegation.
@@ -247,6 +253,8 @@ GeminiNexus is a module for the Heroku userbot. It answers your questions with A
   A small button sits in a rich answer right under the folded memory and Agent Log blocks, for when the auto-window did
   not save the day: "🖱️ Окно 15" (window on: the same question again with the window one step smaller, 25 → 15 → 10 →
   5 → 3 pairs) or "🗜 Сжать память" (window off: the old turns become one summary, the same as `.gcompact`).
+- **Bot DM chat (beta)** (`bot_pm_chat`, off by default, strictly owner-only). Message your inline bot directly without `.g`:
+  with Rich answers it uses live draft streaming with `<tg-thinking>`, token metrics and a Stop button (`/stop`, `/gstop`; when enabled, `/stop` is registered in the bot command menu for the owner only).
 
 > The interface is in Russian.
 
@@ -270,8 +278,9 @@ Heroku installs the Python dependencies when the module loads.
 1. After installing, the Heroku bot sends you a short guide and a server memory check in DM.
 2. Send `.g hi`. If no model is connected yet, you get buttons:
    - **free Gemini key** - [aistudio.google.com/apikey](https://aistudio.google.com/apikey) → Create API key → paste it;
+   - **free OpenCode CLI** - automatic setup for Linux, UserLAnd (Android), Windows and WSL2: «Установить OpenCode» button in the wizard or `.gcfg` → CLI → OpenCode (works without root, binary is discovered automatically);
    - **subscription** - Antigravity / Claude Code / Codex via `.gsubs`.
-3. `.gcfg` has a three-step setup (Telegram access, memory, time zone) and a built-in guide (in Russian).
+3. `.gcfg` has a four-step setup (Telegram access, memory, time zone, CLI agents) and a built-in guide (in Russian, including the CLI agents page).
 4. Everything else: `.gcfg` → «Расширенные настройки», each option with an explanation.
 
 ### Main commands

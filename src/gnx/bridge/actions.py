@@ -587,6 +587,23 @@ class BridgeActionsMixin:
                 if value < rule.get("minimum", -math.inf) or value > rule.get("maximum", math.inf):
                     raise BridgeActionError("INVALID_ARGUMENT", f"{key} is outside the supported range")
 
+    @staticmethod
+    def _bridge_call_sender_id(call):
+        uid = getattr(getattr(call, "from_user", None), "id", None)
+        if uid is not None:
+            return uid
+        uid = getattr(call, "sender_id", None)
+        if uid is not None:
+            return uid
+        orig = getattr(call, "original_call", None)
+        uid = getattr(orig, "sender_id", None)
+        if uid is not None:
+            return uid
+        uid = getattr(getattr(orig, "query", None), "user_id", None)
+        if uid is not None:
+            return uid
+        return getattr(getattr(call, "message", None), "sender_id", None)
+
     def _bridge_is_owner(self, user_id) -> bool:
         if user_id is None:
             return False

@@ -377,6 +377,12 @@ class UiTextMixin:
                 "data": f"gemini:regen:{chat_id}:{base_msg_id}"
             })
         rows = [nav_row, extra_row]
+        if not data.get("private") and chat_id and base_msg_id and self.config.get("interactive_buttons", True):
+            mem_rows = self._compact_button_rows(chat_id) + (
+                [] if data.get("window_fixed") else self._window_button_rows(chat_id, base_msg_id, data.get("window_used"))
+            )
+            if mem_rows:
+                rows.extend(mem_rows)
         if data.get("orch_uid") and data.get("orch_count"):
             orch_text = f"{'' if is_min else '👁 '}Ответы моделей ({data['orch_count']})"
             rows.append([{"text": orch_text, "data": f"gemini:orch:{data['orch_uid']}:0"}])
@@ -440,13 +446,34 @@ class UiTextMixin:
                     sent = False
                     fb_no_emoji = re.sub(r'</?(?:tg-)?emoji[^>]*>', '', text_to_show)
                     plain = re.sub(r'<[^>]+>', '', text_to_show)[:4000]
-                    for candidate, mode in [(text_to_show, "html"), (fb_no_emoji, "html"), (plain, None)]:
-                        try:
-                            await self.client.send_message(target_peer, candidate, reply_to=base_msg_id, reply_markup=buttons, parse_mode=mode)
-                            sent = True
-                            break
-                        except Exception as send_err:
-                            logger.debug("Render page terminal send candidate failed: %s", send_err)
+                    if hasattr(self, "_is_bot_pm_chat"):
+                        is_bot_pm = self._is_bot_pm_chat(target_peer)
+                    else:
+                        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+                        is_bot_pm = False
+                        if isinstance(bot_id, int) and bot_id > 0:
+                            cand = target_peer
+                            if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+                                cand = cand.user_id
+                            elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+                                cand = cand.id
+                            try:
+                                is_bot_pm = int(cand) == bot_id
+                            except (TypeError, ValueError):
+                                is_bot_pm = False
+                    if is_bot_pm:
+                        if hasattr(self, "_send_bot_pm_html_fallback"):
+                            sent = await self._send_bot_pm_html_fallback(text_to_show, reply_markup=buttons)
+                        else:
+                            logger.warning("Render page: skipping bot PM send without bot fallback to avoid self-trigger loop")
+                    else:
+                        for candidate, mode in [(text_to_show, "html"), (fb_no_emoji, "html"), (plain, None)]:
+                            try:
+                                await self.client.send_message(target_peer, candidate, reply_to=base_msg_id, reply_markup=buttons, parse_mode=mode)
+                                sent = True
+                                break
+                            except Exception as send_err:
+                                logger.debug("Render page terminal send candidate failed: %s", send_err)
                     if sent:
                         if entity and hasattr(entity, "delete"):
                             with contextlib.suppress(Exception):

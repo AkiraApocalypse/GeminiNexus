@@ -278,6 +278,8 @@ class CliAgyMixin:
         target_model: str,
         keep_conversation: bool = True,
         file_paths=None,
+        rebind_conversation=None,
+        mcp_ctx=None,
     ) -> str:
         pool = getattr(self, "agy_pool", None)
         if pool is None:
@@ -315,6 +317,8 @@ class CliAgyMixin:
                 t_start=t_start,
                 file_paths=file_paths,
                 keep_conversation=keep_conversation,
+                rebind_conversation=rebind_conversation,
+                mcp_ctx=mcp_ctx,
             )
             if result_text:
                 return _scrub_secrets(result_text.strip())
@@ -369,6 +373,8 @@ class CliAgyMixin:
         t_start: float,
         file_paths=None,
         keep_conversation: bool = True,
+        rebind_conversation=None,
+        mcp_ctx=None,
     ) -> tuple:
         run_cmd, run_env, workdir = await self._agy_sandbox_wrap(cmd, attempt_env, workdir, chat_id, file_paths)
         proc = await asyncio.create_subprocess_exec(
@@ -431,8 +437,8 @@ class CliAgyMixin:
                     cid = ev.get("conversation_id") or ev.get("result", {}).get("conversation_id") or ev.get("init", {}).get("conversation_id")
                     if cid:
                         agy_conv_id = cid
-                        if chat_key and keep_conversation and not is_sliding:
-                            self._agy_rebind(chat_key, cid)
+                        if isinstance(mcp_ctx, dict):
+                            mcp_ctx["agy_conv_id"] = cid
                     usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
                     if usage:
                         u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
@@ -577,6 +583,16 @@ class CliAgyMixin:
                                 agy_tool_trace.append(item)
                             await _sync_trace()
 
+                    _agy_u = ev.get("usage") if isinstance(ev.get("usage"), dict) else (
+                        (ev.get("step_update") or {}).get("usage") if isinstance((ev.get("step_update") or {}).get("usage"), dict) else None
+                    )
+                    if _agy_u and isinstance(getattr(on_chunk, "state", None), dict):
+                        _ui = int(_agy_u.get("input_tokens") or _agy_u.get("prompt_tokens") or 0)
+                        _uo = int(_agy_u.get("output_tokens") or _agy_u.get("completion_tokens") or 0)
+                        if _ui:
+                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), _ui)
+                        if _uo:
+                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), _uo)
                     delta = ""
                     if ev.get("event") == "step_update":
                         delta = ev.get("step_update", {}).get("text_delta") or ""
@@ -694,4 +710,8 @@ class CliAgyMixin:
                 stdout_lines = []
             if killed_after_result:
                 returncode = 0
+        allow_rebind = bool(keep_conversation and not is_sliding) if rebind_conversation is None else bool(rebind_conversation)
+        attempt_ok = bool(result_text) or (returncode == 0 and not agy_error_text and result_seen)
+        if chat_key and agy_conv_id and allow_rebind and attempt_ok:
+            self._agy_rebind(chat_key, agy_conv_id)
         return result_text, stdout_lines, stderr_lines, agy_error_text, returncode

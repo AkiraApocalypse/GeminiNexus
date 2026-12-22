@@ -2,6 +2,8 @@
 
 import re
 import io
+import os
+import uuid
 import asyncio
 import contextlib
 import inspect
@@ -18,12 +20,13 @@ from gnx.bridge.catalog import (
     CODEX_TG_CAPTION_SAFE_LIMIT,
     _BRIDGE_EXPECTED_TL_ERRORS,
 )
+from gnx.ui import rich_media_upload as gnx_rich_media_upload
 from ..base import logger
 from gnx.bridge.results import clip_text
 
 
 class BridgeTgSendMixin:
-    async def _tg_act_scheduled_send(self, ctx) -> str:
+    async def _tg_act_scheduled_send(self, ctx) -> BridgeResult:
         current_chat_id = ctx.current_chat_id
         action = ctx.action
         user_summary = ctx.user_summary
@@ -60,7 +63,10 @@ class BridgeTgSendMixin:
                 }
             ]
         successes = []
+        partial_targets = []
+        done_items = []
         failures = []
+        uncertain = False
         target_goal = max(
             1,
             min(
@@ -106,35 +112,75 @@ class BridgeTgSendMixin:
                         schedule=schedule_dt,
                         **kwargs,
                     )
+                    successes.append(send_target)
+                    done_items.append(send_target)
                 else:
-                    await self._send_codex_bridge_text_chunks(
-                        send_target,
-                        text_chunks,
-                        reply_to=reply_to if send_target == target_peer else None,
-                        schedule=schedule_dt,
-                        link_preview=(
-                            bool(action.get("link_preview"))
-                            if action.get("link_preview") is not None
-                            else False
-                        ),
+                    chunk_list = [str(chunk) for chunk in (text_chunks or []) if str(chunk)]
+                    if not chunk_list:
+                        raise RuntimeError(self.strings["codex_tg_action_no_content"])
+                    link_preview = (
+                        bool(action.get("link_preview"))
+                        if action.get("link_preview") is not None
+                        else False
                     )
-                successes.append(send_target)
+                    target_sent = 0
+                    for idx, text_chunk in enumerate(chunk_list):
+                        chunk_parse_mode = (
+                            "html" if self._text_contains_telegram_html(text_chunk) else None
+                        )
+                        try:
+                            await self.client.send_message(
+                                send_target,
+                                text_chunk,
+                                reply_to=reply_to if (send_target == target_peer and idx == 0) else None,
+                                parse_mode=chunk_parse_mode,
+                                link_preview=link_preview,
+                                schedule=schedule_dt,
+                            )
+                            target_sent += 1
+                            done_items.append(
+                                f"{send_target}#msg{idx + 1}" if len(chunk_list) > 1 else send_target
+                            )
+                        except Exception as exc:
+                            is_uncertain = isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError))
+                            if is_uncertain:
+                                uncertain = True
+                                reason = "outcome unknown (timeout/network) - check scheduled messages before retrying"
+                            else:
+                                reason = self._format_codex_bridge_send_error_reason(exc)
+                            if len(chunk_list) > 1:
+                                reason = f"msg {idx + 1}/{len(chunk_list)}: {reason}"
+                            failures.append((send_target, reason))
+                            break
+                    if target_sent == len(chunk_list):
+                        successes.append(send_target)
+                    elif target_sent > 0:
+                        partial_targets.append((send_target, target_sent, len(chunk_list)))
             except Exception as exc:
-                failures.append(
-                    (send_target, self._format_codex_bridge_send_error_reason(exc))
+                if isinstance(exc, (asyncio.TimeoutError, ConnectionError, OSError)):
+                    uncertain = True
+                    reason = "outcome unknown (timeout/network) - check scheduled messages before retrying"
+                else:
+                    reason = self._format_codex_bridge_send_error_reason(exc)
+                failures.append((send_target, reason))
+        if not successes and not partial_targets:
+            if uncertain:
+                raise BridgeActionError(
+                    "OUTCOME_UNKNOWN",
+                    "telegram_scheduled_send interrupted - check scheduled messages before retrying",
                 )
-        if not successes:
             reason = failures[0][1] if failures else "schedule failed"
             raise RuntimeError(f"telegram_scheduled_send failed: {reason}")
+        shown_targets = successes + [peer for peer, _sent, _total in partial_targets]
         self._remember_codex_bridge_user(
             current_chat_id,
-            successes[0] if successes else selected_send_peer or target_peer,
+            shown_targets[0] if shown_targets else selected_send_peer or target_peer,
         )
         base_label = "• scheduled"
         if raw_items:
             details = self._build_codex_bridge_multi_send_result(
                 base_label,
-                successes,
+                shown_targets,
                 source_peer=send_source_peer,
                 sent_text=caption or "",
                 filename=self._sanitize_attachment_filename(
@@ -148,28 +194,54 @@ class BridgeTgSendMixin:
             details = (
                 self._build_codex_bridge_multi_send_result(
                     base_label,
-                    successes,
+                    shown_targets,
                     source_peer=send_source_peer,
                     sent_text=send_preview_text,
                 )
-                if len(successes) > 1
+                if len(shown_targets) > 1
                 else self._build_codex_bridge_send_result(
                     base_label,
-                    successes[0],
+                    shown_targets[0],
                     source_peer=send_source_peer,
                     sent_text=send_preview_text,
                 )
             )
-            if len(text_chunks) > 1:
+            if len(text_chunks) > 1 and not partial_targets:
                 details = (
                     f"{details}\n• msgs/recipient: <code>{len(text_chunks)}</code>"
                 )
+        if partial_targets:
+            total_sent = sum(sent for _p, sent, _tot in partial_targets) + len(successes) * max(1, len(text_chunks))
+            total_goal = sum(tot for _p, _s, tot in partial_targets) + len(successes) * max(1, len(text_chunks))
+            details = f"{details}\n• Запланировано сообщений: <code>{total_sent}/{total_goal}</code>"
         details = f"{details}\n• Время отправки: <code>{utils.escape_html(schedule_text)}</code>"
         failure_summary = self._build_codex_bridge_send_failures_summary(failures)
         if failure_summary:
             details = f"{details}\n{failure_summary}"
-        return self._bridge_batch_result(self._merge_codex_bridge_result(user_summary, details),
-                                         done=successes, failures=failures)
+        merged = self._merge_codex_bridge_result(user_summary, details)
+        if uncertain:
+            def _item_label(item):
+                if isinstance(item, (int, str)):
+                    return item
+                with contextlib.suppress(Exception):
+                    return get_peer_id(item)
+                return str(getattr(item, "id", "") or item)[:80]
+
+            return BridgeResult(
+                merged,
+                data={
+                    "done": [_item_label(item) for item in done_items],
+                    "failed": [{"item": _item_label(item), "reason": str(reason or "")[:300]} for item, reason in failures],
+                },
+                ok=False,
+                status="unknown",
+                effect="write",
+                error={
+                    "code": "OUTCOME_UNKNOWN",
+                    "message": "Check scheduled messages before retrying - some requests may already be scheduled",
+                },
+            )
+        return self._bridge_batch_result(merged, done=done_items, failures=failures)
 
     async def _tg_act_chat_interact(self, ctx) -> BridgeResult:
         action = ctx.action or {}
@@ -1838,3 +1910,362 @@ class BridgeTgSendMixin:
             preview = text.replace("\n", " ")[:60]
             lines.append(f"  · {name}: {preview}")
         return "\n".join(lines)
+
+    async def _collect_rich_action_attachments(self, action_name: str, ctx) -> list[dict]:
+        action = getattr(ctx, "action", {}) or {}
+        max_mb = int(self.config.get("bridge_max_file_mb", 25) or 25)
+        max_bytes = max_mb * 1024 * 1024
+        default_kind = str(action.get("kind") or "auto").strip().lower()
+        default_caption = str(action.get("caption") or "").strip()
+        default_credit = str(action.get("credit") or "").strip()
+        default_spoiler = bool(action.get("spoiler"))
+        default_group = str(action.get("group") or "single").strip().lower()
+        if default_group not in {"single", "collage", "slideshow"}:
+            default_group = "single"
+
+        def _safe_name(raw_name: str, fallback: str = "attachment.bin") -> str:
+            if hasattr(self, "_sanitize_attachment_filename"):
+                return self._sanitize_attachment_filename(raw_name, fallback=fallback)
+            return os.path.basename(str(raw_name or fallback)) or fallback
+
+        raw_entries = []
+        if action.get("data_items"):
+            for it in list(action.get("data_items") or []):
+                if isinstance(it, dict) and it.get("data"):
+                    raw_entries.append({
+                        "data": bytes(it["data"]),
+                        "filename": str(it.get("filename") or it.get("name") or "file"),
+                        "kind": str(it.get("kind") or default_kind),
+                        "caption": str(it.get("caption") if it.get("caption") is not None else default_caption),
+                        "credit": str(it.get("credit") if it.get("credit") is not None else default_credit),
+                        "spoiler": bool(it.get("spoiler")) if "spoiler" in it else default_spoiler,
+                        "group": str(it.get("group") or default_group),
+                        "mime_type": str(it.get("mime_type") or ""),
+                    })
+        elif getattr(ctx, "payload_data", None):
+            raw_entries.append({
+                "data": bytes(ctx.payload_data),
+                "filename": str(action.get("filename") or os.path.basename(str(action.get("path") or action.get("file") or "file")) or "file"),
+                "kind": default_kind,
+                "caption": default_caption,
+                "credit": default_credit,
+                "spoiler": default_spoiler,
+                "group": default_group,
+                "mime_type": str(action.get("mime_type") or ""),
+            })
+
+        for spec in list(action.get("attachments") or []):
+            if isinstance(spec, str):
+                spec = {"path": spec}
+            if not isinstance(spec, dict):
+                continue
+            p_raw = str(spec.get("path") or spec.get("file") or spec.get("src") or spec.get("filepath") or spec.get("local_path") or "").strip()
+            data_bytes = b""
+            fname = str(spec.get("filename") or spec.get("name") or "").strip()
+            if p_raw:
+                reason = self._bridge_secret_file_reason(p_raw) if hasattr(self, "_bridge_secret_file_reason") else ""
+                if reason:
+                    raise BridgeActionError(
+                        "SECRET_FILE",
+                        f"Refused: '{reason}' is a secret on the server. Nothing was done.",
+                    )
+                resolved = os.path.expanduser(p_raw)
+                if not os.path.isabs(resolved):
+                    prov = self._normalize_provider_name() if hasattr(self, "_normalize_provider_name") else ""
+                    workdir = self._resolve_cli_workdir(prov) if hasattr(self, "_resolve_cli_workdir") else os.getcwd()
+                    cand = os.path.join(workdir, resolved)
+                    if os.path.isfile(cand):
+                        resolved = cand
+                if not await asyncio.to_thread(os.path.isfile, resolved):
+                    raise BridgeActionError("FILE_NOT_FOUND", f"Attachment file not found: {p_raw}")
+                real_p = self._bridge_real_server_file(p_raw, resolved)
+                data_bytes = await self._bridge_read_server_file(real_p)
+                if not fname:
+                    fname = os.path.basename(resolved)
+            elif spec.get("content") is not None:
+                data_bytes = str(spec.get("content")).encode("utf-8")
+                if not fname:
+                    fname = "generated.txt"
+            else:
+                continue
+            raw_entries.append({
+                "data": bytes(data_bytes),
+                "filename": fname or "file",
+                "kind": str(spec.get("kind") or default_kind),
+                "caption": str(spec.get("caption") if spec.get("caption") is not None else default_caption),
+                "credit": str(spec.get("credit") if spec.get("credit") is not None else default_credit),
+                "spoiler": bool(spec.get("spoiler")) if "spoiler" in spec else default_spoiler,
+                "group": str(spec.get("group") or default_group),
+                "mime_type": str(spec.get("mime_type") or ""),
+            })
+
+        if not raw_entries and action.get("content") is not None:
+            raw_content = str(action.get("content"))
+            raw_entries.append({
+                "data": raw_content.encode("utf-8"),
+                "filename": str(action.get("filename") or "generated.txt"),
+                "kind": default_kind,
+                "caption": default_caption,
+                "credit": default_credit,
+                "spoiler": default_spoiler,
+                "group": default_group,
+                "mime_type": str(action.get("mime_type") or ""),
+            })
+
+        if not raw_entries:
+            return []
+        if len(raw_entries) > gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+            raise BridgeActionError(
+                "TOO_MANY_ATTACHMENTS",
+                f"Telegram Rich supports at most {gnx_rich_media_upload.RICH_MAX_ATTACHMENTS} attachments per message.",
+            )
+
+        out = []
+        for entry in raw_entries:
+            data = entry["data"]
+            fname = _safe_name(entry["filename"], fallback="file.bin")
+            if not data:
+                raise BridgeActionError("EMPTY_FILE", f"Attachment '{fname}' is empty.")
+            if len(data) > max_bytes:
+                raise BridgeActionError(
+                    "FILE_TOO_BIG",
+                    f"Attachment '{fname}' is {round(len(data) / (1024 * 1024), 2)} MB, limit is {max_mb} MB.",
+                )
+            if hasattr(self, "_bridge_outgoing_secret_guard"):
+                self._bridge_outgoing_secret_guard(action_name, {"text": fname, "content": data})
+            grp = str(entry.get("group") or "single").strip().lower()
+            if grp not in {"single", "collage", "slideshow"}:
+                grp = "single"
+            kind = gnx_rich_media_upload.detect_rich_media_kind(
+                fname,
+                mime_type=entry.get("mime_type") or "",
+                raw_bytes=data,
+                requested=entry.get("kind") or "auto",
+            )
+            media_id = f"gnx_{uuid.uuid4().hex[:8]}"
+            out.append({
+                "id": media_id,
+                "data": data,
+                "filename": fname,
+                "kind": kind,
+                "mime_type": gnx_rich_media_upload.guess_rich_mime(fname, kind, entry.get("mime_type") or ""),
+                "caption": str(entry.get("caption") or "").strip(),
+                "credit": str(entry.get("credit") or "").strip(),
+                "spoiler": bool(entry.get("spoiler")),
+                "group": grp,
+            })
+        return out
+
+    async def _tg_act_rich_attach(self, ctx) -> BridgeResult:
+        action = getattr(ctx, "action", {}) or {}
+        staged = None
+        ctx_id = str(action.get("_mcp_ctx_id") or "").strip()
+        if ctx_id:
+            mcp_ctx = (getattr(self, "_active_mcp_contexts", None) or {}).get(ctx_id)
+            if isinstance(mcp_ctx, dict):
+                staged = mcp_ctx.setdefault("rich_attachments", [])
+        if staged is None and isinstance(action.get("_rich_attachments"), list):
+            staged = action["_rich_attachments"]
+        if staged is None:
+            chat_id = getattr(ctx, "current_chat_id", None)
+            sess_map = getattr(self, "_request_sessions", None) or {}
+            sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            sess = sess_map.get(sess_key) if sess_key else None
+            if isinstance(sess, dict):
+                staged = sess.setdefault("rich_attachments", [])
+        if staged is None:
+            raise BridgeActionError(
+                "NO_ACTIVE_REPLY",
+                "No active reply session to attach files to. Use telegram_rich_send for a standalone message.",
+            )
+        new_items = await self._collect_rich_action_attachments("telegram_rich_attach", ctx)
+        if not new_items:
+            raise BridgeActionError(
+                "MISSING_ATTACHMENT",
+                "Provide path, paths, attachments, or content + filename to attach to the rich reply.",
+            )
+        if len(staged) + len(new_items) > gnx_rich_media_upload.RICH_MAX_ATTACHMENTS:
+            raise BridgeActionError(
+                "TOO_MANY_ATTACHMENTS",
+                f"Cannot stage {len(new_items)} more file(s): already {len(staged)}, Telegram Rich limit is {gnx_rich_media_upload.RICH_MAX_ATTACHMENTS}.",
+            )
+        staged.extend(new_items)
+        hints = [gnx_rich_media_upload.format_embed_hint(it) for it in new_items]
+        lines = [
+            f"Staged {len(new_items)} attachment(s) for this Rich reply (total staged: {len(staged)}/{gnx_rich_media_upload.RICH_MAX_ATTACHMENTS}).",
+            "Place these snippets anywhere in your final answer (unreferenced items are appended automatically):",
+            *hints,
+        ]
+        return BridgeResult(
+            "\n".join(lines),
+            ok=True,
+            effect="write",
+            status="success",
+            data={
+                "attached": [
+                    {
+                        "id": it["id"],
+                        "kind": it["kind"],
+                        "filename": it["filename"],
+                        "group": it["group"],
+                        "embed": h,
+                    }
+                    for it, h in zip(new_items, hints)
+                ],
+                "total_staged": len(staged),
+            },
+        )
+
+    @staticmethod
+    def _build_rich_map_tag(map_spec) -> str:
+        if not isinstance(map_spec, dict):
+            return ""
+        try:
+            lat = float(map_spec.get("lat"))
+            lon = float(map_spec.get("long") if map_spec.get("long") is not None else map_spec.get("lon"))
+        except (TypeError, ValueError):
+            raise BridgeActionError("INVALID_MAP", "map requires numeric lat and lon/long.")
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise BridgeActionError("INVALID_MAP", "map lat must be in [-90, 90] and lon in [-180, 180].")
+        attrs = [f'lat="{lat}"', f'long="{lon}"']
+        if map_spec.get("zoom") is not None:
+            try:
+                zoom = int(map_spec["zoom"])
+            except (TypeError, ValueError):
+                raise BridgeActionError("INVALID_MAP", "map zoom must be an integer 0..24.")
+            if not (0 <= zoom <= 24):
+                raise BridgeActionError("INVALID_MAP", "map zoom must be in 0..24.")
+            attrs.append(f'zoom="{zoom}"')
+        w = map_spec.get("width")
+        h = map_spec.get("height")
+        if w is not None and h is not None:
+            try:
+                wi, hi = int(w), int(h)
+            except (TypeError, ValueError):
+                raise BridgeActionError("INVALID_MAP", "map width/height must be positive integers.")
+            if wi <= 0 or hi <= 0 or wi + hi > 10000 or max(wi / hi, hi / wi) > 20:
+                raise BridgeActionError("INVALID_MAP", "map width/height violate Telegram limits (w+h<=10000, ratio<=20).")
+            attrs.extend([f'width="{wi}"', f'height="{hi}"'])
+        tag = f"<tg-map {' '.join(attrs)}/>"
+        cap = str(map_spec.get("caption") or "").strip()
+        if cap:
+            return f"<figure>{tag}<figcaption>{utils.escape_html(cap)}</figcaption></figure>"
+        return tag
+
+    async def _tg_act_rich_send(self, ctx) -> BridgeResult:
+        action = getattr(ctx, "action", {}) or {}
+        target_peer = ctx.target_peer
+        reply_to = ctx.reply_to
+        silent = bool(action.get("silent")) if "silent" in action else None
+        noautolink = bool(action.get("noautolink")) if "noautolink" in action else None
+        rtl = bool(action.get("rtl")) if "rtl" in action else None
+
+        raw_html = action.get("html")
+        raw_md = action.get("markdown")
+        if raw_html is not None and raw_md is not None:
+            raise BridgeActionError("INVALID_ARGS", "Specify either markdown or html, not both.")
+        is_html = raw_html is not None
+        body = str(raw_html if is_html else (raw_md if raw_md is not None else (ctx.text_value or ""))).strip()
+        attachments = await self._collect_rich_action_attachments("telegram_rich_send", ctx)
+        map_tag = self._build_rich_map_tag(action.get("map")) if action.get("map") else ""
+
+        if not body and not attachments and not map_tag:
+            raise BridgeActionError("EMPTY_MESSAGE", "Provide markdown/html/text, attachments, or map for telegram_rich_send.")
+
+        allowed_ids = {a["id"] for a in attachments}
+        body = self._rich_tame_model_buttons(body)
+        body = self._rich_sanitize_model_media(body, allowed_ids=allowed_ids, live=False)
+        extra_blocks = []
+        if map_tag:
+            extra_blocks.append(map_tag)
+        if attachments:
+            att_blocks = gnx_rich_media_upload.render_rich_attachment_blocks(attachments, body)
+            if att_blocks:
+                extra_blocks.append(att_blocks)
+        full_body = "\n\n".join(p for p in [body, *extra_blocks] if p)
+
+        refs = gnx_rich_media_upload.find_referenced_rich_media_ids(full_body)
+        to_upload = [a for a in attachments if a["id"] in refs][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
+        sent_rich = False
+        rich_err = ""
+        if hasattr(self.client, "send_rich_message"):
+            try:
+                uploaded_files = []
+                for item in to_upload:
+                    uploaded_files.append(
+                        await gnx_rich_media_upload.upload_rich_attachment(
+                            self.client, target_peer, item, owner_key="userbot"
+                        )
+                    )
+                if is_html:
+                    rich_obj = tg_types.InputRichMessageHTML(
+                        html=full_body,
+                        rtl=rtl,
+                        noautolink=noautolink,
+                        files=uploaded_files or None,
+                    )
+                else:
+                    rich_obj = tg_types.InputRichMessageMarkdown(
+                        markdown=full_body,
+                        rtl=rtl,
+                        noautolink=noautolink,
+                        files=uploaded_files or None,
+                    )
+                await self.client.send_rich_message(
+                    target_peer,
+                    rich_message=rich_obj,
+                    reply_to=reply_to,
+                    silent=silent,
+                )
+                sent_rich = True
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                raise BridgeActionError(
+                    "OUTCOME_UNKNOWN",
+                    f"Rich send timed out or lost connection; message may already be sent: {type(exc).__name__}",
+                )
+            except Exception as exc:
+                rich_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+                logger.info("telegram_rich_send: rich failed, falling back to HTML/files: %s", rich_err)
+
+        if sent_rich:
+            return BridgeResult(
+                f"✓ Sent Rich Message ({'HTML' if is_html else 'Markdown'}) with {len(to_upload)} attachment(s).",
+                ok=True,
+                effect="write",
+                status="success",
+                data={"format": "html" if is_html else "markdown", "attachments": len(to_upload), "fallback": ""},
+            )
+
+        plain_text = body
+        if not is_html and hasattr(self, "_markdown_to_html"):
+            with contextlib.suppress(Exception):
+                plain_text = self._markdown_to_html(body)
+        if map_tag:
+            ms = action.get("map") or {}
+            plain_text = (plain_text + f"\n\nMap: {ms.get('lat')}, {ms.get('long')}").strip()
+        try:
+            if plain_text:
+                chunks = self._split_codex_bridge_outbound_text(plain_text) if hasattr(self, "_split_codex_bridge_outbound_text") else [plain_text]
+                for idx, chunk in enumerate(chunks):
+                    await self.client.send_message(
+                        target_peer,
+                        chunk,
+                        reply_to=reply_to if idx == 0 else None,
+                        parse_mode="html",
+                        silent=silent,
+                    )
+            if attachments and hasattr(self, "_deliver_rich_attachments_fallback"):
+                await self._deliver_rich_attachments_fallback(target_peer, reply_to, attachments)
+        except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+            raise BridgeActionError(
+                "OUTCOME_UNKNOWN",
+                f"Fallback send timed out or lost connection; outcome unknown: {type(exc).__name__}",
+            )
+        reason_note = f" (rich refused: {rich_err})" if rich_err else ""
+        return BridgeResult(
+            f"✓ Sent via HTML fallback with {len(attachments)} file(s){reason_note}.",
+            ok=True,
+            effect="write",
+            status="success",
+            data={"format": "html_fallback", "attachments": len(attachments), "fallback": "html", "rich_error": rich_err},
+        )

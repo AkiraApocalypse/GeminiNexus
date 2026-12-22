@@ -1038,8 +1038,14 @@ class BridgeTgAgentMixin:
             text = f"<b>Файл загружен:</b> <code>{utils.escape_html(res.get('saved_path',''))}</code> ({res.get('size',0)} байт)"
         else:
             title = res.get("title") or url
-            snippet = res.get("text", "")[:400]
-            text = f"<b>{utils.escape_html(title)}</b>\n\n{utils.escape_html(snippet)}..."
+            raw_text = str(res.get("text") or "")
+            body = raw_text[:6000]
+            truncated = bool(res.get("truncated")) or len(raw_text) > 6000
+            suffix = "..." if truncated else ""
+            text = f"<b>{utils.escape_html(title)}</b>\n\n{utils.escape_html(body)}{suffix}"
+            imgs = [utils.escape_html(str(u)) for u in (res.get("images") or [])[:8] if u]
+            if imgs:
+                text += "\n\n<b>Изображения:</b>\n" + "\n".join(imgs)
         return BridgeResult(text, data=res, effect="read")
 
     async def _tg_act_skill_list(self, ctx) -> BridgeResult:

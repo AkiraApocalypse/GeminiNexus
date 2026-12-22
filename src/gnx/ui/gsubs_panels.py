@@ -310,14 +310,15 @@ class GsubsPanelsMixin:
                         w = str(b.get("window") or "")
                         w = "5h" if w == "5h" else ("7d" if w == "weekly" else w)
                         pct, when = nexus_agy_pool.usage_bucket_view(b)
-                        vals.append((w, round(pct), when))
+                        r_ts = float(nexus_agy_pool._bucket_reset_ts({"resets_at": b.get("reset_time")}) or 0.0)
+                        vals.append((w, round(pct), when, r_ts))
                     if vals:
                         quotas.append((name, vals, ""))
                 entries.append({
                     "idx": idx, "label": nexus_agy_pool.mask_email(acc.email),
                     "tier": {"ultra": "ULTRA", "pro": "PRO", "standard": "STD"}.get(acc.tier, "?"),
                     "status": st, "active": acc.email == active_email, "quotas": quotas,
-                    "age": self._rich_age(cache.get("ts")), "note": "",
+                    "age": self._rich_age(cache.get("ts")), "age_ts": cache.get("ts"), "note": "",
                 })
             meta = f"Только выбранный · авто-лимит <b>{auto_short}</b> · аккаунтов <b>{len(accounts)}</b>"
             empty = "Пул пуст. Войдите через <code>agy</code> на сервере или <code>.gsubs agy add</code>."
@@ -372,16 +373,28 @@ class GsubsPanelsMixin:
             out.append(f"<p><code>{esc(e['label'])}</code> · <b>{esc(e['tier'])}</b> · {esc(e['status'])}</p>")
             if e["quotas"]:
                 rows = []
+                now_ts = time.time()
                 for name, vals, tail in e["quotas"]:
                     for w, pct, *own in vals:
                         label = f"{name} {w}".strip()
                         when = own[0] if own else tail
+                        r_ts = own[1] if len(own) > 1 and isinstance(own[1], (int, float)) else 0.0
+                        when_html = esc(when) if when else ""
+                        if when and r_ts > now_ts and "сброшен" not in when:
+                            when_html = f'<tg-time unix="{int(r_ts)}" format="r">{esc(when)}</tg-time>'
                         rows.append(
                             f"<tr><td>{esc(label)}</td><td>{self._ascii_bar(pct, width=10)} <b>{pct}%</b>"
-                            + (f" {esc(when)}" if when else "") + "</td></tr>"
+                            + (f" {when_html}" if when_html else "") + "</td></tr>"
                         )
-                out.append(f"<table>{''.join(rows)}</table>")
-            foot = [f"обновлено {esc(e['age'])}"] if e["age"] else []
+                out.append(f'<table bordered striped compact>{"".join(rows)}</table>')
+            age_label = ""
+            if e["age"]:
+                raw_age_ts = e.get("age_ts")
+                if isinstance(raw_age_ts, (int, float)) and raw_age_ts > 0:
+                    age_label = f'<tg-time unix="{int(raw_age_ts)}" format="r">{esc(e["age"])}</tg-time>'
+                else:
+                    age_label = esc(e["age"])
+            foot = [f"обновлено {age_label}"] if age_label else []
             if e["note"]:
                 foot.append(esc(e["note"]))
             if foot:
@@ -675,7 +688,7 @@ class GsubsPanelsMixin:
                     tail = "↻ сброшен" if r.get("reset") else (f"↻ {r['eta']}" if r.get("eta") else "")
                     if r.get("limited"):
                         tail = (tail + " · лимит").strip(" ·")
-                    quotas.append((str(r["window"]), [("", round(float(r["remaining"])))], tail))
+                    quotas.append((str(r["window"]), [("", round(float(r["remaining"])), tail, float(r.get("reset_ts") or 0.0))], tail))
                 note = ""
                 last_err = str(getattr(acc, "last_error", "") or "").strip()
                 if last_err and (not acc.logged_in or float(getattr(acc, "cooldown_until", 0) or 0) > now):

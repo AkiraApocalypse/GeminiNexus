@@ -508,6 +508,7 @@ CODEX_TG_SEND_ACTIONS = frozenset(
     {
         "telegram_chat_interact",
         "telegram_send",
+        "telegram_rich_send",
         "telegram_scheduled_send",
         "telegram_message_forward",
         "telegram_message_copy",
@@ -729,6 +730,12 @@ CODEX_TG_ACTION_ALIASES = {
     "telegram_python_eval": "telegram_eval",
     "telegram_command_eval": "telegram_eval",
     "tg_send": "telegram_send",
+    "session.reply.attach": "telegram_rich_attach",
+    "telegram_rich_attach": "telegram_rich_attach",
+    "rich_attach": "telegram_rich_attach",
+    "session.message.rich_send": "telegram_rich_send",
+    "telegram_rich_send": "telegram_rich_send",
+    "rich_send": "telegram_rich_send",
     "telegram_schedule_send": "telegram_scheduled_send",
     "telegram_forward": "telegram_message_forward",
     "telegram_copy": "telegram_message_copy",
@@ -855,6 +862,8 @@ CODEX_TG_V2_ACTION_GROUPS = {
     ),
     "send": (
         "session.message.send",
+        "session.message.rich_send",
+        "session.reply.attach",
         "session.message.schedule",
         "session.message.forward",
         "session.message.copy",
@@ -1166,6 +1175,8 @@ class BridgeRequest:
     topic_id: int = 0
     origin_chat_id: int = 0
     origin_message_id: int = 0
+    provider: str = ""
+    agy_conv_id: str = ""
 
 
 _BRIDGE_REQUEST = contextvars.ContextVar("gemini_bridge_request", default=None)

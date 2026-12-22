@@ -196,7 +196,7 @@ class CommandsMemoryToolsMixin:
     _COMPACT_KEEP_PAIRS = 4
 
     def _compact_button_rows(self, chat_id) -> list:
-        if not self.config.get("rich_messages") or self.config.get("sliding_window"):
+        if self.config.get("sliding_window"):
             return []
         if not self._is_memory_enabled(str(chat_id)):
             return []
@@ -208,7 +208,7 @@ class CommandsMemoryToolsMixin:
         return [[{"text": label, "data": f"gemini:compact:{chat_id}{scope}"}]]
 
     def _window_button_rows(self, chat_id, base_message_id, window_used: int = None) -> list:
-        if not self.config.get("rich_messages") or not self.config.get("sliding_window"):
+        if not self.config.get("sliding_window"):
             return []
         if not self._is_memory_enabled(str(chat_id)):
             return []

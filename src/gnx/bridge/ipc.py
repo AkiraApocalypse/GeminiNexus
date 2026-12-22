@@ -330,11 +330,15 @@ class BridgeIpcMixin:
                              "chat_id, @username or 'me' (Saved Messages). Nothing was done.",
                 }
             is_send_action = action_payload.get("action") in (
-                "telegram_send", "session.message.send", "telegram_media_group_send", "telegram_scheduled_send"
+                "telegram_send", "session.message.send", "telegram_media_group_send",
+                "telegram_scheduled_send", "telegram_rich_send", "session.message.rich_send",
             ) or (
                 action_payload.get("action") in ("telegram_chat_interact", "session.chat.interact")
                 and bool(str(action_payload.get("text") or "").strip())
             )
+            if action_payload.get("action") in ("telegram_rich_attach", "session.reply.attach") and mcp_ctx is not None:
+                mcp_ctx.setdefault("rich_attachments", [])
+                action_payload["_mcp_ctx_id"] = ctx_id
 
             if raw_target and self._is_codex_bridge_saved_messages_target(raw_target):
                 action_payload["target"] = "me"
@@ -386,6 +390,8 @@ class BridgeIpcMixin:
                     topic_id=int(getattr(orig_req, "topic_id", 0) or 0),
                     origin_chat_id=origin_chat,
                     origin_message_id=origin_msg,
+                    provider=str((mcp_ctx or {}).get("provider") or ""),
+                    agy_conv_id=str((mcp_ctx or {}).get("agy_conv_id") or ""),
                 ))
                 reply_src = int((orig_req.reply_context or {}).get("message_id") or orig_req.source_message_id or 0) or None
             else:
@@ -398,6 +404,8 @@ class BridgeIpcMixin:
                     topic_id=0,
                     origin_chat_id=origin_chat,
                     origin_message_id=origin_msg,
+                    provider=str((mcp_ctx or {}).get("provider") or ""),
+                    agy_conv_id=str((mcp_ctx or {}).get("agy_conv_id") or ""),
                 ))
                 reply_src = None
             try:

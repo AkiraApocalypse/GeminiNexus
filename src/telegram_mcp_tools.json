@@ -1847,6 +1847,24 @@
     "text": {
      "type": "string",
      "description": "Message text to schedule (caption if a path is given)"
+    },
+    "path": {
+     "type": "string",
+     "description": "Existing file path prepared in the agent workspace."
+    },
+    "paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Existing prepared file paths."
+    },
+    "texts": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Several separate message texts."
     }
    }
   },
@@ -2203,6 +2221,208 @@
      "description": "How many, up to 5000."
     }
    }
+  },
+  "telegram_rich_attach": {
+   "description": "Stage a server file, image, video, audio, voice note, GIF, or generated text file to embed inside the current Rich reply. Returns tg://...?id= embed snippets.",
+   "properties": {
+    "path": {
+     "type": "string",
+     "description": "Local file path to attach inside the Rich reply."
+    },
+    "paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "List of local file paths to attach."
+    },
+    "attachments": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "List of attachment objects ({path, kind, caption, credit, spoiler, group} or {content, filename, caption})."
+    },
+    "content": {
+     "type": "string",
+     "description": "Inline text/code content to attach as a downloadable document (pair with filename)."
+    },
+    "filename": {
+     "type": "string",
+     "description": "Filename for the attached document (e.g. report.md, patch.diff)."
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "auto",
+      "photo",
+      "video",
+      "audio",
+      "voice",
+      "animation",
+      "document"
+     ],
+     "description": "Media type override (default auto)."
+    },
+    "caption": {
+     "type": "string",
+     "description": "Caption shown under the embedded attachment."
+    },
+    "credit": {
+     "type": "string",
+     "description": "Optional credit/source shown inside <cite>."
+    },
+    "spoiler": {
+     "type": "boolean",
+     "description": "Hide photo or video behind a spoiler blur."
+    },
+    "group": {
+     "type": "string",
+     "enum": [
+      "single",
+      "collage",
+      "slideshow"
+     ],
+     "description": "Layout grouping for consecutive photo/video items."
+    },
+    "summary": {
+     "type": "string",
+     "description": "Short intended action."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.reply.attach",
+     "path": "/tmp/chart.png",
+     "caption": "Benchmark chart"
+    }
+   ]
+  },
+  "telegram_rich_send": {
+   "description": "Send a standalone Telegram Rich Message (Markdown or HTML) with optional embedded files/media, collage/slideshow, and map widget to a target chat.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Target chat: current_chat, me, @username, chat title, or peer ID."
+    },
+    "markdown": {
+     "type": "string",
+     "description": "Rich Markdown content (mutually exclusive with html)."
+    },
+    "html": {
+     "type": "string",
+     "description": "Rich HTML content (mutually exclusive with markdown)."
+    },
+    "text": {
+     "type": "string",
+     "description": "Plain text/markdown fallback when neither markdown nor html is set."
+    },
+    "path": {
+     "type": "string",
+     "description": "Local file path to embed in the rich message."
+    },
+    "paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "List of local file paths to embed in the rich message."
+    },
+    "attachments": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "List of attachment objects ({path, kind, caption, credit, spoiler, group} or {content, filename})."
+    },
+    "content": {
+     "type": "string",
+     "description": "Inline text/code content to embed as a document (pair with filename)."
+    },
+    "filename": {
+     "type": "string",
+     "description": "Filename for the embedded document."
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "auto",
+      "photo",
+      "video",
+      "audio",
+      "voice",
+      "animation",
+      "document"
+     ],
+     "description": "Media type override (default auto)."
+    },
+    "caption": {
+     "type": "string",
+     "description": "Default caption for embedded attachments."
+    },
+    "credit": {
+     "type": "string",
+     "description": "Optional credit/source for embedded attachments."
+    },
+    "spoiler": {
+     "type": "boolean",
+     "description": "Hide embedded photos/videos behind a spoiler blur."
+    },
+    "group": {
+     "type": "string",
+     "enum": [
+      "single",
+      "collage",
+      "slideshow"
+     ],
+     "description": "Layout grouping for consecutive photo/video items."
+    },
+    "map": {
+     "type": "object",
+     "description": "Optional map widget: {lat, lon, zoom (0-24), width, height, caption}."
+    },
+    "reply_to": {
+     "type": [
+      "string",
+      "integer",
+      "boolean"
+     ],
+     "description": "Message ID to reply to."
+    },
+    "topic_id": {
+     "type": "integer",
+     "description": "Forum topic ID if applicable."
+    },
+    "silent": {
+     "type": "boolean",
+     "description": "Send silently without notification sound."
+    },
+    "noautolink": {
+     "type": "boolean",
+     "description": "Disable automatic entity detection (URLs, /commands, $cashtags)."
+    },
+    "rtl": {
+     "type": "boolean",
+     "description": "Render message right-to-left."
+    },
+    "summary": {
+     "type": "string",
+     "description": "Short intended action."
+    }
+   },
+   "required": [],
+   "examples": [
+    {
+     "action": "session.message.rich_send",
+     "target": "me",
+     "markdown": "## Report\n\nSummary text.",
+     "path": "/tmp/report.pdf"
+    }
+   ]
   }
  },
  "action_metadata": {
@@ -3327,6 +3547,7 @@
    "parameters": [
     "bot",
     "bot_username",
+    "deliver_target",
     "index",
     "inline_bot",
     "limit",
@@ -3336,6 +3557,7 @@
     "send",
     "silent",
     "summary",
+    "target",
     "text",
     "via"
    ],
@@ -4040,6 +4262,7 @@
    "description": "Upload a new profile photo. Params: ``path`` (local file) OR ``url`` (http/https). Optional ``fallback:true`` makes it a fallback photo (shown to people you haven't shared phone with).",
    "parameters": [
     "fallback",
+    "path",
     "summary",
     "url"
    ],
@@ -4152,12 +4375,17 @@
     "force_document",
     "link_preview",
     "name",
+    "path",
+    "paths",
     "schedule_date",
     "schedule_in_hours",
     "schedule_in_minutes",
     "schedule_in_seconds",
     "summary",
     "supports_streaming",
+    "target",
+    "text",
+    "texts",
     "video_note",
     "voice_note"
    ],
@@ -4625,6 +4853,54 @@
    ],
    "effect": "read",
    "confirmation": ""
+  },
+  "telegram_rich_attach": {
+   "name": "session.reply.attach",
+   "description": "Stage a server file, media, or generated text/code snippet to embed inside the current Rich reply. Returns safe tg://...?id= snippets to place in your final answer (unreferenced items are appended automatically). Passes all secret-file guards.",
+   "parameters": [
+    "path",
+    "paths",
+    "attachments",
+    "content",
+    "filename",
+    "kind",
+    "caption",
+    "credit",
+    "spoiler",
+    "group",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_rich_send": {
+   "name": "session.message.rich_send",
+   "description": "Send a standalone Telegram Rich Message (Markdown or HTML) with optional embedded files/media, collage/slideshow, and map widget to target chat. Falls back to HTML + files if Telegram refuses Rich.",
+   "parameters": [
+    "target",
+    "markdown",
+    "html",
+    "text",
+    "path",
+    "paths",
+    "attachments",
+    "content",
+    "filename",
+    "kind",
+    "caption",
+    "credit",
+    "spoiler",
+    "group",
+    "map",
+    "reply_to",
+    "topic_id",
+    "silent",
+    "noautolink",
+    "rtl",
+    "summary"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
   }
  },
  "action_aliases": {
@@ -5099,6 +5375,10 @@
   "session.skill.delete": "telegram_skill_delete",
   "session.skill.remove": "telegram_skill_delete",
   "session.skill.del": "telegram_skill_delete",
-  "session.skill.clear": "telegram_skill_clear"
+  "session.skill.clear": "telegram_skill_clear",
+  "session.reply.attach": "telegram_rich_attach",
+  "rich_attach": "telegram_rich_attach",
+  "session.message.rich_send": "telegram_rich_send",
+  "rich_send": "telegram_rich_send"
  }
 }

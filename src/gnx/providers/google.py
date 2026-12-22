@@ -349,6 +349,14 @@ class ProvidersGoogleMixin:
                 final_response = None
                 async for chunk in stream_iter:
                     final_response = chunk
+                    t_in, t_out = self._extract_google_usage_tokens(chunk)
+                    tokens_in_last = t_in or tokens_in_last
+                    tokens_out_last = t_out or tokens_out_last
+                    if callable(on_chunk) and isinstance(getattr(on_chunk, "state", None), dict):
+                        if tokens_in_last:
+                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), int(tokens_in_last))
+                        if tokens_out_last:
+                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), int(tokens_out_last))
                     chunk_text = self._extract_google_response_text(chunk)
                     if chunk_text:
                         aggregated_text_parts.append(chunk_text)
@@ -361,9 +369,6 @@ class ProvidersGoogleMixin:
                                     await maybe_coro
                             except Exception:
                                 pass
-                    t_in, t_out = self._extract_google_usage_tokens(chunk)
-                    tokens_in_last = t_in or tokens_in_last
-                    tokens_out_last = t_out or tokens_out_last
                 full_text = "".join(aggregated_text_parts).strip()
                 if not full_text and final_response is not None:
                     full_text = self._extract_google_response_text(final_response)

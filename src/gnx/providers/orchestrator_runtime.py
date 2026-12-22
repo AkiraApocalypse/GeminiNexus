@@ -626,6 +626,10 @@ class ProvidersOrchestratorRuntimeMixin:
                 manual_win=window_cap,
             )
             orch_uid = self._orch_store_trace(orch_res)
+            _sess_map = getattr(self, "_request_sessions", None) or {}
+            _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+            _active_sess = _sess_map.get(_sess_key) if _sess_key else None
+            _rich_atts = _active_sess.get("rich_attachments") if isinstance(_active_sess, dict) else None
             await self._dispatch_final_response(
                 chat_id=chat_id,
                 base_message_id=base_message_id,
@@ -646,6 +650,7 @@ class ProvidersOrchestratorRuntimeMixin:
                 orch_contrib_count=len(orch_res.contributions),
                 private=ephemeral or not self._is_memory_enabled(str(chat_id)),
                 window_used=window_cap,
+                rich_attachments=_rich_atts,
             )
             return ""
         except Exception as e:

@@ -1,10 +1,17 @@
-"""The built-in instruction and the three-step first setup. A command in the texts must exist: a test reads them."""
+"""The built-in instruction and the four-step first setup. A command in the texts must exist: a test reads them."""
 
 from __future__ import annotations
+
+import contextlib
 
 import pytz
 from heroku import utils
 from heroku.inline.types import InlineCall
+from gnx import paths as gnx_paths
+
+_OC_USER_INSTALL = 'npm install -g --prefix "$HOME/.npm-global" opencode-ai'
+_OC_GLOBAL_INSTALL = "npm install -g opencode-ai"
+_OC_TERMINAL_INSTALL = "curl -fsSL https://opencode.ai/install | bash"
 
 _GUIDE_PAGES = {
     "ask": ("💬 Как спрашивать", (
@@ -18,13 +25,36 @@ _GUIDE_PAGES = {
     "model": ("🔑 Модель и ключ", (
         "Проще всего - бесплатный ключ Gemini: aistudio.google.com/apikey → Create API key.",
         "<code>.gcfg</code> - настройки: открой Gemini и вставь ключ кнопкой.",
+        "Без ключа и подписки можно начать с бесплатного CLI-агента OpenCode - см. раздел «🖥 CLI-агенты».",
         "<code>.gsubs</code> - если есть подписка Antigravity, Claude или Codex.",
         "<code>.gauth</code> - быстро сменить провайдера.",
-        "Подписки работают через CLI-агентов, а они берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
+        "CLI-агенты берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
+    )),
+    "cli": ("🖥 CLI-агенты", (
+        "CLI-агент работает там же, где Heroku. Подключать его необязательно.",
+        "По умолчанию выбрана бесплатная модель OpenCode Zen. Список бесплатных моделей меняется. "
+        "За запросы к другим моделям по API-ключу может взиматься плата.",
+        "",
+        "Если есть npm, открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Установить».",
+        "Для ручной установки выбери свою систему.",
+        "",
+        "<b>UserLAnd (Android)</b> - без root, только для тебя. Если нет npm, установи его через apt.",
+        f"<code>{_OC_USER_INSTALL}</code>",
+        "<b>WSL2</b> - устанавливай и входи внутри WSL2. Держи Heroku в <code>~</code>, вне <code>/mnt/c</code>.",
+        f"<code>{_OC_USER_INSTALL}</code>",
+        "<b>Windows</b> - установи Node.js с npm, затем открой cmd. Eval и скрипты доступны только в Linux и WSL.",
+        f"<code>{_OC_GLOBAL_INSTALL}</code>",
+        "<b>Linux / macOS</b> - в терминале можно обойтись без npm.",
+        f"<code>{_OC_TERMINAL_INSTALL}</code>",
+        "",
+        "После установки открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Выбрать».",
+        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gdoctor</code>.",
+        "Подписки Antigravity (agy), Claude Code и Codex подключаются через <code>.gsubs</code>.",
+        "На запрос нужно около 400 МБ RAM. На телефоне лучше начать с бесплатного API-ключа Gemini.",
     )),
     "telegram": ("🌉 Доступ к Telegram", (
         "Модель по твоей просьбе ищет и читает сообщения, а если разрешить - пишет и управляет чатами.",
-        "По умолчанию выключен. Включить: «Настроить за 3 шага» или «Расширенные настройки».",
+        "По умолчанию выключен. Включить: «Настроить за 4 шага» или «Расширенные настройки».",
         "",
         "Примеры:",
         "<code>.g что обсуждали в этом чате сегодня?</code>",
@@ -79,12 +109,53 @@ _SETUP_ZONES = (
 
 
 class GuideMixin:
+    _CLI_PLATFORM_NAMES = {
+        "linux": "Linux", "macos": "macOS", "windows": "Windows", "wsl": "WSL2", "userland": "UserLAnd (Android)",
+    }
+
+    def _opencode_setup_lines(self, installed: bool, has_npm: bool) -> list:
+        platform = gnx_paths.detect_environment()
+        active = self._normalize_provider_name() == "opencode"
+        lines = [f"<b>{self._CLI_PLATFORM_NAMES[platform]}</b>"]
+        if platform in ("windows", "macos") and self.config.get("cli_isolation", True):
+            lines.append("С включённой изоляцией CLI здесь не запустится. Можно выбрать API-ключ Gemini.")
+        if installed and active:
+            return lines + ["OpenCode <b>найден и уже активен</b>."]
+        if platform == "userland":
+            lines.append("Установка только для тебя, без root. На телефоне лучше начать с бесплатного API-ключа Gemini.")
+        elif platform == "wsl":
+            lines.append("Устанавливай и входи внутри WSL2, не в Windows. Держи Heroku в <code>~</code>, вне <code>/mnt/c</code>.")
+        elif platform == "windows":
+            lines.append("Eval и скрипты доступны только в Linux и WSL.")
+        if installed:
+            lines.append("OpenCode <b>найден</b>. Нажми «Открыть OpenCode» → «Выбрать».")
+            return lines
+
+        if has_npm:
+            lines.append("Нажми «Установить OpenCode»." if active else "Нажми «Установить OpenCode» → «Выбрать».")
+        elif platform == "windows":
+            lines.append("Установи Node.js с npm. Открой cmd и выполни")
+        elif platform == "userland":
+            lines.append("Установи npm через apt. Затем выполни в UserLAnd")
+        else:
+            lines.append("Выполни в терминале")
+        if platform == "userland" or (platform == "wsl" and has_npm):
+            command = _OC_USER_INSTALL
+        elif has_npm or platform == "windows":
+            command = _OC_GLOBAL_INSTALL
+        else:
+            command = _OC_TERMINAL_INSTALL
+        lines.append(("Или вручную - " if has_npm else "") + f"<code>{command}</code>")
+        if not active and not has_npm:
+            lines.append("Затем нажми «Открыть OpenCode» → «Выбрать».")
+        return lines
+
     def _guide_pages(self) -> tuple:
         return tuple(_GUIDE_PAGES)
 
     def _setup_entry_row(self) -> list:
         return [
-            {"text": "🚀 Настроить за 3 шага", "callback": self._setup_cb, "args": ("access",)},
+            {"text": "🚀 Настроить за 4 шага", "callback": self._setup_cb, "args": ("access",)},
             {"text": "❓ Инструкция", "callback": self._guide_cb, "args": ("",)},
         ]
 
@@ -131,7 +202,7 @@ class GuideMixin:
         close = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
         if step == "access":
             lines = [
-                "🌉 <b>Шаг 1 из 3. Доступ к Telegram</b>",
+                "🌉 <b>Шаг 1 из 4. Доступ к Telegram</b>",
                 "Можно ли модели по твоей просьбе работать с твоим Telegram?",
                 "• <b>Не нужен</b> - только отвечает на вопросы.",
                 "• <b>Только читать</b> - ищет и читает чаты. Прочитанное уходит провайдеру ИИ.",
@@ -142,14 +213,14 @@ class GuideMixin:
                     [choice("✏️ Читать и действовать", "full")]]
         elif step == "memory":
             lines = [
-                "💾 <b>Шаг 2 из 3. Память</b>",
+                "💾 <b>Шаг 2 из 4. Память</b>",
                 "• <b>Своя в каждом чате</b> - разговоры не смешиваются.",
                 "• <b>Одна на все чаты</b> - помнит всё везде; сказанное в одном чате может всплыть в другом.",
             ]
             rows = [[choice("💬 Своя в каждом чате", "chat"), choice("🌐 Одна на все чаты", "global")]]
         elif step == "timezone":
             lines = [
-                "⏱ <b>Шаг 3 из 3. Часовой пояс</b>",
+                "⏱ <b>Шаг 3 из 4. Часовой пояс</b>",
                 "Чтобы модель знала, который у тебя час.",
                 f"Сейчас: <code>{utils.escape_html(str(self.config['timezone']))}</code>",
             ]
@@ -159,6 +230,35 @@ class GuideMixin:
                 {"text": "✏️ Другой", "input": "Например Europe/Minsk", "handler": self._setup_zone_input},
                 choice("✅ Оставить как есть", ""),
             ])
+        elif step == "cli":
+            oc_bin = ""
+            with contextlib.suppress(Exception):
+                oc_bin = self._get_cli_binary("opencode")
+            has_npm = not oc_bin and bool(gnx_paths.find_npm())
+            lines = [
+                "🖥 <b>Шаг 4 из 4. CLI-агенты</b>",
+                "Шаг необязательный. Чтобы пропустить его, нажми «Готово».",
+                "По умолчанию выбрана бесплатная модель OpenCode Zen. "
+                "Другие модели могут списывать деньги с баланса по API-ключу.",
+                "",
+                *self._opencode_setup_lines(bool(oc_bin), has_npm),
+                "",
+                f"Подписки (agy, Claude Code, Codex) - <code>{self._hint('gsubs')}</code>.",
+                "<i>На один CLI-запрос нужно около 400 МБ RAM.</i>",
+            ]
+            rows = [
+                [
+                    {"text": "🖥 Открыть OpenCode", "callback": self._gcfg_cli_open_cb, "args": ("opencode",)},
+                    {"text": "📦 Все CLI-агенты", "callback": self._gcfg_cli_home_cb},
+                ],
+                [
+                    {"text": f"💸 Подписки ({self._hint('gsubs', html=False)})", "callback": self._onboard_subs_cb},
+                    choice("✅ Готово", "skip"),
+                ],
+            ]
+            if has_npm:
+                rows.insert(0, [{"text": "📦 Установить OpenCode", "callback": self._gcfg_cli_install_cb,
+                                 "args": ("opencode",)}])
         else:
             lines = ["✅ <b>Настроено</b>", "Спроси что-нибудь: <code>.g привет</code>.",
                      "Всё это можно поменять в настройках."]
@@ -182,14 +282,16 @@ class GuideMixin:
         if step == "memory":
             self.config["global_memory"] = value == "global"
             return await self._setup_cb(call, "timezone")
-        if value:
-            self.config["timezone"] = value
+        if step == "timezone":
+            if value:
+                self.config["timezone"] = value
+            return await self._setup_cb(call, "cli")
         await self._setup_cb(call, "done")
 
     async def _setup_zone_input(self, call: InlineCall, query: str = None, *args, **kwargs):
         zone = str(query or "").strip()
         if zone in pytz.all_timezones_set:
             self.config["timezone"] = zone
-            return await self._setup_cb(call, "done")
+            return await self._setup_cb(call, "cli")
         await self._adv_show(call, self._setup_view(
             "timezone", f"⚠️ Такого пояса нет: <code>{utils.escape_html(zone[:60])}</code>. Пример: Europe/Minsk."))

@@ -778,40 +778,67 @@ class BridgeSearchMixin:
             )
             return matches, False
 
+        resolved_targets = None
         if reply_to_source:
-            message = await self.client.get_messages(
-                current_chat_id, ids=reply_to_source
-            )
-            if not message:
-                return [], True
-            sender = getattr(message, "sender", None)
-            if sender is None:
+            raw_target = str(action.get("target") or "").strip()
+            current_aliases = {
+                "", "current_chat", "this_chat", "here", "chat",
+                "чат", "в чат", "сюда", "этотчат", "текущий", "текущийчат", "здесь", "тут",
+            }
+            target_is_current = raw_target.lower() in current_aliases
+            if not target_is_current:
+                resolved_targets = await self._resolve_codex_message_search_targets(
+                    current_chat_id,
+                    raw_target,
+                    reply_user_ref=reply_user_ref,
+                )
+                try:
+                    cur_key = self._bridge_chat_key(current_chat_id)
+                    target_is_current = bool(resolved_targets) and all(
+                        self._bridge_chat_key(peer) == cur_key for peer in resolved_targets
+                    )
+                except Exception:
+                    target_is_current = bool(resolved_targets) and all(
+                        peer == current_chat_id for peer in resolved_targets
+                    )
+            if target_is_current:
+                message = await self.client.get_messages(
+                    current_chat_id, ids=reply_to_source
+                )
+                if not message:
+                    return [], True
+                sender = getattr(message, "sender", None)
+                if sender is None:
+                    with contextlib.suppress(Exception):
+                        sender = await message.get_sender()
+                peer = current_chat_id
                 with contextlib.suppress(Exception):
-                    sender = await message.get_sender()
-            peer = current_chat_id
-            with contextlib.suppress(Exception):
-                peer = await self.client.get_entity(current_chat_id)
-            return (
-                [
-                    {
-                        "peer": peer,
-                        "message": message,
-                        "sender": sender,
-                        "text": getattr(message, "raw_text", None)
-                        or getattr(message, "message", None)
-                        or "",
-                    }
-                ],
-                True,
-            )
+                    peer = await self.client.get_entity(current_chat_id)
+                return (
+                    [
+                        {
+                            "peer": peer,
+                            "message": message,
+                            "sender": sender,
+                            "text": getattr(message, "raw_text", None)
+                            or getattr(message, "message", None)
+                            or "",
+                        }
+                    ],
+                    True,
+                )
 
         recent_limit = self._resolve_codex_batch_action_scan_limit(
             action, default_limit=default_limit
         )
-        targets = await self._resolve_codex_message_search_targets(
-            current_chat_id,
-            str(action.get("target") or "current_chat"),
-            reply_user_ref=reply_user_ref,
+        targets = (
+            resolved_targets
+            if resolved_targets is not None
+            else await self._resolve_codex_message_search_targets(
+                current_chat_id,
+                str(action.get("target") or "current_chat"),
+                reply_user_ref=reply_user_ref,
+            )
         )
         recent_results = []
         seen = set()

@@ -81,6 +81,11 @@ class UiCallbacksMixin:
         if action == "noop":
             await call.answer()
             return
+        if action == "confirm":
+            token = parts[2] if len(parts) > 2 else ""
+            approved = (parts[3] == "1") if len(parts) > 3 else False
+            await self._agent_tool_confirm_callback(call, token, approved)
+            return
         if action == "orch":
             uid = parts[2] if len(parts) > 2 else ""
             page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0

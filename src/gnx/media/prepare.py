@@ -39,23 +39,28 @@ class MediaPrepareMixin:
             sorted(self.memory_disabled_chats),
         )
 
-    async def _prepare_parts(self, message: Message, custom_text: str=None, reply_obj=None):
+    async def _prepare_parts(self, message: Message, custom_text: str=None, reply_obj=None, *, media_client=None):
+        dl_client = media_client or getattr(self, "client", None)
         final_parts, warnings=[], []
         prompt_text_chunks=[]
         user_args=custom_text if custom_text is not None else utils.get_args_raw(message)
         reply = reply_obj if reply_obj is not None else await message.get_reply_message()
         if types is None:
             text = user_args or ""
-            if reply and (getattr(reply, "message", None) or getattr(reply, "text", None)):
-                reply_txt = getattr(reply, "message", None) or getattr(reply, "text", "")
-                text = f"[Сообщение-реплай msg_id={reply.id}]: {reply_txt}\n\n[Текущее сообщение msg_id={message.id}]: {text}"
+            if reply:
+                reply_txt = getattr(reply, "message", None) or getattr(reply, "text", "") or self._rich_plain_text(reply)
+                if not reply_txt and (getattr(reply, "media", None) or getattr(reply, "sticker", None) or self._rich_has_media(reply)):
+                    reply_txt = "[Медиа/Стикер]"
+                if reply_txt:
+                    text = f"[Сообщение-реплай msg_id={reply.id}]: {reply_txt}\n\n[Текущее сообщение msg_id={message.id}]: {text}"
             return [text.strip() or " "], warnings
         if reply:
             try:
                 reply_sender = await reply.get_sender()
                 reply_author_name = get_display_name(reply_sender) if reply_sender else "Unknown"
                 reply_raw_text = getattr(reply, "text", "") or getattr(reply, "message", "") or ""
-                reply_body = self._text_with_custom_emoji_hints(reply, reply_raw_text) if reply_raw_text else ("[Медиа/Стикер]" if (reply.media or reply.sticker) else "")
+                has_media = bool(reply.media or reply.sticker or self._rich_has_media(reply))
+                reply_body = self._text_with_custom_emoji_hints(reply, reply_raw_text) if reply_raw_text else ("[Медиа/Стикер]" if has_media else "")
                 if reply_body:
                     prompt_text_chunks.append(
                         f"[Сообщение-реплай msg_id={reply.id}] {reply_author_name}: {reply_body}"
@@ -95,7 +100,7 @@ class MediaPrepareMixin:
         media_messages = []
         async def _fetch_album(m_source):
             try:
-                msgs = await self.client.get_messages(m_source.chat_id, limit=10, min_id=m_source.id - 10, max_id=m_source.id + 10)
+                msgs = await dl_client.get_messages(m_source.chat_id, limit=10, min_id=m_source.id - 10, max_id=m_source.id + 10)
                 msgs = [m for m in msgs if getattr(m, "grouped_id", None) == m_source.grouped_id and (m.media or m.sticker)]
                 if not any(m.id == m_source.id for m in msgs):
                     msgs.append(m_source)
@@ -119,7 +124,7 @@ class MediaPrepareMixin:
         has_media = bool(media_messages)
         async def get_bytes(m_obj):
             bio = io.BytesIO()
-            await self.client.download_media(m_obj, bio)
+            await dl_client.download_media(m_obj, bio)
             return bio.getvalue()
 
         processed_ids = set()

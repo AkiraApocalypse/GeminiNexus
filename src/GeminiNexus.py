@@ -23,7 +23,7 @@
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 1, 6)
+__version__ = (1, 2, 0)
 
 # meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -1524,6 +1524,12 @@ class GeminiNexus(
                     "Если Telegram откажет или ответ не влезет - обычный HTML. Старые клиенты Telegram покажут rich как простой текст.",
                     validator=loader.validators.Boolean(),
                 ),
+                loader.ConfigValue(
+                    "bot_pm_chat",
+                    False,
+                    "Прямой чат с инлайн-ботом в личке без команды .g (бета, строго только для владельца; с Rich включает живой draft-стриминг с <tg-thinking> и кнопкой Стоп).",
+                    validator=loader.validators.Boolean(),
+                ),
                 loader.ConfigValue("report_as_file", False, "Отправлять отчет о ключах файлом.", validator=loader.validators.Boolean()),
                 loader.ConfigValue("premium_emojis", True, "Использовать Telegram Premium эмодзи в ответах и интерфейсе.", validator=loader.validators.Boolean()),
                 loader.ConfigValue(
@@ -2148,6 +2154,8 @@ class GeminiNexus(
     async def inline_ready(self):
         with contextlib.suppress(Exception):
             await self._send_welcome_once()
+        with contextlib.suppress(Exception):
+            await self._sync_bot_pm_commands()
 
     def _welcome_view(self, notice: str = ""):
         limit = self._memory_limit_mb()
@@ -2157,7 +2165,7 @@ class GeminiNexus(
             f"{self._ui_icon('wave', '👋')} <b>{MODULE_TITLE} установлен</b>",
             "",
             "<b>Начало:</b> напиши <code>.g привет</code> - если модель ещё не подключена, покажу кнопки: "
-            "бесплатный ключ Gemini (aistudio.google.com/apikey) или подписка agy / Claude / Codex.",
+            "бесплатный ключ Gemini (aistudio.google.com/apikey), бесплатный CLI OpenCode или подписка agy / Claude / Codex.",
             "Все настройки - <code>.gcfg</code>.",
             "",
         ]
@@ -2536,7 +2544,7 @@ class GeminiNexus(
     _BRIDGE_FILE_KEYS = (
         "path", "paths", "file", "files", "media", "document", "documents", "photo", "photos", "video",
         "audio", "voice", "attachment", "attachments", "thumb", "image", "images", "file_path", "local_path",
-        "filepath", "target_path",
+        "filepath", "target_path", "collage", "slideshow", "items",
     )
     _KNOWN_SECRET_OPTION_RE = re.compile(r"(key|token|secret|hash|passw|cookie|auth)", re.I)
 

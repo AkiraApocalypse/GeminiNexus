@@ -9,7 +9,7 @@ from herokutl.errors.rpcerrorlist import MessageTooLongError
 from herokutl.tl.types import Message
 from pathlib import Path
 from gnx import net_egress as gnx_net_egress, paths as gnx_paths
-from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait
+from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, logger
 
 
 class CommandsChatMixin:
@@ -104,6 +104,7 @@ class CommandsChatMixin:
         reply_to_target = reply.id if reply else getattr(message, "reply_to_msg_id", None)
         status_msg = None
         status_task = None
+        bot_pm_draft = (not warnings) and self._is_owner_bot_pm_draft(utils.get_chat_id(message), message)
         if warnings:
             status_msg = await self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)
             if status_msg:
@@ -112,7 +113,7 @@ class CommandsChatMixin:
                     await status_msg.edit(self._normalize_tg_emoji(f"{initial_text}\n\n{warning_text}"))
                 except MessageTooLongError:
                     await message.reply(warning_text)
-        else:
+        elif not bot_pm_draft:
             status_task = asyncio.create_task(
                 self._open_inline_status_form(message, initial_text, reply_to=reply_to_target)
             )
@@ -126,6 +127,209 @@ class CommandsChatMixin:
             display_prompt=clean_args or None,
             force_full_memory=force_full_memory,
             memory_slice=memory_slice,
+            bot_pm_draft=bot_pm_draft,
+        )
+
+    def _bot_pm_command_prefixes(self, owner_id=None) -> list[str]:
+        prefixes = set()
+        if hasattr(self, "_bridge_command_prefixes"):
+            with contextlib.suppress(Exception):
+                prefixes.update(str(p) for p in (self._bridge_command_prefixes() or ()))
+        get_pref = getattr(self, "get_prefix", None)
+        if callable(get_pref):
+            with contextlib.suppress(Exception):
+                if owner_id is not None:
+                    prefixes.add(str(get_pref(owner_id) or ""))
+            with contextlib.suppress(Exception):
+                prefixes.add(str(get_pref() or ""))
+        db = getattr(self, "db", None)
+        if db is not None:
+            with contextlib.suppress(Exception):
+                prefixes.update(str(p) for p in utils.user_prefixes(db, "heroku.main", owner_id, owner_id))
+        return sorted((p for p in prefixes if p), key=len, reverse=True) or ["."]
+
+    def _bot_pm_is_command(self, text: str, owner_id=None) -> bool:
+        raw = str(text or "").lstrip()
+        if not raw:
+            return False
+        if raw.startswith("/"):
+            return True
+        if hasattr(self, "_bridge_text_is_command"):
+            with contextlib.suppress(Exception):
+                if self._bridge_text_is_command(raw):
+                    return True
+        prefixes = self._bot_pm_command_prefixes(owner_id)
+        for p in prefixes:
+            if not raw.startswith(p) or len(raw) <= len(p):
+                continue
+            rest = raw[len(p):]
+            if p == "." and rest.startswith("."):
+                continue
+            if not rest[0].isspace():
+                return True
+            if len(p) == 1 and not p.isalnum():
+                first_tok = rest.lstrip().split(maxsplit=1)[0].split("@", 1)[0]
+                if not first_tok:
+                    continue
+                if getattr(self, "allmodules", None) is not None and hasattr(self, "_bridge_command_exists"):
+                    if self._bridge_command_exists(first_tok):
+                        return True
+                if p == "," and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", first_tok):
+                    return True
+        if (
+            getattr(self, "allmodules", None) is not None
+            and hasattr(self, "_bridge_command_exists")
+            and raw.startswith(".")
+            and not raw.startswith("..")
+            and len(raw) > 1
+            and not raw[1].isspace()
+        ):
+            tok = raw[1:].split(maxsplit=1)[0].split("@", 1)[0]
+            if tok and self._bridge_command_exists(tok):
+                return True
+        return False
+
+    _BOT_PM_STOP_CMD = "stop"
+    _BOT_PM_STOP_DESC = "Остановить активный запрос ИИ"
+
+    async def _sync_bot_pm_commands(self) -> bool:
+        from herokutl.tl import types as tl_types
+        from herokutl.tl.functions import bots as tl_bots
+
+        bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+        if bot_client is None or not hasattr(self, "_rich_bot_upload_peer"):
+            return False
+        try:
+            owner_peer = await self._rich_bot_upload_peer(bot_client)
+            if owner_peer is None or isinstance(owner_peer, tl_types.InputPeerEmpty):
+                return False
+            scope = tl_types.BotCommandScopePeer(peer=owner_peer)
+            try:
+                existing = list(await bot_client(tl_bots.GetBotCommandsRequest(scope=scope, lang_code="")) or [])
+            except Exception:
+                existing = []
+            enabled = bool(self.config.get("bot_pm_chat", False))
+            if enabled:
+                if any(str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD for c in existing):
+                    return True
+                base = existing
+                if not base:
+                    try:
+                        base = list(await bot_client(tl_bots.GetBotCommandsRequest(
+                            scope=tl_types.BotCommandScopeDefault(), lang_code="",
+                        )) or [])
+                    except Exception:
+                        base = []
+                if any(str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD for c in base):
+                    return True
+                updated = [*base, tl_types.BotCommand(command=self._BOT_PM_STOP_CMD, description=self._BOT_PM_STOP_DESC)]
+                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=updated))
+                return True
+            remaining = [
+                c for c in existing
+                if not (
+                    str(getattr(c, "command", "") or "").lower() == self._BOT_PM_STOP_CMD
+                    and str(getattr(c, "description", "") or "") == self._BOT_PM_STOP_DESC
+                )
+            ]
+            if len(remaining) == len(existing):
+                return True
+            if remaining:
+                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=remaining))
+            elif hasattr(tl_bots, "ResetBotCommandsRequest"):
+                await bot_client(tl_bots.ResetBotCommandsRequest(scope=scope, lang_code=""))
+            else:
+                await bot_client(tl_bots.SetBotCommandsRequest(scope=scope, lang_code="", commands=[]))
+            return True
+        except Exception as exc:
+            logger.debug("bot_pm_chat: failed to sync /stop bot command: %s", exc)
+            return False
+
+    async def _handle_bot_pm_gstop(self, text: str, bot_id: int) -> bool:
+        parts = str(text or "").strip().split(maxsplit=1)
+        if not parts:
+            return False
+        cmd_raw = parts[0].split("@", 1)
+        cmd = cmd_raw[0].lower()
+        target_bot = cmd_raw[1].lower() if len(cmd_raw) > 1 else ""
+        if cmd not in {"/gstop", "/гстоп", "/stop", "/стоп"}:
+            return False
+        bot_username = str(getattr(getattr(self, "inline", None), "bot_username", "") or "").lstrip("@").lower()
+        if target_bot and bot_username and target_bot != bot_username:
+            return False
+        if cmd in {"/stop", "/стоп"} and not self.config.get("bot_pm_chat", False):
+            reg = self._stop_registry() if hasattr(self, "_stop_registry") else {}
+            has_active = any(self._chat_ids_match(e.get("chat_id"), bot_id) for e in reg.values())
+            if not has_active:
+                return False
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        stop_all = arg in {"all", "все", "всё"}
+        lines, others = await self._stop_matching_sessions(chat_ids={bot_id}, stop_all=stop_all)
+        if not lines:
+            html_text = "💤 <b>Сейчас здесь ничего не выполняется.</b>"
+            if others:
+                html_text += f"\n<i>В других чатах: {others}</i> - <code>/gstop all</code>"
+        else:
+            head = "🛑 <b>Остановлено</b>" if len(lines) == 1 else f"🛑 <b>Остановлено: {len(lines)}</b>"
+            html_text = head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+        rich_md = self._rich_blocks_from_tg_html(html_text) if hasattr(self, "_rich_blocks_from_tg_html") else None
+        if hasattr(self, "_send_bot_pm_notice"):
+            await self._send_bot_pm_notice(html_text, rich_markdown=rich_md)
+        return True
+
+    async def bot_watcher(self, message):
+        owner_id = getattr(self, "tg_id", None)
+        bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+        if not (isinstance(owner_id, int) and owner_id > 0 and isinstance(bot_id, int) and bot_id > 0):
+            return
+        sender_id = getattr(getattr(message, "from_user", None), "id", None) or getattr(message, "sender_id", None)
+        if sender_id != owner_id:
+            return
+        raw_msg = getattr(message, "_message", None)
+        if raw_msg is None or getattr(raw_msg, "out", False):
+            return
+        if getattr(raw_msg, "via_bot_id", None) or getattr(message, "via_bot_id", None):
+            return
+        text = str(getattr(message, "text", "") or getattr(raw_msg, "raw_text", "") or "").strip()
+        if text.startswith("/") and await self._handle_bot_pm_gstop(text, bot_id):
+            return
+        if not self.config.get("bot_pm_chat", False):
+            return
+        if self._bot_pm_is_command(text, owner_id=owner_id):
+            return
+        has_media = bool(getattr(raw_msg, "media", None) or getattr(raw_msg, "sticker", None) or self._rich_has_media(raw_msg))
+        if not text and not has_media:
+            return
+        if not self._has_any_model_access():
+            return
+        bot = getattr(getattr(self, "inline", None), "bot", None)
+        bot_client = getattr(bot, "client", None)
+        reply = None
+        if hasattr(raw_msg, "get_reply_message"):
+            with contextlib.suppress(Exception):
+                reply = await raw_msg.get_reply_message()
+        reply_text = str(getattr(reply, "text", "") or "") if reply is not None else ""
+        use_url_context = bool(re.search(r"https?://\S+", f"{text} {reply_text}"))
+        parts, warnings = await self._prepare_parts(raw_msg, custom_text=text, reply_obj=reply, media_client=bot_client)
+        if not parts:
+            return
+        bot_pm_draft = (not warnings) and self._is_owner_bot_pm_draft(bot_id, raw_msg)
+        status_msg = None
+        if not bot_pm_draft and bot is not None and hasattr(bot, "send_message"):
+            initial_text = self._normalize_tg_emoji(self.strings["processing"])
+            if warnings:
+                initial_text += "\n" + "\n".join(warnings)
+            with contextlib.suppress(Exception):
+                status_msg = await bot.send_message(owner_id, initial_text)
+        await self._send_to_gemini(
+            message=raw_msg,
+            parts=parts,
+            status_msg=status_msg,
+            status_task=None,
+            chat_id_override=bot_id,
+            use_url_context=use_url_context,
+            display_prompt=text or None,
+            bot_pm_draft=bot_pm_draft,
         )
 
 

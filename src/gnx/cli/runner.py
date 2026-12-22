@@ -100,9 +100,11 @@ class CliRunnerMixin:
         if untrusted:
             yolo = False
             skip_conv = True
+            keep_conversation = False
         orch_worker = self._orch_role() == "worker"
         if orch_worker:
             yolo = False
+            keep_conversation = False
         reasoning_keys = {
             "agy": "agy_reasoning_effort",
             "antigravity": "agy_reasoning_effort",
@@ -130,7 +132,8 @@ class CliRunnerMixin:
             if not memory_on:
                 skip_conv = True
                 keep_conversation = False
-            active_conv = force_conv or ("" if (untrusted or is_orch_worker or skip_conv) else self._get_agy_session_id(chat_key))
+            active_conv = force_conv or ("" if (untrusted or is_orch_worker or skip_conv or sliding_on) else self._get_agy_session_id(chat_key))
+            allow_rebind = bool(keep_conversation and not sliding_on and not untrusted and not is_orch_worker)
 
             if active_conv and not force_conv:
                 t_log = str(gnx_paths.antigravity_transcript_file(active_conv)) if gnx_paths else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain", str(active_conv), ".system_generated", "logs", "transcript.jsonl")
@@ -273,15 +276,21 @@ class CliRunnerMixin:
         if mcp_ctxs is None:
             mcp_ctxs = {}
             self._active_mcp_contexts = mcp_ctxs
+        _sess_map = getattr(self, "_request_sessions", None) or {}
+        _sess_key = self._match_session_key(chat_id) if (chat_id and hasattr(self, "_match_session_key")) else chat_id
+        _sess = _sess_map.get(_sess_key) if _sess_key else None
+        _rich_atts = _sess.setdefault("rich_attachments", []) if isinstance(_sess, dict) else []
         mcp_ctxs[mcp_ctx_id] = {
             "untrusted": untrusted,
             "no_telegram": self._orch_role() == "worker",
             "request": _BRIDGE_REQUEST.get(),
             "chat_id": chat_id,
             "provider": provider,
+            "agy_conv_id": active_conv if is_agy else "",
             "prompt": str(prompt or ""),
             "trace_sink": trace_sink,
             "on_step": on_step,
+            "rich_attachments": _rich_atts,
         }
         self._latest_mcp_context_id = mcp_ctx_id
         self._active_cli_chat_id = chat_id
@@ -306,6 +315,8 @@ class CliRunnerMixin:
                     target_model=target_model,
                     keep_conversation=keep_conversation,
                     file_paths=file_paths,
+                    rebind_conversation=allow_rebind,
+                    mcp_ctx=mcp_ctxs[mcp_ctx_id],
                 )
             if is_agy:
                 _t_start = time.time()
@@ -361,6 +372,8 @@ class CliRunnerMixin:
                         t_start=_t_start,
                         file_paths=file_paths,
                         keep_conversation=keep_conversation,
+                        rebind_conversation=allow_rebind,
+                        mcp_ctx=mcp_ctxs[mcp_ctx_id],
                     )
 
                     if result_text:

@@ -7,7 +7,7 @@ import html
 from heroku import utils
 from pathlib import Path
 from gnx.ui import placeholders as gnx_placeholders
-from ..base import GENERATED_FILE_RE, _scrub_secrets, _scrub_secrets_deep
+from ..base import GENERATED_FILE_RE, _scrub_secrets, _scrub_secrets_deep, logger
 
 
 class UiResponseMixin:
@@ -400,6 +400,29 @@ class UiResponseMixin:
         raw_caption = title_html or f"{style['icon']} <b>{utils.escape_html(self._provider_label(provider))}</b> · <code>{utils.escape_html(str(model))}</code>"
         raw_caption += "\n<b>Ответ слишком длинный, отправляю файлом.</b>"
         caption = self._normalize_tg_emoji(raw_caption)
+        if hasattr(self, "_is_bot_pm_chat"):
+            is_bot_pm = self._is_bot_pm_chat(target_entity)
+        else:
+            bot_id = getattr(getattr(self, "inline", None), "bot_id", None)
+            is_bot_pm = False
+            if isinstance(bot_id, int) and bot_id > 0:
+                cand = target_entity
+                if hasattr(cand, "user_id") and getattr(cand, "user_id", None) is not None:
+                    cand = cand.user_id
+                elif not isinstance(cand, (int, str)) and hasattr(cand, "id") and getattr(cand, "id", None) is not None:
+                    cand = cand.id
+                try:
+                    is_bot_pm = int(cand) == bot_id
+                except (TypeError, ValueError):
+                    is_bot_pm = False
+        if is_bot_pm:
+            bot_client = getattr(getattr(getattr(self, "inline", None), "bot", None), "client", None)
+            owner_id = getattr(self, "tg_id", None)
+            if bot_client is not None and isinstance(owner_id, int) and owner_id > 0 and hasattr(bot_client, "send_file"):
+                await bot_client.send_file(owner_id, file_buf, caption=caption)
+                return
+            logger.warning("answer file: skipping bot PM send without bot client to avoid self-trigger loop")
+            return
         await self.client.send_file(target_entity, file_buf, caption=caption, reply_to=reply_to)
 
     def _compose_response_html(

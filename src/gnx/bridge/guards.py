@@ -22,6 +22,7 @@ from gnx.bridge.catalog import (
     BRIDGE_SENSITIVE_BOTS,
     BridgeActionError,
     BridgeResult,
+    _BRIDGE_REQUEST,
 )
 from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _scrub_secrets, _set_secret_source,
                     logger)
@@ -117,7 +118,7 @@ class BridgeGuardsMixin:
         return False
 
     @classmethod
-    def _bridge_agy_brain_media(cls, value: str) -> bool:
+    def _bridge_agy_brain_media(cls, value: str, *, allowed_conv_id: str | None = None) -> bool:
         raw = str(value or "").strip()
         if not raw:
             return False
@@ -129,6 +130,8 @@ class BridgeGuardsMixin:
                 return False
             parts = norm[at + len(cls._AGY_BRAIN_DIR):].split("/")
             if len(parts) < 2 or any(not part or part.startswith(".") for part in parts):
+                return False
+            if allowed_conv_id is not None and parts[0] != allowed_conv_id:
                 return False
             if len(parts) > 2 and parts[1] != "scratch":
                 return False
@@ -152,6 +155,14 @@ class BridgeGuardsMixin:
 
     @classmethod
     def _bridge_secret_file_reason(cls, value: str) -> str:
+        req = _BRIDGE_REQUEST.get()
+        if req is not None and getattr(req, "provider", ""):
+            if req.provider not in {"agy", "antigravity"}:
+                return cls._bridge_secret_reason(value)
+            allowed_cid = str(getattr(req, "agy_conv_id", "") or "").strip()
+            if not allowed_cid:
+                return cls._bridge_secret_reason(value)
+            return "" if cls._bridge_agy_brain_media(value, allowed_conv_id=allowed_cid) else cls._bridge_secret_reason(value)
         return "" if cls._bridge_agy_brain_media(value) else cls._bridge_secret_reason(value)
 
     _TOKEN_FIELD_RE = re.compile(r"^(access_?token|refresh_?token|id_?token|openai_api_key|(anthropic_?)?api_?key)$",
@@ -278,7 +289,7 @@ class BridgeGuardsMixin:
                     take(x)
                 return
             if isinstance(v, dict):
-                for key in ("path", "file", "url"):
+                for key in ("path", "file", "url", "src", "filepath", "local_path"):
                     if key in v:
                         take(v[key])
                 return
@@ -616,6 +627,22 @@ class BridgeGuardsMixin:
             return clean(result)
         return deep(result)
 
+    _OWN_BOT_LOCAL_ACTIONS = frozenset({
+        "telegram_rich_attach",
+        "telegram_ask_user",
+        "telegram_agent_thinking_note",
+        "telegram_agent_context_clear",
+        "telegram_agent_context_prune",
+        "telegram_agent_session_new",
+        "telegram_agent_session_list",
+        "telegram_agent_session_use",
+        "telegram_skill_list",
+        "telegram_skill_create",
+        "telegram_skill_get",
+        "telegram_skill_delete",
+        "telegram_skill_clear",
+    })
+
     async def _bridge_critical_reason(self, ctx, action_name: str, action: dict) -> str:
         action = action or {}
         reason = BRIDGE_CRITICAL_ACTIONS.get(action_name, "")
@@ -649,7 +676,7 @@ class BridgeGuardsMixin:
                     "Refused: this is Heroku's own service channel (database backups with keys, logs) - the bridge "
                     "never reads or writes it. Nothing was done.",
                 )
-            if kind == "own" and (effect != "read" or action_name == "telegram_inline_query"):
+            if kind == "own" and action_name not in self._OWN_BOT_LOCAL_ACTIONS and (effect != "read" or action_name == "telegram_inline_query"):
                 raise BridgeActionError(
                     "OWN_BOT",
                     "Refused: this is the userbot's own inline bot - its buttons and inline commands are the owner's "
@@ -677,9 +704,10 @@ class BridgeGuardsMixin:
         return rank.get(level, 3) >= rank.get(thresh, 2)
 
     async def _agent_tool_confirm_callback(self, call: InlineCall, token: str, approved: bool):
-        if not self._bridge_is_owner(getattr(getattr(call, "from_user", None), "id", None)):
+        if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
             return
-        await self._safe_answer_call(call)
+        await self._safe_answer_call(call, "✅ Разрешено" if approved else "✖️ Отклонено")
+        logger.info("bridge: confirm callback token=%s approved=%s", str(token)[:8], bool(approved))
         future = self._agent_tool_confirmation_waiters.get(str(token))
         if future is None or future.done():
             return
@@ -689,6 +717,8 @@ class BridgeGuardsMixin:
             if isinstance(state, dict) and state.get("agent_confirm_token") == token:
                 state.pop("agent_confirm_token", None)
                 state.pop("agent_confirm_action", None)
+        if str(token) in (getattr(self, "_agent_tool_confirm_embedded", None) or ()):
+            return
         text = "<b>Action approved</b>" if approved else "<b>Action cancelled</b>"
         with contextlib.suppress(Exception):
             await self._safe_edit_entity(call, text, reply_markup=None)

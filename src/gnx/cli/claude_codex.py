@@ -356,8 +356,25 @@ class CliClaudeCodexMixin:
                             await self._claude_code_trace_tools(ev, claude_tool_items, trace_sink, on_step)
                         if ev_type == "stream_event":
                             inner = ev.get("event") or {}
-                            if inner.get("type") == "message_start" and streamed_text and not streamed_text.endswith("\n\n"):
-                                streamed_text = streamed_text.rstrip() + "\n\n"
+                            if inner.get("type") == "message_start":
+                                mu = (inner.get("message") or {}).get("usage")
+                                if isinstance(mu, dict) and isinstance(getattr(on_chunk, "state", None), dict):
+                                    u_in = (
+                                        int(mu.get("input_tokens") or 0)
+                                        + int(mu.get("cache_read_input_tokens") or 0)
+                                        + int(mu.get("cache_creation_input_tokens") or 0)
+                                    )
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                if streamed_text and not streamed_text.endswith("\n\n"):
+                                    streamed_text = streamed_text.rstrip() + "\n\n"
+                            elif inner.get("type") == "message_delta":
+                                du = inner.get("usage")
+                                if isinstance(du, dict) and isinstance(getattr(on_chunk, "state", None), dict) and du.get("output_tokens"):
+                                    on_chunk.state["output_tokens"] = max(
+                                        int(on_chunk.state.get("output_tokens") or 0),
+                                        int(du.get("output_tokens") or 0),
+                                    )
                             if inner.get("type") == "content_block_delta":
                                 delta = inner.get("delta") or {}
                                 if delta.get("type") == "text_delta" and delta.get("text"):
@@ -379,12 +396,22 @@ class CliClaudeCodexMixin:
                                 u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                         elif ev_type == "result":
                             u = ev.get("usage")
                             if isinstance(u, dict):
                                 u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                             if ev.get("is_error"):
                                 err_from_events = str(ev.get("result") or ev.get("error") or err_from_events)
                             elif ev.get("result"):
@@ -413,6 +440,11 @@ class CliClaudeCodexMixin:
                                 u_in = int(u.get("input_tokens") or 0)
                                 u_out = int(u.get("output_tokens") or 0)
                                 last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    if u_in:
+                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                    if u_out:
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
                         elif ev_type in {"error", "turn.failed"}:
                             err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                             err_msg = str(ev.get("message") or err_obj.get("message") or "").strip()
