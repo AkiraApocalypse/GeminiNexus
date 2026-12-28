@@ -79,15 +79,21 @@ class BridgeExecuteMixin:
         status_entity=None,
         user_request_text: str = None,
     ) -> str:
-        if not self.config["bridge_enabled"]:
+        eval_only = self._is_heroku_eval_only_mode()
+        if not self.config["bridge_enabled"] and not eval_only:
             raise BridgeActionError("BRIDGE_DISABLED", self.strings["codex_tg_action_disabled"])
         if _BRIDGE_REQUEST.get() is None:
             raise BridgeActionError("BRIDGE_NOT_PERMITTED", "Telegram bridge is available only in owner commands")
         action = copy.deepcopy(action)
         action.pop("_confirmed", None)
         raw_act = str(action.get("action") or "").strip()
+        if eval_only:
+            canon_check = self._normalize_codex_tg_action_name(raw_act or "")
+            if canon_check not in self._HEROKU_EVAL_ONLY_ACTIONS:
+                code = "BRIDGE_DISABLED" if not self.config["bridge_enabled"] else "ACTION_UNAVAILABLE"
+                raise BridgeActionError(code, self.strings["codex_tg_action_disabled"] if code == "BRIDGE_DISABLED" else f"{canon_check or raw_act} is not allowed in eval mode")
         mgr = getattr(self, "custom_mcp", None)
-        if mgr and raw_act:
+        if mgr and raw_act and not eval_only:
             lookup = raw_act[7:] if raw_act.startswith("custom.") else raw_act
             if raw_act.startswith("custom.") or lookup not in type(self)._CODEX_TG_ACTION_DISPATCH:
                 custom_tool = mgr.get_tool(lookup)

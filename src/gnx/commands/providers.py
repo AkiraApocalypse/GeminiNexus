@@ -1,7 +1,7 @@
 """.gproviders и .gauth."""
 
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from ..base import PRIVACY_CLI_PROVIDERS
@@ -26,10 +26,8 @@ class CommandsProvidersMixin:
             )
         await self._ui_answer(message, "\n\n".join(rows))
 
-    @loader.command()
-    async def gauth(self, message: Message):
-        '''[provider] | image [provider] - Быстро переключить text/image провайдера или открыть меню.'''
-        args = (utils.get_args_raw(message) or "").strip()
+    async def gauth(self, message: Message, raw_args: str = None):
+        args = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
         if args:
             parts = args.split(maxsplit=1)
             if parts[0].lower() == "image":
@@ -61,7 +59,7 @@ class CommandsProvidersMixin:
                         return await self._ui_answer(message, themed_img_txt)
                 image_provider = self._normalize_image_provider_name(parts[1])
                 if not image_provider:
-                    return await self._ui_answer(message, "⚠️ <b>Неизвестный image provider.</b>\nОткройте меню: <code>.gauth image</code>")
+                    return await self._ui_answer(message, "⚠️ <b>Неизвестный image provider.</b>\nОткройте меню: <code>.ggen auth image</code>")
                 self._set_image_provider(image_provider)
                 return await self._ui_answer(
                     message,
@@ -73,7 +71,7 @@ class CommandsProvidersMixin:
                 return await self._ui_answer(
                     message,
                     "⚠️ <b>Неизвестный провайдер.</b>\n"
-                    "Откройте меню: <code>.gauth</code>",
+                    "Откройте меню: <code>.ggen auth</code>",
                 )
             try:
                 restored = self._switch_provider(provider)

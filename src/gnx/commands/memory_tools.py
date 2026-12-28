@@ -4,7 +4,7 @@ import re
 import time
 import asyncio
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx.memory import session_tools as gnx_session_tools
 from gnx.providers import routing as gnx_provider_routing
@@ -23,7 +23,7 @@ class CommandsMemoryToolsMixin:
         ]
         btns = []
         if not triggers:
-            lines.append("<i>Список пуст. Добавьте через запятую в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>или командой:</i> <code>.gwindow trigger add слово1, слово2</code>")
+            lines.append("<i>Список пуст. Добавьте через запятую в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>или командой:</i> <code>.gmem window trigger add слово1, слово2</code>")
         else:
             del_row = []
             for idx, tr in enumerate(triggers, 1):
@@ -36,17 +36,45 @@ class CommandsMemoryToolsMixin:
                 btns.append(del_row)
         if notice:
             lines.append(f"\n· {notice}")
-        lines.append("\n<i>Также в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>(через запятую). Команды:</i> <code>.gwindow trigger add &lt;текст|re:...&gt;</code> · <code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code>")
+        lines.append("\n<i>Также в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>(через запятую). Команды:</i> <code>.gmem window trigger add &lt;текст|re:...&gt;</code> · <code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code>")
         act_row = []
         if triggers:
             act_row.append({"text": ("× Очистить" if is_min else "🧹 Очистить"), "data": "gemini:gwin_tr_clear"})
+        act_row.append({"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"})
         act_row.append({"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gwin_tr_close"})
         btns.append(act_row)
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{ic} Триггеры авто-окна ({len(triggers)})</h3>", promote_leading=False),
+                self._apply_ui_theme_text(
+                    "<p><i>При совпадении в ответе/ошибке сработает авто-лесенка 15→10→5→3, фраза не попадёт в память.</i></p>",
+                    promote_leading=False,
+                ),
+            ]
+            if triggers:
+                tbl_rows = ['<tr><th align="center">#</th><th>Триггер</th></tr>']
+                for idx, tr in enumerate(triggers, 1):
+                    tbl_rows.append(
+                        f'<tr><td align="center"><code>{idx}</code></td>'
+                        f'<td><code>{utils.escape_html(tr)}</code></td></tr>'
+                    )
+                rich_sections.append(f'<table bordered striped compact>{"".join(tbl_rows)}</table>')
+            else:
+                rich_sections.append("<p><i>Список пуст.</i></p>")
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды</summary>\n\n"
+                "<p><code>.gmem window trigger add &lt;текст|re:...&gt;</code> · "
+                "<code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
-    @loader.command()
     async def gwindow(self, message: Message, raw_args: str = None):
-        """[on/off/N/auto on/off/triggers ...] - скользящее окно контекста и кастомные триггеры авто-окна."""
         raw_full = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
         args = raw_full.lower()
         tr_cnt = len(self._get_auto_window_triggers())
@@ -57,7 +85,7 @@ class CommandsMemoryToolsMixin:
             return await self._ui_answer(
                 message,
                 f"🔒 <b>gwindow (скользящее окно):</b> <code>{state}</code> (размер: <code>{size}</code> пар, авто-окно: <code>{auto_state}</code>, триггеров: <code>{tr_cnt}</code>)\n"
-                f"Использование: <code>.gwindow on|off|число</code>, <code>.gwindow auto on|off</code>, <code>.gwindow triggers</code>"
+                f"Использование: <code>.gmem window on|off|число</code>, <code>.gmem window auto on|off</code>, <code>.gmem window triggers</code>"
             )
         parts_orig = raw_full.split()
         parts = args.split()
@@ -73,7 +101,7 @@ class CommandsMemoryToolsMixin:
                     rep = await message.get_reply_message()
                     t_rest = (getattr(rep, "raw_text", None) or getattr(rep, "text", None) or "").strip()
                 if not t_rest:
-                    return await self._ui_answer(message, "⚠️ Укажите фразы через запятую (или <code>|</code>), либо <code>re:шаблон</code> после <code>.gwindow trigger add</code>.")
+                    return await self._ui_answer(message, "⚠️ Укажите фразы через запятую (или <code>|</code>), либо <code>re:шаблон</code> после <code>.gmem window trigger add</code>.")
                 candidates = (
                     gnx_session_tools.split_trigger_inputs(t_rest)
                     if gnx_session_tools
@@ -102,7 +130,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, f"✅ <b>Добавлены триггеры авто-окна ({len(added)}):</b> {added_s}\nВсего: <code>{len(cur_list)}</code>")
             if t_sub in {"del", "delete", "rm", "remove", "удалить"}:
                 if not t_rest:
-                    return await self._ui_answer(message, "⚠️ Укажите номер или текст триггера: <code>.gwindow trigger del 1</code>")
+                    return await self._ui_answer(message, "⚠️ Укажите номер или текст триггера: <code>.gmem window trigger del 1</code>")
                 cur_list = self._get_auto_window_triggers()
                 removed = None
                 if t_rest.lstrip("#").isdigit():
@@ -130,7 +158,7 @@ class CommandsMemoryToolsMixin:
                     rep = await message.get_reply_message()
                     sample = (getattr(rep, "raw_text", None) or getattr(rep, "text", None) or "").strip()
                 if not sample:
-                    return await self._ui_answer(message, "⚠️ Передайте текст или ответьте на сообщение: <code>.gwindow trigger test текст</code>")
+                    return await self._ui_answer(message, "⚠️ Передайте текст или ответьте на сообщение: <code>.gmem window trigger test текст</code>")
                 cur_list = self._get_auto_window_triggers()
                 match = gnx_session_tools.matches_custom_trigger(sample, cur_list) if gnx_session_tools else None
                 is_builtin = self._is_safety_refusal(sample)
@@ -141,7 +169,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, "ℹ️ Ни один триггер авто-окна на этот текст не сработал.")
             return await self._ui_answer(
                 message,
-                "⚠️ Использование: <code>.gwindow triggers</code>, <code>.gwindow trigger add &lt;фраза|re:...&gt;</code>, "
+                "⚠️ Использование: <code>.gmem window triggers</code>, <code>.gmem window trigger add &lt;фраза|re:...&gt;</code>, "
                 "<code>del &lt;№&gt;</code>, <code>clear</code>, <code>test &lt;текст&gt;</code>"
             )
         if parts[0] in {"auto", "авто"}:
@@ -165,16 +193,14 @@ class CommandsMemoryToolsMixin:
             self.config["sliding_window"] = True
             self.config["sliding_window_size"] = size
             return await self._ui_answer(message, f"🔒 <b>gwindow:</b> скользящее окно <b>включено</b> (размер: <code>{size}</code> пар).")
-        await self._ui_answer(message, "⚠️ Использование: <code>.gwindow on|off|число</code>, <code>.gwindow auto on|off</code>, <code>.gwindow triggers</code> или <code>.gcfg window on|off|число</code>")
+        await self._ui_answer(message, "⚠️ Использование: <code>.gmem window on|off|число</code>, <code>.gmem window auto on|off</code>, <code>.gmem window triggers</code> или <code>.gcfg window on|off|число</code>")
 
-    @loader.command(alias="гкомпакт", aliases=["гкомпакт", "compact"])
     async def gcompact(self, message: Message, raw_args: str = None):
-        """[keep=N] [фокус] - сжать старые реплики текущей рабочей сессии в сводку (только при .gwindow off)."""
         if bool(self.config.get("sliding_window")):
             return await self._ui_answer(
                 message,
-                "⚠️ <b>Команда <code>.gcompact</code> отключена при активном скользящем окне.</b>\n"
-                "Она работает только в режиме полной рабочей сессии при <code>.gwindow off</code>."
+                "⚠️ <b>Команда <code>.gmem compact</code> отключена при активном скользящем окне.</b>\n"
+                "Она работает только в режиме полной рабочей сессии при <code>.gmem window off</code>."
             )
         if not gnx_session_tools:
             return await self._ui_answer(message, "❌ Модуль <code>gnx.memory.session_tools</code> не загружен.")
@@ -230,7 +256,7 @@ class CommandsMemoryToolsMixin:
         if bool(self.config.get("sliding_window")):
             await call.answer(
                 "Скользящее окно включено: модель и так видит только последние пары. "
-                f"Сжатие работает при {self._hint('gwindow off', html=False)}.",
+                f"Сжатие работает при {self._hint('gmem window off', html=False)}.",
                 show_alert=True,
             )
             return
@@ -397,9 +423,7 @@ class CommandsMemoryToolsMixin:
         return True
 
 
-    @loader.command(alias="гзаметки", aliases=["гзаметки", "гзаметка", "gnote"])
     async def gnotes(self, message: Message, raw_args: str = None):
-        """[del <N> | clear | add <текст>] - личные постоянные заметки ИИ вне скользящего окна."""
         chat_id = utils.get_chat_id(message)
         is_global = bool(self.config.get("global_memory"))
         history_key = "global_context" if is_global else str(chat_id)
@@ -416,7 +440,7 @@ class CommandsMemoryToolsMixin:
 
         if sub in {"del", "delete", "rm", "remove", "удалить"}:
             if not rest:
-                return await self._ui_answer(message, "⚠️ Укажите номер заметки: <code>.gnotes del 1</code>")
+                return await self._ui_answer(message, "⚠️ Укажите номер заметки: <code>.gmem notes del 1</code>")
             if self._delete_ai_note(history_key, rest):
                 return await self._ui_answer(message, f"✅ <b>Заметка #{utils.escape_html(rest)} удалена.</b>")
             return await self._ui_answer(message, f"❌ Заметка #{utils.escape_html(rest)} не найдена.")
@@ -427,7 +451,7 @@ class CommandsMemoryToolsMixin:
 
         if sub in {"add", "добавить", "+"}:
             if not rest:
-                return await self._ui_answer(message, "⚠️ Введите текст заметки: <code>.gnotes add текст</code>")
+                return await self._ui_answer(message, "⚠️ Введите текст заметки: <code>.gmem notes add текст</code>")
             note = self._add_ai_note(history_key, rest)
             if note:
                 note_icon = '<tg-emoji emoji-id="5352957447701047124">📝</tg-emoji>' if self._user_is_premium() else "📝"
@@ -439,7 +463,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, f"✅ <b>Заметка #{parts[0]} удалена.</b>")
             return await self._ui_answer(message, f"❌ Заметка #{parts[0]} не найдена.")
 
-        return await self._ui_answer(message, "⚠️ Использование: <code>.gnotes</code>, <code>.gnotes del <номер></code>, <code>.gnotes clear</code> или <code>.gnotes add <текст></code>")
+        return await self._ui_answer(message, "⚠️ Использование: <code>.gmem notes</code>, <code>.gmem notes del <номер></code>, <code>.gmem notes clear</code> или <code>.gmem notes add <текст></code>")
 
     async def _run_reindex_with_status(self, entity, chat_key: str, full_hist: list):
         google_k, openai_k = self._get_active_embedding_keys()
@@ -489,7 +513,7 @@ class CommandsMemoryToolsMixin:
                 f"{marked}"
                 f"• Новых глав создано: <code>{created}</code>\n"
                 f"• Всего тем в базе: <code>{stats.get('total_themes', 0)}</code>\n\n"
-                f"<i>Открыть список тем:</i> <code>.gthemes</code>"
+                f"<i>Открыть список тем:</i> <code>.gmem themes</code>"
             )
             if hasattr(entity, "edit"):
                 await self._ui_edit(entity, self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])

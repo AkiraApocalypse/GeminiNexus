@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 2, 0)
+__version__ = (1, 3, 0)
 
 # meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -441,13 +441,12 @@ import asyncio
 import logging
 import hashlib
 import contextlib
-import subprocess
-import signal
 import functools
 import contextvars
 import dataclasses
 from heroku import loader
 from gnx import log_name as gnx_log_name, paths as gnx_paths
+from gnx.proc_utils import communicate_or_kill, kill_process_tree as _kill_process_tree
 
 
 try:
@@ -624,11 +623,16 @@ _NOT_A_BLANK = (r"(?!(?:(?:(?!" + _BLANK_WORD + r"(?![A-Za-z0-9]))[A-Za-z]+|\d+)
                 + r"(?![A-Za-z0-9])(?:[_\-.](?:[A-Za-z]+|\d+))*(?![A-Za-z0-9_\-.=]))")
 _SESSION_FILE_RE = re.compile(r"(?<![\w./\-])[\w./\-]*(?:heroku|hikka)-\d{5,}\.session\b")
 _PHONE_RE = re.compile(r"(\bphone_number\b[\"']?\s*[:=]\s*[\"']?)\+?\d{10,15}\b", re.IGNORECASE)
+_CRED_URL_RE = re.compile(r"((?:https?|socks[45]h?|postgres(?:ql)?|mysql|redis|amqp|ftp)://)[^/\s@:\"':]+:[^/\s@]+@")
 _SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
     re.compile(_NO_KEY_BEFORE + r"sk-(?:(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}|[A-Za-z]{40,})"),
     re.compile(_NO_KEY_BEFORE + r"(?:xai|nvapi|csk)-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    re.compile(r"ASIA[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    re.compile(r"glpat-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"npm_[A-Za-z0-9]{36}"),
+    re.compile(r"pypi-AgEI[A-Za-z0-9_\-]{50,}"),
     re.compile(r"xox[abprs]-[0-9A-Za-z\-]{10,}"),
     re.compile(r"[sr]k_live_[0-9A-Za-z]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -646,6 +650,8 @@ _SECRET_PATTERNS = (
                r"|[A-Za-z]{16,}(?![A-Za-z0-9_\-]))", re.IGNORECASE),
     re.compile(r"(\"api_key\"\s*:\s*\")" + _NOT_A_BLANK + r"(?:(?=[^\"\s]*\d)[^\"\s]{16,}"
                r"|[A-Za-z]{16,})(?=\")"),
+    re.compile(r"(\b(?:bot_token|telegram_token|client_secret|access_token|refresh_token)\b[\"']?\s*[:=]\s*[\"']?)"
+               + _NOT_A_BLANK + r"(?=[A-Za-z0-9_\-\.:]*\d)[A-Za-z0-9_\-\.:]{16,}", re.IGNORECASE),
     re.compile(r"(?<!\d)\d{8,12}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
     re.compile(_NO_KEY_BEFORE + r"1(?=[A-Za-z0-9_\-]*[a-z])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{300,}={0,2}"),
     re.compile(r"(\bapi_hash\b[\"']?\s*[:=]\s*[\"']?)[0-9a-f]{32}\b", re.IGNORECASE),
@@ -659,6 +665,7 @@ _SHAPE_PATTERNS = tuple(p for p in _SECRET_PATTERNS if p is not _PHONE_RE and p 
 _SHAPE_SCAN_LIMIT = 1_000_000
 _SHAPE_WINDOWS_MAX = 16
 _SHAPE_TAG_RE = re.compile(r"<[^>]{0,200}>")
+_INVISIBLE_SECRET_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff\u00ad]+")
 
 
 def _shape_windows(text: str):
@@ -676,6 +683,10 @@ def _shape_windows(text: str):
 
 def _shape_views(text: str):
     yield text
+    if _INVISIBLE_SECRET_RE.search(text):
+        stripped_zw = _INVISIBLE_SECRET_RE.sub("", text)
+        if stripped_zw != text:
+            yield stripped_zw
     if "%" in text:
         decoded = text
         for _ in range(3):
@@ -685,10 +696,14 @@ def _shape_views(text: str):
             decoded = step
         if decoded != text:
             yield decoded
+            if _INVISIBLE_SECRET_RE.search(decoded):
+                yield _INVISIBLE_SECRET_RE.sub("", decoded)
     if "<" in text or "&" in text:
         plain = _html_unescape(_SHAPE_TAG_RE.sub("", text))
         if plain != text:
             yield plain
+            if _INVISIBLE_SECRET_RE.search(plain):
+                yield _INVISIBLE_SECRET_RE.sub("", plain)
 
 
 def _has_secret_shape(value) -> bool:
@@ -726,17 +741,73 @@ def _hide_secret(match) -> str:
     return (match.group(1) if match.re.groups else "") + "***REDACTED***"
 
 
+def _scrub_invisible_obfuscated_secrets(text: str, known_values: list[str]) -> str:
+    if not _INVISIBLE_SECRET_RE.search(text):
+        return text
+    compact_chars: list[str] = []
+    orig_indices: list[int] = []
+    pos = 0
+    for inv in _INVISIBLE_SECRET_RE.finditer(text):
+        for idx in range(pos, inv.start()):
+            compact_chars.append(text[idx])
+            orig_indices.append(idx)
+        pos = inv.end()
+    for idx in range(pos, len(text)):
+        compact_chars.append(text[idx])
+        orig_indices.append(idx)
+    if not compact_chars:
+        return text
+    compact = "".join(compact_chars)
+    spans: list[tuple[int, int]] = []
+    for val in known_values:
+        if not val:
+            continue
+        start = compact.find(val)
+        while start != -1:
+            end = start + len(val)
+            spans.append((orig_indices[start], orig_indices[end - 1] + 1))
+            start = compact.find(val, end)
+    for pat in _SECRET_PATTERNS:
+        for match in pat.finditer(compact):
+            m_start = match.end(1) if match.re.groups else match.start()
+            m_end = match.end()
+            if m_end > m_start:
+                spans.append((orig_indices[m_start], orig_indices[m_end - 1] + 1))
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    chunks: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        chunks.append(text[cursor:s])
+        chunks.append("***REDACTED***")
+        cursor = e
+    chunks.append(text[cursor:])
+    return "".join(chunks)
+
+
 def _scrub_secrets(text: str) -> str:
     if not text:
         return text
     out = str(text)
+    known_values: list[str] = []
     if _SECRET_SOURCE:
         with contextlib.suppress(Exception):
-            for value in sorted(_SECRET_SOURCE[0](), key=len, reverse=True):
+            known_values = sorted(_SECRET_SOURCE[0](), key=len, reverse=True)
+            for value in known_values:
                 if value and value in out:
                     out = out.replace(value, "***REDACTED***")
     for pat in _SECRET_PATTERNS:
         out = pat.sub(_hide_secret, out)
+    out = _scrub_invisible_obfuscated_secrets(out, known_values)
+    out = _CRED_URL_RE.sub(r"\1***@", out)
     return out
 
 
@@ -807,15 +878,6 @@ def _cancel_background_tasks() -> int:
     return count
 
 
-def _kill_process_tree(proc) -> None:
-    if sys.platform in ("win32", "cygwin"):
-        with contextlib.suppress(Exception):
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
-    else:
-        with contextlib.suppress(Exception):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    with contextlib.suppress(Exception):
-        proc.kill()
 
 DB_HISTORY_KEY = "gemini_conversations_v4"
 DB_GAUTO_HISTORY_KEY = "gemini_gauto_conversations_v1"
@@ -851,6 +913,7 @@ _IPC_PEER_ALIVE = contextvars.ContextVar("gnx_ipc_peer_alive", default=None)
 _BRIDGE_PRIVATE = contextvars.ContextVar("gnx_bridge_private", default=False)
 _ORCH_TURN = contextvars.ContextVar("gnx_orch_turn", default=None)
 _USAGE_SINK = contextvars.ContextVar("gnx_usage_sink", default=None)
+_THINKING_SINK = contextvars.ContextVar("gnx_thinking_sink", default=None)
 PRIVACY_CLI_PROVIDERS = frozenset({"opencode", "qwen_cli", "gh_copilot"})
 NO_ISOLATION_SYSTEMS = ("win32", "cygwin", "darwin")
 WINDOWS_CLI_ENV = frozenset({
@@ -903,7 +966,7 @@ _GNX_API_AUTH_CLIS = ("agy", "claude_code", "codex")
 _GNX_EFFORT_CHOICES = {
     "agy": ("default", "low", "medium", "high", "xhigh", "max"),
     "claude_code": ("default", "low", "medium", "high", "xhigh", "max"),
-    "codex": ("default", "minimal", "low", "medium", "high", "xhigh"),
+    "codex": ("default", "minimal", "low", "medium", "high", "xhigh", "max"),
     "opencode": ("default", "minimal", "low", "medium", "high", "max"),
 }
 _GNX_BASE_URL_DEFAULTS = {
@@ -2579,15 +2642,22 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
         child.close()
         reader, writer = await asyncio.open_unix_connection(sock=parent)
 
-        async def drain(stream):
+        stderr_bytes = 0
+
+        async def drain(stream, bucket):
+            nonlocal stderr_bytes
             while True:
                 chunk = await stream.read(65536)
                 if not chunk:
                     return
-                if sum(len(c) for c in stderr_chunks) < 64000:
-                    stderr_chunks.append(chunk)
+                if bucket is not None and stderr_bytes < 64000:
+                    bucket.append(chunk)
+                    stderr_bytes += len(chunk)
 
-        drains = [asyncio.ensure_future(drain(proc.stdout)), asyncio.ensure_future(drain(proc.stderr))]
+        drains = [
+            asyncio.ensure_future(drain(proc.stdout, None)),
+            asyncio.ensure_future(drain(proc.stderr, stderr_chunks)),
+        ]
         write_lock = asyncio.Lock()
         limit = asyncio.Semaphore(max_parallel)
         ops = [0]
@@ -2637,8 +2707,12 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
         except asyncio.TimeoutError:
             outcome["timed_out"] = True
         finally:
-            for task in list(pending):
+            to_cancel = list(pending)
+            for task in to_cancel:
                 task.cancel()
+            if to_cancel:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.gather(*to_cancel, return_exceptions=True), 2)
             with contextlib.suppress(Exception):
                 writer.close()
     finally:
@@ -2836,6 +2910,9 @@ def install_hook(start):
         "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo",
         "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo",
         "os.kill", "os.killpg", "signal.pthread_kill", "sys.addaudithook", "sys.remote_exec",
+        "os.fchdir", "os.chroot", "os.setuid", "os.setgid", "os.setresuid", "os.setresgid",
+        "os.setsid", "resource.setrlimit", "urllib.Request", "http.client.connect",
+        "ftplib.connect", "smtplib.connect", "webbrowser.open",
     }
     path_events = {
         "open": (0,), "os.listdir": (0,), "os.scandir": (0,), "os.chdir": (0,), "os.remove": (0,),
@@ -3695,8 +3772,9 @@ import contextlib
 import hashlib
 import json
 import re
+import time
 
-from .base import _scrub_secrets
+from .base import _THINKING_SINK, _scrub_secrets
 
 _PRINT_ONLY = re.compile(r"""(?:echo|printf)[ \t]+(?:[\w.-]+|'[\w. -]+'|"[\w. -]+")""", re.I)
 _REPEAT_LIMIT = 5
@@ -3708,10 +3786,11 @@ def _short(value):
 
 class OpenCodeRun:
 
-    def __init__(self, owner, model, trace_sink=None):
+    def __init__(self, owner, model, trace_sink=None, on_chunk=None):
         self.owner = owner
         self.model = model
         self.trace = trace_sink if trace_sink is not None else []
+        self.on_chunk = on_chunk
         self.items = {}
         self.number = 0
         self.last = None
@@ -3719,7 +3798,39 @@ class OpenCodeRun:
         self.current = []
         self.answer = ""
         self.tokens_in = self.tokens_out = 0
+        self.tokens_cached = self.tokens_think = 0
+        self.first_cache_read = None
+        self.latest_ctx = 0
+        self.thinking_steps = []
+        self.thinking_seq = 0
+        raw_prior = (
+            list(on_chunk.state.get("thinking_steps") or [])
+            if isinstance(getattr(on_chunk, "state", None), dict)
+            else []
+        )
+        if not raw_prior:
+            cur_sink = _THINKING_SINK.get()
+            if isinstance(cur_sink, list):
+                raw_prior = list(cur_sink)
+        self.prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
+        self._thinking_dirty = False
+        self._text_dirty = False
+        self._started_at = time.monotonic()
         self.error = ""
+
+    def _sync_thinking_state(self):
+        merged = []
+        for item in (*self.prior_thinking, *self.thinking_steps):
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry["step"] = len(merged) + 1
+            merged.append(entry)
+        if isinstance(getattr(self.on_chunk, "state", None), dict):
+            self.on_chunk.state["thinking_steps"] = merged
+        t_sink = _THINKING_SINK.get()
+        if isinstance(t_sink, list):
+            t_sink[:] = list(merged)
 
     def _finish_step(self):
         text = "".join(self.current).strip()
@@ -3781,19 +3892,61 @@ class OpenCodeRun:
         part = part if isinstance(part, dict) else {}
         if kind == "tool_use":
             return self._tool(part)
+        if kind == "reasoning":
+            rtxt = str(part.get("text") or "").strip()
+            if rtxt and len(self.thinking_steps) < 32:
+                used_th = sum(len(str(x.get("text") or "")) for x in self.thinking_steps)
+                room_th = max(0, 60000 - used_th)
+                if room_th > 1:
+                    cleaned_r = _scrub_secrets(rtxt)
+                    if len(cleaned_r) > room_th:
+                        cleaned_r = cleaned_r[:room_th - 1].rstrip() + "…"
+                    self.thinking_seq += 1
+                    self.thinking_steps.append({"step": self.thinking_seq, "title": "анализ", "text": cleaned_r})
+                    self._sync_thinking_state()
+                    self._thinking_dirty = True
+            return False
         if kind == "text":
             text = str(part.get("text") or "")
             if text.strip():
                 self.last, self.repeats = None, 0
             self.current.append(text)
+            if text and "".join(self.current).strip():
+                self._text_dirty = True
         elif kind in ("step_start", "step_finish"):
             self._finish_step()
             if kind == "step_finish":
                 tok = part.get("tokens")
                 if isinstance(tok, dict):
                     with contextlib.suppress(ValueError, TypeError, OverflowError):
-                        self.tokens_in += int(tok.get("input") or 0)
-                        self.tokens_out += int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+                        step_in = int(tok.get("input") or 0)
+                        cache_obj = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                        c_read = int(cache_obj.get("read") or 0)
+                        c_write = int(cache_obj.get("write") or 0)
+                        if self.first_cache_read is None and (step_in or c_read or c_write):
+                            self.first_cache_read = c_read
+                        self.tokens_cached = c_read
+                        self.tokens_in += step_in + c_read + c_write
+                        self.latest_ctx = step_in + c_read + c_write
+                        step_out = int(tok.get("output") or 0)
+                        step_reas = int(tok.get("reasoning") or 0)
+                        self.tokens_out += step_out + step_reas
+                        self.tokens_think += step_reas
+                        if isinstance(getattr(self.on_chunk, "state", None), dict):
+                            prior_ctx = min(self.tokens_in, int(self.first_cache_read or 0))
+                            meta = {
+                                "input_tokens": self.tokens_in,
+                                "output_tokens": self.tokens_out,
+                                "cached_tokens": self.tokens_cached,
+                                "context_tokens": self.tokens_in,
+                                "prior_context_tokens": prior_ctx,
+                                "fresh_input_tokens": max(0, self.tokens_in - prior_ctx),
+                                "reasoning_tokens": self.tokens_think,
+                                "total_tokens": self.tokens_in + self.tokens_out,
+                            }
+                            self.on_chunk.state["input_tokens"] = self.tokens_in
+                            self.on_chunk.state["output_tokens"] = self.tokens_out
+                            self.on_chunk.state["usage_meta"] = meta
         elif kind == "error":
             err = event.get("error") or part.get("error") or event
             if isinstance(err, dict):
@@ -3805,8 +3958,15 @@ class OpenCodeRun:
     def result(self, stderr, rc):
         self._finish_step()
         if self.tokens_in or self.tokens_out:
+            prior_ctx = min(self.tokens_in, int(self.first_cache_read or 0))
             self.owner._remember_provider_usage("opencode", self.model, {
-                "input_tokens": self.tokens_in, "output_tokens": self.tokens_out,
+                "input_tokens": self.tokens_in,
+                "output_tokens": self.tokens_out,
+                "cached_tokens": self.tokens_cached,
+                "context_tokens": self.tokens_in,
+                "prior_context_tokens": prior_ctx,
+                "fresh_input_tokens": max(0, self.tokens_in - prior_ctx),
+                "reasoning_tokens": self.tokens_think,
                 "total_tokens": self.tokens_in + self.tokens_out,
             })
         if self.answer and not self.error and rc == 0:
@@ -3850,7 +4010,20 @@ class OpenCodeRun:
                     self.trace.append({"cycle": "OpenCode", "action": "Крупное событие пропущено",
                                        "status": "skipped", "preview": ""})
                     continue
-                if not self.feed(line):
+                fed = self.feed(line)
+                if self._thinking_dirty:
+                    self._thinking_dirty = False
+                    st = getattr(self.on_chunk, "state", None)
+                    _runner = st.get("_runner") if isinstance(st, dict) else None
+                    if callable(_runner):
+                        with contextlib.suppress(Exception):
+                            await _runner()
+                if self._text_dirty:
+                    self._text_dirty = False
+                    if callable(self.on_chunk):
+                        with contextlib.suppress(Exception):
+                            await self.on_chunk("".join(self.current), time.monotonic() - self._started_at)
+                if not fed:
                     continue
                 if on_step and self.owner.config.get("show_agent_log", True):
                     with contextlib.suppress(Exception):
@@ -4201,6 +4374,79 @@ def whisper_cpp() -> tuple:
                 return binary, cand
     return "", ""
 ''')
+    _bundle['gnx.proc_utils'] = (False, r'''
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+
+
+def _is_windows() -> bool:
+    return sys.platform in ("win32", "cygwin")
+
+
+SUBPROCESS_GROUP_KWARGS: dict[str, bool] = {} if _is_windows() else {"start_new_session": True}
+
+
+def _owned_pgid(pid) -> int | None:
+    if _is_windows() or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return None
+    if pgid == pid and pgid != os.getpgrp():
+        return pgid
+    return None
+
+
+def _kill_pgid(pgid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+def kill_process_tree(proc, pgid: int | None = None) -> None:
+    pid = getattr(proc, "pid", None)
+    if _is_windows():
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            with contextlib.suppress(Exception):
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
+    else:
+        target_pgid = pgid
+        if target_pgid is None and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            with contextlib.suppress(OSError):
+                cand = os.getpgid(pid)
+                if cand != os.getpgrp():
+                    target_pgid = cand
+        if target_pgid is not None and target_pgid != os.getpgrp():
+            _kill_pgid(target_pgid)
+    with contextlib.suppress(Exception):
+        proc.kill()
+
+
+async def communicate_or_kill(proc, timeout: float, input_bytes: bytes | None = None):
+    pgid = _owned_pgid(getattr(proc, "pid", None))
+    coro = proc.communicate() if input_bytes is None else proc.communicate(input_bytes)
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except BaseException:
+        if _is_windows():
+            if getattr(proc, "returncode", None) is None:
+                await asyncio.to_thread(kill_process_tree, proc, pgid)
+        else:
+            if pgid is not None:
+                _kill_pgid(pgid)
+            if getattr(proc, "returncode", None) is None:
+                kill_process_tree(proc, pgid)
+        if getattr(proc, "returncode", None) is None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2)
+        raise
+''')
     _bundle['gnx.safe_fs'] = (False, r'''
 from __future__ import annotations
 
@@ -4460,7 +4706,7 @@ _EXAMPLES = (
      'note | macro | Сохраняет текст query в Избранное | [{"action": "telegram_send", "target": "me", "text": "{query}"}]'),
 )
 
-AI_PROMPT = """Напиши тул для команды gmcp import. Он должен: (опишите здесь)
+AI_PROMPT = """Напиши тул для команды ggen mcp import. Он должен: (опишите здесь)
 Ответь только одним блоком JSON с полями:
 name - латиницей;
 kind - http, python, telethon, shell или macro;
@@ -4474,7 +4720,7 @@ handler:
 
 
 def add_examples(prefix: str = ".") -> list:
-    return [f"{prefix}gmcp add {body}" for _, body in _EXAMPLES]
+    return [f"{prefix}ggen mcp add {body}" for _, body in _EXAMPLES]
 
 
 def import_example() -> dict:
@@ -4519,15 +4765,15 @@ def pages(prefix: str = ".") -> list:
         "• <code>shell</code> - команда на сервере",
         "• <code>macro</code> - цепочка действий моста",
         "\n<b>Одной командой</b>",
-        f"<code>{p}gmcp add имя | тип | что делает | адрес, код или команда</code>",
+        f"<code>{p}ggen mcp add имя | тип | что делает | адрес, код или команда</code>",
         "Бот покажет карточку тула, включится он после кнопки «Одобрить и включить». Аргумент у него один: query.",
         "Тулы с ключами и токенами добавляйте в Избранном: карточка показывает код прямо в чате.",
         "\n<b>Файлом или JSON</b>",
-        f"<code>{p}gmcp import</code> - тул приходит выключенным и ждёт вашего одобрения.",
+        f"<code>{p}ggen mcp import</code> - тул приходит выключенным и ждёт вашего одобрения.",
         "\n<b>Дальше</b>",
         "Модель видит тул как custom.имя и перед запуском спрашивает кнопкой (кроме YOLO).",
-        f"<code>{p}gmcp edit</code> · <code>{p}gmcp toggle</code> · <code>{p}gmcp del</code> · "
-        f"<code>{p}gmcp export</code>",
+        f"<code>{p}ggen mcp edit</code> · <code>{p}ggen mcp toggle</code> · <code>{p}ggen mcp del</code> · "
+        f"<code>{p}ggen mcp export</code>",
     ]
 
     commands = [title(2, "Готовые примеры"), "Нажмите на блок, чтобы скопировать, и отправьте в любой чат, "
@@ -4538,9 +4784,9 @@ def pages(prefix: str = ".") -> list:
     arguments = [
         title(3, "Импорт и свои аргументы"),
         "Проверить экран одобрения: отправьте это, тул придёт выключенным.",
-        block(f"{prefix}gmcp import " + json.dumps(import_example(), ensure_ascii=False)),
+        block(f"{prefix}ggen mcp import " + json.dumps(import_example(), ensure_ascii=False)),
         "\nСвои аргументы задаются в <code>inputSchema</code>. Сохраните в файл .json и ответьте на него "
-        f"<code>{p}gmcp import</code>, или вставьте JSON после команды.",
+        f"<code>{p}ggen mcp import</code>, или вставьте JSON после команды.",
         block(json.dumps(file_example(), ensure_ascii=False, indent=2)),
         "\n<b>В python и telethon:</b> аргументы в <code>args</code>, ответ в <code>result</code> или через "
         "<code>print</code>. В telethon ещё есть <code>client</code> и <code>chat_id</code>.",
@@ -4551,7 +4797,7 @@ def pages(prefix: str = ".") -> list:
         title(4, "Пусть напишет модель"),
         f"Скопируйте, допишите задачу и отправьте модели (<code>{p}g</code>):",
         block(AI_PROMPT),
-        f"\nJSON из ответа отправьте так: <code>{p}gmcp import</code> и вставка после пробела. Перед одобрением "
+        f"\nJSON из ответа отправьте так: <code>{p}ggen mcp import</code> и вставка после пробела. Перед одобрением "
         "прочитайте код: модель тоже ошибается, а тул может всё, что может бот.",
         "\nДлинный код, а также код с двойными подчёркиваниями, звёздочками или обратными кавычками "
         "присылайте файлом: в сообщении Telegram превращает их в оформление, и символы пропадают.",
@@ -6862,6 +7108,10 @@ class BridgeActionsMixin:
                 "protected_content": bool(getattr(message, "noforwards", False) or getattr(peer, "noforwards", False)),
                 "link": link,
             })
+            if hasattr(self, "_extract_message_buttons"):
+                btns = self._extract_message_buttons(message)
+                if btns:
+                    records[-1]["buttons"] = btns
             if views:
                 records[-1]["rich_attachments"] = [describe(view.file) for view in views[:self._RICH_MEDIA_MAX]]
         return records
@@ -7373,10 +7623,10 @@ class BridgeAnalysisMixin:
                     stats["oldest_date"] = date_value
                 with contextlib.suppress(Exception):
                     self._increment_codex_user_analysis_counter(
-                        stats["hour_counts"], date_value.strftime("%H")
+                        stats["hour_counts"], self._format_datetime_user_tz(date_value, "%H")
                     )
                     self._increment_codex_user_analysis_counter(
-                        stats["weekday_counts"], date_value.strftime("%a")
+                        stats["weekday_counts"], self._format_datetime_user_tz(date_value, "%a")
                     )
             if raw_text:
                 stats["text_messages"] += 1
@@ -7598,7 +7848,7 @@ class BridgeAnalysisMixin:
             f"• Top words: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('word_counts') or {}, limit=14))}</code>",
             f"• Top emojis: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('emoji_counts') or {}, limit=12))}</code>",
             f"• Top media details: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('media_details') or {}, limit=10))}</code>",
-            f"• Active hours UTC: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=8))}</code>",
+            f"• Active hours: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=8))}</code>",
             f"• Active weekdays: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('weekday_counts') or {}, limit=7))}</code>",
         ]
         self._append_codex_bridge_section(lines, "Style signals", style_lines)
@@ -7703,10 +7953,10 @@ class BridgeAnalysisMixin:
                     stats["oldest_date"] = date_value
                 with contextlib.suppress(Exception):
                     self._increment_codex_user_analysis_counter(
-                        stats["hour_counts"], date_value.strftime("%H")
+                        stats["hour_counts"], self._format_datetime_user_tz(date_value, "%H")
                     )
                     self._increment_codex_user_analysis_counter(
-                        stats["weekday_counts"], date_value.strftime("%a")
+                        stats["weekday_counts"], self._format_datetime_user_tz(date_value, "%a")
                     )
             if raw_text:
                 stats["text_messages"] += 1
@@ -7985,7 +8235,7 @@ class BridgeAnalysisMixin:
             f"• Top words: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('word_counts') or {}, limit=18))}</code>",
             f"• Top emojis: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('emoji_counts') or {}, limit=14))}</code>",
             f"• Top media details: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('media_details') or {}, limit=12))}</code>",
-            f"• Active hours UTC: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=10))}</code>",
+            f"• Active hours: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=10))}</code>",
             f"• Active weekdays: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('weekday_counts') or {}, limit=7))}</code>",
         ]
         self._append_codex_bridge_section(
@@ -9541,6 +9791,35 @@ for _canonical, _name, _effect, _confirm, _desc in (
     })
 del _canonical, _name, _effect, _confirm, _desc
 BRIDGE_ACTION_METADATA.setdefault(
+    "telegram_message_click",
+    {
+        "name": "session.message.click",
+        "description": "Click an inline button under a Telegram message (by text, row/col, flat index or callback data). "
+                       "Refuses buttons on the userbot's own inline bot and unsafe button types (buy/auth/webview/game).",
+        "parameters": ["target", "message_id", "text", "row", "col", "index", "data", "data_b64"],
+        "effect": "write",
+        "confirmation": "medium",
+    },
+)
+BRIDGE_ACTION_SCHEMAS.setdefault(
+    "telegram_message_click",
+    {
+        "description": "Click an inline button under a message in a Telegram chat. Returns the bot's callback answer "
+                       "and the updated message text/buttons. If no selector matches, lists available buttons.",
+        "properties": {
+            "target": {"type": ["string", "integer"], "description": "Chat where the message is (default: current_chat)."},
+            "message_id": {"type": "integer", "description": "Message ID with inline buttons (default: replied message or latest message with buttons)."},
+            "text": {"type": "string", "description": "Button label text to match (exact case-insensitive first, then substring)."},
+            "row": {"type": "integer", "description": "0-based button row index."},
+            "col": {"type": "integer", "description": "0-based button column index within row."},
+            "index": {"type": "integer", "description": "0-based flat button index across all rows."},
+            "data": {"type": "string", "description": "Exact callback_data string (UTF-8, or prefixed with b64:) to match."},
+            "data_b64": {"type": "string", "description": "Exact callback_data encoded as Base64 (lossless for binary payloads)."},
+        },
+        "required": [],
+    },
+)
+BRIDGE_ACTION_METADATA.setdefault(
     "telegram_ask_user",
     {
         "name": "session.ask_user",
@@ -9601,7 +9880,7 @@ BRIDGE_ACTION_SCHEMAS.setdefault(
 BRIDGE_ACTION_SCHEMAS.setdefault(
     "telegram_memory_search",
     {
-        "description": "Search archival vector memory chapters (.gthemes) via embeddings/FTS5 or inspect conversation pairs of a specific theme/range.",
+        "description": "Search archival vector memory chapters (.gmem themes) via embeddings/FTS5 or inspect conversation pairs of a specific theme/range.",
         "properties": {
             "query": {"type": "string", "description": "Semantic search query for archival memory."},
             "theme_id": {"type": ["integer", "string"], "description": "Theme ID to read exact conversation pairs."},
@@ -9837,6 +10116,7 @@ CODEX_TG_SEND_ACTIONS = frozenset(
         "telegram_message_edit",
         "telegram_reply_batch",
         "telegram_message_react",
+        "telegram_message_click",
         "telegram_message_translate",
         "telegram_poll",
         "telegram_poll_stop",
@@ -10014,6 +10294,9 @@ CODEX_TG_BRIDGE_MODE_ALIASES = {
     "current_chat": "send",
     "allowed_peers": "send",
     "any_peer": "full",
+    "eval": "eval",
+    "heroku_eval": "eval",
+    "eval_only": "eval",
 }
 
 CODEX_TG_ACTION_ALIASES = {
@@ -10114,6 +10397,11 @@ CODEX_TG_ACTION_ALIASES = {
     "telegram_module_file_send": "telegram_found_module_send",
     "telegram_react": "telegram_message_react",
     "telegram_unreact": "telegram_message_react",
+    "session.message.click": "telegram_message_click",
+    "telegram_message_click": "telegram_message_click",
+    "telegram_button_click": "telegram_message_click",
+    "button_click": "telegram_message_click",
+    "click_button": "telegram_message_click",
     "telegram_message_reply": "telegram_reply_batch",
     "telegram_pin_batch": "telegram_message_pin_batch",
     "telegram_unpin_batch": "telegram_message_pin_batch",
@@ -10190,6 +10478,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.message.edit",
         "session.message.reply",
         "session.message.react",
+        "session.message.click",
         "session.message.unreact",
         "session.message.translate",
         "session.message.search",
@@ -12132,15 +12421,21 @@ class BridgeExecuteMixin:
         status_entity=None,
         user_request_text: str = None,
     ) -> str:
-        if not self.config["bridge_enabled"]:
+        eval_only = self._is_heroku_eval_only_mode()
+        if not self.config["bridge_enabled"] and not eval_only:
             raise BridgeActionError("BRIDGE_DISABLED", self.strings["codex_tg_action_disabled"])
         if _BRIDGE_REQUEST.get() is None:
             raise BridgeActionError("BRIDGE_NOT_PERMITTED", "Telegram bridge is available only in owner commands")
         action = copy.deepcopy(action)
         action.pop("_confirmed", None)
         raw_act = str(action.get("action") or "").strip()
+        if eval_only:
+            canon_check = self._normalize_codex_tg_action_name(raw_act or "")
+            if canon_check not in self._HEROKU_EVAL_ONLY_ACTIONS:
+                code = "BRIDGE_DISABLED" if not self.config["bridge_enabled"] else "ACTION_UNAVAILABLE"
+                raise BridgeActionError(code, self.strings["codex_tg_action_disabled"] if code == "BRIDGE_DISABLED" else f"{canon_check or raw_act} is not allowed in eval mode")
         mgr = getattr(self, "custom_mcp", None)
-        if mgr and raw_act:
+        if mgr and raw_act and not eval_only:
             lookup = raw_act[7:] if raw_act.startswith("custom.") else raw_act
             if raw_act.startswith("custom.") or lookup not in type(self)._CODEX_TG_ACTION_DISPATCH:
                 custom_tool = mgr.get_tool(lookup)
@@ -13381,6 +13676,75 @@ import contextlib
 import json
 import re
 
+try:
+    import re._parser as _sre_parse
+except ImportError:
+    import sre_parse as _sre_parse
+
+_FLOW_REGEX_MAX_PAT = 256
+_FLOW_REGEX_MAX_TEXT = 16384
+_FLOW_REGEX_MAX_FINITE_REPEAT = 100
+_FLOW_REGEX_MAX_UNBOUNDED_REPEATS = 4
+_REPEAT_OPS = frozenset(
+    op for op in (
+        getattr(_sre_parse, "MAX_REPEAT", None),
+        getattr(_sre_parse, "MIN_REPEAT", None),
+        getattr(_sre_parse, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_BACKREF_OPS = frozenset(
+    op for op in (
+        getattr(_sre_parse, "GROUPREF", None),
+        getattr(_sre_parse, "GROUPREF_EXISTS", None),
+        getattr(_sre_parse, "GROUPREF_IGNORE", None),
+    )
+    if op is not None
+)
+
+
+def _is_safe_flow_regex(pattern: str) -> bool:
+    if not pattern or len(pattern) > _FLOW_REGEX_MAX_PAT:
+        return False
+    try:
+        parsed = _sre_parse.parse(pattern, flags=re.IGNORECASE | re.DOTALL)
+    except (re.error, TypeError, ValueError, OverflowError):
+        return False
+    unbounded = 0
+
+    def _walk(nodes, in_repeat: bool) -> bool:
+        nonlocal unbounded
+        for op, av in nodes:
+            if op in _BACKREF_OPS:
+                return False
+            if op in _REPEAT_OPS:
+                if in_repeat:
+                    return False
+                _lo, hi, sub = av
+                if hi == _sre_parse.MAXREPEAT:
+                    unbounded += 1
+                    if unbounded > _FLOW_REGEX_MAX_UNBOUNDED_REPEATS:
+                        return False
+                elif hi > _FLOW_REGEX_MAX_FINITE_REPEAT:
+                    return False
+                if not _walk(sub, True):
+                    return False
+            elif op == _sre_parse.SUBPATTERN:
+                if not _walk(av[3], in_repeat):
+                    return False
+            elif op == _sre_parse.BRANCH:
+                if in_repeat:
+                    return False
+                for branch in av[1]:
+                    if not _walk(branch, in_repeat):
+                        return False
+            elif op in (_sre_parse.ASSERT, _sre_parse.ASSERT_NOT):
+                if not _walk(av[1], in_repeat):
+                    return False
+        return True
+
+    return _walk(parsed, False)
+
 
 def split_path(path: str) -> list[str]:
     raw = str(path or "").strip()
@@ -13473,11 +13837,15 @@ class FlowValues:
             return needle not in str(left).lower()
         if "regex" in cond or "matches" in cond:
             pattern = str(self.render(cond.get("regex", cond.get("matches"))))
-            with contextlib.suppress(Exception):
+            raw_left = str(left)
+            if len(raw_left) > _FLOW_REGEX_MAX_TEXT or not _is_safe_flow_regex(pattern):
+                return False
+            try:
                 return bool(
-                    re.search(pattern, str(left), flags=re.IGNORECASE | re.DOTALL)
+                    re.search(pattern, raw_left, flags=re.IGNORECASE | re.DOTALL)
                 )
-            return False
+            except (re.error, TypeError, ValueError, OverflowError):
+                return False
         for op_name, operator in (
             ("gt", lambda a, b: a > b),
             ("gte", lambda a, b: a >= b),
@@ -13566,7 +13934,7 @@ from gnx.bridge.catalog import (
     _BRIDGE_REQUEST,
 )
 from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _scrub_secrets, _set_secret_source,
-                    logger)
+                    _shape_views, logger)
 
 
 
@@ -14075,7 +14443,7 @@ class BridgeGuardsMixin:
                 )
             text = str(getattr(message, "message", None) or getattr(message, "text", None) or "")
             plain = self._rich_plain_text(message)
-            if (known and any(k in text or k in plain for k in known)) or _has_secret_shape(text) or _has_secret_shape(plain):
+            if self._bridge_text_is_secret(text, known) or self._bridge_text_is_secret(plain, known):
                 raise BridgeActionError(
                     "SECRET_TEXT",
                     "Refused: this message carries a secret of this userbot (API key, token). It never leaves through "
@@ -14105,7 +14473,7 @@ class BridgeGuardsMixin:
             if isinstance(value, (bytes, bytearray)):
                 if any(k.encode() in value for k in known):
                     return True
-            elif isinstance(value, str) and any(k in value for k in known):
+            elif isinstance(value, str) and any(k in view for view in _shape_views(value) for k in known):
                 return True
         return _has_secret_shape(value)
 
@@ -14184,11 +14552,23 @@ class BridgeGuardsMixin:
         "telegram_skill_clear",
     })
 
+    _EXPLICIT_DEST_KEYS = ("deliver_target", "send_to", "deliver_to", "forward_to")
+
     async def _bridge_critical_reason(self, ctx, action_name: str, action: dict) -> str:
         action = action or {}
         reason = BRIDGE_CRITICAL_ACTIONS.get(action_name, "")
-        refs = [getattr(ctx, "target_peer", None), *(getattr(ctx, "send_targets", None) or [])]
+        refs = [*(getattr(ctx, "send_targets", None) or [])]
+        has_explicit_dest = any(
+            str(action.get(k) or "").strip() and str(action.get(k) or "").strip().lower() not in {"current_chat", "this_chat", "here", "current"}
+            for k in self._EXPLICIT_DEST_KEYS
+        )
+        raw_target = str(action.get("target") or action.get("peer") or action.get("chat") or "").strip().lower()
+        target_is_implicit_current = raw_target in {"", "current_chat", "this_chat", "here", "current"}
+        if not (has_explicit_dest and target_is_implicit_current and getattr(ctx, "is_current_chat", False)):
+            refs.append(getattr(ctx, "target_peer", None))
         for key in (*BRIDGE_CHAT_REF_KEYS, *self._BRIDGE_BOT_REF_KEYS):
+            if has_explicit_dest and target_is_implicit_current and key in {"target", "peer", "chat"}:
+                continue
             value = action.get(key)
             refs.extend(value if isinstance(value, list) else [value])
         if action_name == "telegram_inline_query" and not any(action.get(k) for k in self._BRIDGE_BOT_REF_KEYS):
@@ -14493,6 +14873,13 @@ class BridgeHelpersMixin:
                     reaction_count += int(getattr(reaction_result, "count", 0) or 0)
             if reaction_count:
                 metrics.append(f"reactions <code>{reaction_count}</code>")
+        if getattr(message, "reply_markup", None) is not None and hasattr(self, "_extract_message_buttons"):
+            btn_list = self._extract_message_buttons(message)
+            if btn_list:
+                labels = ", ".join(b["text"] for b in btn_list[:6] if b.get("text"))
+                if len(btn_list) > 6:
+                    labels += f", +{len(btn_list) - 6}"
+                metrics.append(f"buttons <code>{len(btn_list)}</code> [{utils.escape_html(labels)}]")
         metric_text = " · " + " · ".join(metrics) if metrics else ""
         sender_link = self._get_codex_user_link(sender or sender_id)
         if sender_link and sender_name:
@@ -15081,7 +15468,7 @@ class BridgeIpcMixin:
             {
                 "name": "telegram_memory_search",
                 "session_name": "session.memory.search",
-                "description": "Search archival vector memory chapters (.gthemes) via embeddings/FTS5 or read specific pair ranges outside sliding window.",
+                "description": "Search archival vector memory chapters (.gmem themes) via embeddings/FTS5 or read specific pair ranges outside sliding window.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -15096,24 +15483,25 @@ class BridgeIpcMixin:
             }
         ]
         seen = {t["name"] for t in mcp_tools}
-        for tool in fallback_tools:
-            if tool["name"] in specs and tool["name"] not in allowed:
-                continue
-            if tool["name"] not in seen:
-                mcp_tools.append(tool)
-                seen.add(tool["name"])
-        mgr = getattr(self, "custom_mcp", None)
-        if mgr:
-            for ctool in mgr.get_active_tools():
-                if ctool["name"] in seen:
+        if mode != "eval":
+            for tool in fallback_tools:
+                if tool["name"] in specs and tool["name"] not in allowed:
                     continue
-                seen.add(ctool["name"])
-                mcp_tools.append({
-                    "name": ctool["name"],
-                    "session_name": f"custom.{ctool['name']}",
-                    "description": f"[Custom {ctool.get('kind', 'http')}] {ctool.get('description', '')}".strip(),
-                    "inputSchema": ctool.get("inputSchema") or {"type": "object", "properties": {}, "required": []},
-                })
+                if tool["name"] not in seen:
+                    mcp_tools.append(tool)
+                    seen.add(tool["name"])
+            mgr = getattr(self, "custom_mcp", None)
+            if mgr:
+                for ctool in mgr.get_active_tools():
+                    if ctool["name"] in seen:
+                        continue
+                    seen.add(ctool["name"])
+                    mcp_tools.append({
+                        "name": ctool["name"],
+                        "session_name": f"custom.{ctool['name']}",
+                        "description": f"[Custom {ctool.get('kind', 'http')}] {ctool.get('description', '')}".strip(),
+                        "inputSchema": ctool.get("inputSchema") or {"type": "object", "properties": {}, "required": []},
+                    })
         return {
             "format": "telegram_bridge_mcp",
             "version": "1.0.0",
@@ -15521,6 +15909,7 @@ from gnx.bridge.catalog import (
     BridgeRequest,
     _BRIDGE_REQUEST,
 )
+from ..base import _THINKING_SINK, _scrub_secrets
 from gnx.providers import orchestrator as gnx_orchestrator
 from ..base import _BRIDGE_PRIVATE, _scrub_secrets, _scrub_secrets_deep, logger, types
 
@@ -15534,7 +15923,7 @@ class BridgeLoopsMixin:
         return 0
 
     async def _bridge_request_for(self, message, call=None, impersonation_mode: bool = False, chat_id_override: int = None):
-        if impersonation_mode or not self.config["bridge_enabled"]:
+        if impersonation_mode or not (self.config["bridge_enabled"] or self._is_heroku_eval_only_mode()):
             return None
         if call is not None:
             if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
@@ -15661,7 +16050,7 @@ class BridgeLoopsMixin:
 
     def _bridge_available(self) -> bool:
         return (
-            bool(self.config["bridge_enabled"])
+            (bool(self.config["bridge_enabled"]) or self._is_heroku_eval_only_mode())
             and _BRIDGE_REQUEST.get() is not None
             and self._orch_role() != "worker"
         )
@@ -15992,6 +16381,21 @@ class BridgeLoopsMixin:
             tokens_in, tokens_out = tokens_in + step_in, tokens_out + step_out
             calls = list(response.function_calls or [])
             if calls:
+                if hasattr(self, "_extract_google_thought_texts"):
+                    thoughts = self._extract_google_thought_texts(response)
+                    if thoughts:
+                        t_sink = _THINKING_SINK.get()
+                        on_step_state = getattr(on_step, "state", None)
+                        for t_txt in thoughts:
+                            clean_t = _scrub_secrets(str(t_txt or "").strip())[:60000]
+                            if not clean_t:
+                                continue
+                            if isinstance(t_sink, list):
+                                t_sink.append({"step": len(t_sink) + 1, "title": "анализ", "text": clean_t})
+                            if isinstance(on_step_state, dict):
+                                cur_th = list(on_step_state.get("thinking_steps") or [])
+                                cur_th.append({"step": len(cur_th) + 1, "title": "анализ", "text": clean_t})
+                                on_step_state["thinking_steps"] = cur_th
                 history = [*history, response.candidates[0].content]
                 return "", [(call.id, call.args if call.name == BRIDGE_TOOL_NAME else None) for call in calls]
             answer = self._extract_google_response_text(response)
@@ -18631,10 +19035,19 @@ class BridgeProtocolMixin:
             or "send"
         )
 
+    _HEROKU_EVAL_ONLY_ACTIONS = frozenset({"telegram_eval", "telegram_ask_user", "telegram_rich_attach"})
+
+    def _is_heroku_eval_only_mode(self) -> bool:
+        return (
+            self._get_codex_tg_bridge_mode() == "eval"
+            and bool(self.config.get("bridge_eval", False))
+            and sys.platform not in ("win32", "cygwin")
+        )
+
     def _bridge_route_blockers(self, name: str) -> list:
         option = f"{self._hint('cfg', html=False)} GeminiNexus"
         missing = []
-        if not self.config.get("bridge_enabled", False):
+        if not self.config.get("bridge_enabled", False) and self._get_codex_tg_bridge_mode() != "eval":
             missing.append(f"включить мост ({option} bridge_enabled)")
         if name == "custom" and not self.config.get("Custom_bridge", False):
             missing.append(f"разрешить мост своему серверу ({option} Custom_bridge)")
@@ -18645,13 +19058,15 @@ class BridgeProtocolMixin:
 
     def _bridge_script_blockers(self, provider: str = None) -> list:
         name = self._normalize_provider_name(provider) if provider else ""
+        if self._get_codex_tg_bridge_mode() == "eval":
+            return ["режим моста eval (скрипты недоступны, доступен только telegram_eval)"]
         missing = self._bridge_route_blockers(name)
         if not self.config.get("bridge_script", True):
             missing.append("включить «Скрипты в мосте»")
         if not sys.platform.startswith("linux"):
             missing.append("Linux или WSL: на других системах скрипты не работают")
         if "telegram_script" in self._bridge_disabled_builtins():
-            missing.append(f"включить session.script.run в списке инструментов ({self._hint('gmcp', html=False)})")
+            missing.append(f"включить session.script.run в списке инструментов ({self._hint('ggen mcp', html=False)})")
         return missing
 
     def _bridge_disabled_builtins(self) -> set:
@@ -18669,26 +19084,29 @@ class BridgeProtocolMixin:
         if sys.platform in ("win32", "cygwin"):
             missing.append("Linux или WSL: на чистой Windows eval не работает")
         mode = self._get_codex_tg_bridge_mode()
-        if mode not in {"full", "skip_full"}:
-            missing.append(f"режим моста full (сейчас {mode}: {option} bridge_mode)")
+        if mode not in {"full", "skip_full", "eval"}:
+            missing.append(f"режим моста full или eval (сейчас {mode}: {option} bridge_mode)")
         return missing
 
     def _get_codex_tg_allowed_actions(self, mode: str = None) -> set:
         current_mode = mode or self._get_codex_tg_bridge_mode()
-        full_modes = {"full", "skip_full"}
-        allowed = set(CODEX_TG_META_ACTIONS)
-        if current_mode in {"send", "manage", *full_modes}:
-            allowed.update(CODEX_TG_SEND_ACTIONS)
-        if current_mode in {"manage", *full_modes}:
-            allowed.update(CODEX_TG_MANAGE_ACTIONS)
-        if current_mode in full_modes:
-            allowed.update(CODEX_TG_CONTACT_ACTIONS)
-            allowed.update(CODEX_TG_SELF_ACTIONS)
-            allowed.update(
-                canonical
-                for canonical in CODEX_TG_ACTION_ALIASES.values()
-                if isinstance(canonical, str) and canonical.startswith("telegram_")
-            )
+        if current_mode == "eval":
+            allowed = set(self._HEROKU_EVAL_ONLY_ACTIONS)
+        else:
+            full_modes = {"full", "skip_full"}
+            allowed = set(CODEX_TG_META_ACTIONS)
+            if current_mode in {"send", "manage", *full_modes}:
+                allowed.update(CODEX_TG_SEND_ACTIONS)
+            if current_mode in {"manage", *full_modes}:
+                allowed.update(CODEX_TG_MANAGE_ACTIONS)
+            if current_mode in full_modes:
+                allowed.update(CODEX_TG_CONTACT_ACTIONS)
+                allowed.update(CODEX_TG_SELF_ACTIONS)
+                allowed.update(
+                    canonical
+                    for canonical in CODEX_TG_ACTION_ALIASES.values()
+                    if isinstance(canonical, str) and canonical.startswith("telegram_")
+                )
         disabled_custom = self._bridge_disabled_builtins()
         if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
@@ -19185,6 +19603,17 @@ class BridgeProtocolMixin:
         return calls
 
     def _build_agent_tool_registry_prompt(self) -> str:
+        if self._is_heroku_eval_only_mode():
+            writes = ("a few plain writes (message, edit, reaction, mark read; up to 5 per run) also run at once, "
+                      "anything else asks the owner for a button" if self._is_yolo_active()
+                      else "the first write asks the owner for a button")
+            return (
+                "[HEROKU_EVAL_MODE]: Standalone sandboxed Heroku eval only (the full Telegram bridge is disabled). "
+                "Use telegram_eval / session.command.eval (args: code, timeout=1..300) for Telegram tasks. "
+                "Available sandbox names: client, message, reply, chat_id, target, answer, resolve_peer, functions, types. "
+                f"Reads run at once; {writes}. Never print or send secrets, tokens or sessions. "
+                "You may also ask the owner with session.ask_user(question, options) or stage files with telegram_rich_attach."
+            )
         if not self.config.get("bridge_enabled"):
             return ""
         prompt = (
@@ -22418,19 +22847,58 @@ def strip_bridge_json_from_text(text: str) -> str:
     if not raw:
         return ""
     cleaned = raw
+    decoder = json.JSONDecoder()
+    kept_fences: list[tuple[int, int]] = []
     if "```" in cleaned:
-        cleaned = re.sub(
-            r"```(?:json)?\s*\{[\s\S]*?\}\s*```", "", cleaned, flags=re.IGNORECASE
-        )
+        out_parts: list[str] = []
+        out_len = 0
+        pos = 0
+        while True:
+            open_idx = cleaned.find("```", pos)
+            if open_idx == -1:
+                out_parts.append(cleaned[pos:])
+                break
+            close_idx = cleaned.find("```", open_idx + 3)
+            if close_idx == -1:
+                out_parts.append(cleaned[pos:])
+                break
+            inner = cleaned[open_idx + 3 : close_idx]
+            body = inner
+            if body[:4].lower() == "json" and (len(body) == 4 or body[4] in " \t\r\n{"):
+                body = body[4:]
+            body = body.strip()
+            drop = False
+            if body.startswith("{"):
+                try:
+                    obj, end = decoder.raw_decode(body)
+                except (ValueError, TypeError):
+                    obj, end = None, 0
+                if (
+                    isinstance(obj, dict)
+                    and (obj.get("action") or obj.get("telegram_action"))
+                    and not body[end:].strip()
+                ):
+                    drop = True
+            prefix = cleaned[pos:open_idx]
+            out_parts.append(prefix)
+            out_len += len(prefix)
+            if not drop:
+                fence = cleaned[open_idx : close_idx + 3]
+                out_parts.append(fence)
+                kept_fences.append((out_len, out_len + len(fence)))
+                out_len += len(fence)
+            pos = close_idx + 3
+        cleaned = "".join(out_parts)
     for match in reversed(list(re.finditer(r"\{", cleaned))):
-        with contextlib.suppress(Exception):
-            obj, consumed = json.JSONDecoder().raw_decode(cleaned[match.start() :])
+        start = match.start()
+        if any(fs <= start < fe for fs, fe in kept_fences):
+            continue
+        with contextlib.suppress(ValueError, TypeError):
+            obj, end = decoder.raw_decode(cleaned, start)
             if isinstance(obj, dict) and (
                 obj.get("action") or obj.get("telegram_action")
             ):
-                cleaned = (
-                    cleaned[: match.start()] + cleaned[match.start() + consumed :]
-                )
+                cleaned = cleaned[:start] + cleaned[end:]
                 break
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
@@ -22453,39 +22921,39 @@ def sanitize_raw_action_leak(text: str) -> str:
     except Exception:
         pass
 
-    pattern = r'(\{[\s\r\n]*"action"[\s\r\n]*:[\s\r\n]*"[^"]+"[\s\S]*?\})'
-    match = re.search(pattern, text)
-    if match:
+    decoder = json.JSONDecoder()
+    send_tags = ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")
+    parts: list[str] = []
+    pos = 0
+    replaced = False
+    while True:
+        match = re.search(r'\{\s*"action"\s*:', text[pos:])
+        if not match:
+            break
+        start = pos + match.start()
         try:
-            data = json.loads(match.group(1))
-            if isinstance(data, dict):
-                act = str(data.get("action") or "").lower()
-                if any(k in act for k in ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")):
-                    extracted = data.get("text") or data.get("message")
-                    if extracted and isinstance(extracted, str):
-                        before = text[: match.start()].strip()
-                        after = text[match.end() :].strip()
-                        parts = [p for p in (before, extracted.strip(), after) if p]
-                        return "\n\n".join(parts)
-        except Exception:
-            pass
-
-    act_match = re.search(r'"action"\s*:\s*"([^"]+)"', text)
-    if act_match:
-        act = act_match.group(1).lower()
-        if any(k in act for k in ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")):
-            m = re.search(r'"(?:text|message)"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"[a-zA-Z_]+"\s*:|\}\s*(?:```)?\s*$)', text)
-            if m:
-                extracted = m.group(1)
-                extracted = extracted.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
-                start_json = text.find("{")
-                end_json = text.rfind("}")
-                before = text[:start_json].strip() if start_json > 0 else ""
-                after = text[end_json + 1 :].strip() if end_json != -1 and end_json + 1 < len(text) else ""
-                after = re.sub(r"^\s*```\s*", "", after).strip()
-                before = re.sub(r"\s*```(?:json)?\s*$", "", before).strip()
-                parts = [p for p in (before, extracted.strip(), after) if p]
-                return "\n\n".join(parts)
+            data, end = decoder.raw_decode(text, start)
+        except (ValueError, TypeError):
+            pos = pos + match.end()
+            continue
+        if isinstance(data, dict):
+            act = str(data.get("action") or "").lower()
+            if any(k in act for k in send_tags):
+                extracted = data.get("text") or data.get("message")
+                if extracted and isinstance(extracted, str):
+                    before = text[pos:start].strip()
+                    if before:
+                        parts.append(before)
+                    parts.append(extracted.strip())
+                    pos = end
+                    replaced = True
+                    continue
+        pos = end
+    if replaced:
+        tail = text[pos:].strip()
+        if tail:
+            parts.append(tail)
+        return "\n\n".join(parts)
 
     return text
 
@@ -27279,6 +27747,350 @@ class BridgeTgMessagesMixin:
             notes.append(f"{skipped} more file(s) not shown as pictures (at most {limit} pictures and "
                          f"{self._MEDIA_PICTURES_TOTAL_BYTES // (1024 * 1024)} MB at once); they are saved, open them by path.")
         return pictures, notes
+
+    _UNSAFE_BUTTON_TYPE_NAMES = frozenset({
+        "InlineButtonTypeBuy",
+        "InlineButtonTypeUrlAuth",
+        "InputInlineButtonTypeUrlAuth",
+        "InlineButtonTypeWebView",
+        "InlineButtonTypeGame",
+        "InlineButtonTypeSwitchInline",
+        "ButtonTypeSimpleWebView",
+        "ButtonTypeRequestPeer",
+        "InputButtonTypeRequestPeer",
+        "ButtonTypeRequestPhone",
+        "ButtonTypeRequestGeoLocation",
+        "KeyboardButtonBuy",
+        "KeyboardButtonUrlAuth",
+        "KeyboardButtonWebView",
+        "KeyboardButtonSimpleWebView",
+        "KeyboardButtonRequestPeer",
+        "KeyboardButtonGame",
+    })
+
+    @classmethod
+    def _normalize_message_buttons(cls, message, *, include_raw: bool = False) -> list[dict]:
+        markup = getattr(message, "reply_markup", None)
+        rows = getattr(markup, "rows", None) if markup is not None else None
+        if not rows:
+            return []
+        result = []
+        flat_idx = 0
+        for r_idx, row in enumerate(rows):
+            buttons = getattr(row, "buttons", None) or ()
+            for c_idx, btn in enumerate(buttons):
+                text = str(getattr(btn, "text", "") or "").strip()
+                btype_obj = getattr(btn, "type", None)
+                tname = type(btype_obj).__name__ if btype_obj is not None else type(btn).__name__
+                entry = {
+                    "row": r_idx,
+                    "col": c_idx,
+                    "index": flat_idx,
+                    "text": text,
+                    "type": tname,
+                }
+                if tname in ("InlineButtonTypeUrl", "KeyboardButtonUrl"):
+                    url = getattr(btype_obj, "url", None) if btype_obj is not None else getattr(btn, "url", None)
+                    if url:
+                        entry["url"] = str(url)
+                elif tname in ("InlineButtonTypeCallback", "KeyboardButtonCallback"):
+                    data = getattr(btype_obj, "data", None) if btype_obj is not None else getattr(btn, "data", None)
+                    if isinstance(data, (bytes, bytearray)):
+                        raw_bytes = bytes(data)
+                        if include_raw:
+                            entry["_raw_data"] = raw_bytes
+                        from ..base import _has_secret_shape
+                        if _has_secret_shape(raw_bytes):
+                            entry["data_redacted"] = True
+                        else:
+                            entry["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+                            try:
+                                entry["data"] = raw_bytes.decode("utf-8")[:128]
+                            except UnicodeDecodeError:
+                                pass
+                elif tname in ("InlineButtonTypeCopy",):
+                    copy_txt = getattr(btype_obj, "copy_text", None)
+                    if copy_txt:
+                        entry["copy_text"] = str(copy_txt)[:128]
+                if include_raw:
+                    entry["_btn"] = btn
+                result.append(entry)
+                flat_idx += 1
+        return result
+
+    @classmethod
+    def _extract_message_buttons(cls, message) -> list[dict]:
+        return cls._normalize_message_buttons(message, include_raw=False)
+
+    async def _tg_act_message_click(self, ctx) -> BridgeResult:
+        action = ctx.action or {}
+        peer = ctx.target_peer
+        if peer is None:
+            peer = await self._bridge_resolve_peer_arg(ctx, keys=("target", "peer", "chat"))
+        if peer is None:
+            peer = getattr(ctx, "current_chat_id", None)
+        if peer is None:
+            raise BridgeActionError("NO_TARGET", "Не указан чат для нажатия кнопки.")
+
+        raw_msg_id = action.get("message_id")
+        if raw_msg_id is None and action.get("message_ids"):
+            mids = action.get("message_ids")
+            if isinstance(mids, (list, tuple)) and mids:
+                raw_msg_id = mids[0]
+        msg_id = None
+        if raw_msg_id is not None and str(raw_msg_id).strip() != "":
+            try:
+                msg_id = int(raw_msg_id)
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "message_id должен быть числом.") from exc
+        elif getattr(ctx, "reply_to_source", None):
+            with contextlib.suppress(TypeError, ValueError):
+                msg_id = int(ctx.reply_to_source)
+
+        msg = None
+        if msg_id is not None:
+            msg = await asyncio.wait_for(self.client.get_messages(peer, ids=msg_id), timeout=15)
+            if isinstance(msg, list):
+                msg = msg[0] if msg else None
+            if msg is None:
+                raise BridgeActionError("MESSAGE_NOT_FOUND", f"Сообщение {msg_id} не найдено.")
+        else:
+            recent = await asyncio.wait_for(self.client.get_messages(peer, limit=10), timeout=15)
+            for cand in (recent or ()):
+                if getattr(getattr(cand, "reply_markup", None), "rows", None):
+                    msg = cand
+                    break
+            if msg is None:
+                raise BridgeActionError("NO_BUTTONS", "В последних 10 сообщениях нет инлайн-кнопок.")
+
+        guarded = await self._bridge_guarded_peers()
+        from herokutl.utils import resolve_id as _resolve_id
+        sensitive_label = ""
+        for uid in (getattr(msg, "via_bot_id", None), getattr(msg, "sender_id", None)):
+            if uid is None:
+                continue
+            try:
+                uid_int = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if uid_int < 0:
+                uid_int = _resolve_id(uid_int)[0]
+            kind, _why = guarded.get(uid_int, ("", ""))
+            if kind == "own":
+                raise BridgeActionError(
+                    "OWN_BOT",
+                    "Refused: this message came from the userbot's own inline bot - its buttons are the owner's "
+                    "confirmations, settings and terminal. Nothing was clicked.",
+                )
+            if kind == "secret":
+                raise BridgeActionError(
+                    "SECRET_CHAT",
+                    "Refused: this is Heroku's own service channel. Nothing was clicked.",
+                )
+            if kind == "sensitive" and not sensitive_label:
+                sensitive_label = next(
+                    (lbl for s_uid, lbl in (getattr(self, "_bridge_sensitive_bot_cache", (0, {}))[1] or {}).items() if s_uid == uid_int),
+                    "бот",
+                )
+
+        flat = self._normalize_message_buttons(msg, include_raw=True)
+        if not flat:
+            raise BridgeActionError("NO_BUTTONS", f"У сообщения {getattr(msg, 'id', '?')} нет инлайн-кнопок.")
+
+        def _listing(items=None) -> str:
+            return "\n".join(
+                f"  • [{b['row']},{b['col']}] #{b['index']} «{b['text']}» ({b['type']})"
+                for b in (items if items is not None else flat)[:30]
+            )
+
+        chosen = None
+        if action.get("data_b64") is not None and str(action.get("data_b64")).strip() != "":
+            try:
+                wanted_data = base64.b64decode(str(action["data_b64"]).strip(), validate=True)
+            except Exception as exc:
+                raise BridgeActionError("INVALID_ARGS", "data_b64 должен быть корректной строкой Base64.") from exc
+            chosen = next((b for b in flat if b.get("_raw_data") == wanted_data), None)
+        elif action.get("data") is not None and str(action.get("data")) != "":
+            raw_sel = str(action["data"])
+            if raw_sel.startswith("b64:"):
+                try:
+                    wanted_data = base64.b64decode(raw_sel[4:], validate=True)
+                except Exception as exc:
+                    raise BridgeActionError("INVALID_ARGS", "Некорректный Base64 в параметре data.") from exc
+            else:
+                wanted_data = raw_sel.encode("utf-8")
+            chosen = next((b for b in flat if b.get("_raw_data") == wanted_data), None)
+        elif action.get("row") is not None and action.get("col") is not None:
+            try:
+                r_want, c_want = int(action["row"]), int(action["col"])
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "row и col должны быть числами.") from exc
+            chosen = next((b for b in flat if b["row"] == r_want and b["col"] == c_want), None)
+        elif action.get("index") is not None:
+            try:
+                idx_want = int(action["index"])
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "index должен быть числом.") from exc
+            chosen = next((b for b in flat if b["index"] == idx_want), None)
+        elif action.get("text") is not None and str(action.get("text")).strip() != "":
+            q_text = str(action["text"]).strip().casefold()
+            exact = [b for b in flat if b["text"].casefold() == q_text]
+            if len(exact) == 1:
+                chosen = exact[0]
+            elif len(exact) > 1:
+                return BridgeResult(
+                    f"<b>Найдено несколько кнопок «{utils.escape_html(str(action['text']).strip())}»</b> в msg <code>{msg.id}</code>. Укажи row+col или index:\n<pre>{utils.escape_html(_listing(exact))}</pre>",
+                    data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                    ok=False,
+                    effect="read",
+                    error={"code": "AMBIGUOUS_BUTTON", "message": "Multiple buttons match; specify row+col or index."},
+                )
+            else:
+                partial = [b for b in flat if q_text in b["text"].casefold()]
+                if len(partial) == 1:
+                    chosen = partial[0]
+                elif len(partial) > 1:
+                    return BridgeResult(
+                        f"<b>Неоднозначный выбор кнопки</b> в msg <code>{msg.id}</code>. Укажи точный text, row+col или index:\n<pre>{utils.escape_html(_listing(partial))}</pre>",
+                        data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                        ok=False,
+                        effect="read",
+                        error={"code": "AMBIGUOUS_BUTTON", "message": "Multiple buttons match substring; specify exact text, row+col, or index."},
+                    )
+
+        if chosen is None:
+            plain_list = _listing()
+            return BridgeResult(
+                f"<b>Кнопка не найдена</b> в msg <code>{msg.id}</code>.\nДоступные кнопки:\n<pre>{utils.escape_html(plain_list)}</pre>",
+                data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                ok=False,
+                effect="read",
+                error={"code": "BUTTON_NOT_FOUND", "message": "Specify text, row+col, index, data, or data_b64 from available buttons."},
+            )
+
+        if chosen["type"] in self._UNSAFE_BUTTON_TYPE_NAMES:
+            raise BridgeActionError(
+                "UNSAFE_BUTTON",
+                f"Refused: button '{chosen['text']}' has type {chosen['type']} (payment/auth/webview/switch/request), "
+                "which is not clicked automatically through the bridge.",
+            )
+
+        if chosen["type"] in ("InlineButtonTypeDisabled",):
+            return BridgeResult(
+                f"Кнопка «{utils.escape_html(chosen['text'])}» отключена (disabled).",
+                data={"message_id": msg.id, "button": {k: v for k, v in chosen.items() if not k.startswith("_")}},
+                ok=False,
+                effect="read",
+            )
+
+        if chosen["type"] in ("InlineButtonTypeUrl", "KeyboardButtonUrl"):
+            url = chosen.get("url") or ""
+            return BridgeResult(
+                f"Кнопка-ссылка «{utils.escape_html(chosen['text'])}»: <code>{utils.escape_html(url)}</code>",
+                data={"message_id": msg.id, "type": "url", "url": url, "text": chosen["text"]},
+                ok=True,
+                effect="read",
+            )
+
+        if chosen["type"] not in ("InlineButtonTypeCallback", "KeyboardButtonCallback"):
+            raise BridgeActionError(
+                "UNSUPPORTED_BUTTON",
+                f"Button type {chosen['type']} is not supported for automatic clicking.",
+            )
+
+        btype_obj = getattr(chosen["_btn"], "type", None)
+        if getattr(btype_obj, "requires_password", False):
+            raise BridgeActionError("UNSAFE_BUTTON", "Refused: button requires 2FA password.")
+
+        if sensitive_label and not action.get("_critical_reason"):
+            card = {k: v for k, v in action.items() if not str(k).startswith("_")}
+            card["selected_button"] = f"[{chosen['row']},{chosen['col']}] {chosen['text']}"
+            card["_critical_reason"] = f"{sensitive_label}: нажатие кнопки «{chosen['text']}» (#{chosen['index']})"
+            card["_target_label"] = sensitive_label
+            approved = await self._confirm_agent_tool_action(getattr(ctx, "status_entity", None), "telegram_message_click", card)
+            if not approved:
+                raise BridgeActionError("CONFIRMATION_DENIED", "Нажатие кнопки отклонено владельцем.")
+
+        click_fn = getattr(msg, "click", None)
+        if callable(click_fn):
+            answer = await asyncio.wait_for(click_fn(i=chosen["row"], j=chosen["col"]), timeout=15)
+        elif chosen.get("_raw_data") is not None:
+            req_cls = getattr(tl_functions.messages, "GetBotCallbackAnswerRequest", None)
+            if req_cls is None:
+                raise BridgeActionError("UNSUPPORTED_BY_RUNTIME", "GetBotCallbackAnswerRequest unavailable.")
+            answer = await asyncio.wait_for(
+                self.client(req_cls(peer=peer, msg_id=int(msg.id), data=chosen["_raw_data"])),
+                timeout=15,
+            )
+        else:
+            raise BridgeActionError("UNSUPPORTED_BY_RUNTIME", "Cannot click button: no click() method and no callback data.")
+
+        if answer is None:
+            return BridgeResult(
+                f"<b>Нажата кнопка:</b> «{utils.escape_html(chosen['text'])}» (msg <code>{msg.id}</code>, [{chosen['row']},{chosen['col']}])\n"
+                "• Бот не ответил вовремя (outcome unknown) - проверь состояние сообщения перед повтором.",
+                data={
+                    "message_id": int(msg.id),
+                    "clicked": {"row": chosen["row"], "col": chosen["col"], "index": chosen["index"], "text": chosen["text"]},
+                    "outcome_unknown": True,
+                },
+                ok=False,
+                status="unknown",
+                effect="write",
+                error={"code": "OUTCOME_UNKNOWN", "message": "Bot callback timed out or returned no answer; inspect state before retrying."},
+            )
+
+        cb_message = str(getattr(answer, "message", "") or "").strip()
+        cb_alert = bool(getattr(answer, "alert", False))
+        cb_url = str(getattr(answer, "url", "") or "").strip()
+
+        await asyncio.sleep(0.4)
+        refreshed = False
+        refresh_error = ""
+        updated_text = None
+        updated_buttons = None
+        try:
+            fresh = await asyncio.wait_for(self.client.get_messages(peer, ids=int(msg.id)), timeout=10)
+            if isinstance(fresh, list):
+                fresh = fresh[0] if fresh else None
+            if fresh is not None:
+                updated_text = str(getattr(fresh, "raw_text", None) or getattr(fresh, "message", None) or "")
+                updated_buttons = self._extract_message_buttons(fresh)
+                refreshed = True
+            else:
+                refresh_error = "message not found after click (possibly deleted)"
+        except Exception as exc:
+            refresh_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        lines = [f"<b>Нажата кнопка:</b> «{utils.escape_html(chosen['text'])}» (msg <code>{msg.id}</code>, [{chosen['row']},{chosen['col']}])"]
+        if cb_message:
+            tag = "alert" if cb_alert else "answer"
+            lines.append(f"• {tag}: {utils.escape_html(cb_message[:400])}")
+        if cb_url:
+            lines.append(f"• url: <code>{utils.escape_html(cb_url[:300])}</code>")
+        if refreshed:
+            if updated_text:
+                lines.append(f"• текст: {utils.escape_html(updated_text[:400])}")
+            if updated_buttons:
+                btn_summary = ", ".join(f"[{b['row']},{b['col']}] {b['text']}" for b in updated_buttons[:12])
+                lines.append(f"• кнопки: {utils.escape_html(btn_summary)}")
+        else:
+            lines.append(f"• обновление сообщения недоступно: {utils.escape_html(refresh_error)}")
+
+        return BridgeResult(
+            "\n".join(lines),
+            data={
+                "message_id": int(msg.id),
+                "clicked": {"row": chosen["row"], "col": chosen["col"], "index": chosen["index"], "text": chosen["text"]},
+                "callback_answer": {"message": cb_message, "alert": cb_alert, "url": cb_url},
+                "refreshed": refreshed,
+                "refresh_error": refresh_error,
+                "updated_text": updated_text[:2000] if updated_text is not None else None,
+                "buttons": updated_buttons,
+            },
+            ok=True,
+            effect="write",
+        )
 ''')
     _bundle['gnx.bridge.tg_people'] = (False, r'''
 import contextlib
@@ -30957,6 +31769,7 @@ class TelegramToolsMixin:
         "telegram_message_search": Messages._tg_act_message_search,
         "telegram_reply_batch": Messages._tg_act_reply_batch,
         "telegram_message_react": Messages._tg_act_message_react,
+        "telegram_message_click": Messages._tg_act_message_click,
         "telegram_peer_info": People._tg_act_peer_info,
         "telegram_user_analysis": People._tg_act_user_analysis,
         "telegram_chat_analysis": People._tg_act_chat_analysis,
@@ -31753,7 +32566,42 @@ class CliAgyMixin:
         agy_conv_id = force_conv or None
         agy_tool_trace = []
         tool_steps_map = {}
+        step_out_tokens = {}
+        step_think_tokens = {}
+        stream_first_cache = None
+        stream_latest_ctx = 0
+        stream_latest_cache = 0
+        live_thinking_map = {}
         result_seen = killed_after_result = False
+        if isinstance(getattr(on_chunk, "state", None), dict) and not on_chunk.state.get("input_tokens"):
+            prompt_est = self._estimate_live_tokens(actual_prompt) if hasattr(self, "_estimate_live_tokens") else 0
+            has_persisted_conv = bool(
+                chat_key and not is_sliding and (force_conv or getattr(self, "_agy_conversations", {}).get(chat_key))
+            )
+            prior_known = (
+                self._get_chat_context_tokens(chat_key, provider)
+                if (has_persisted_conv and hasattr(self, "_get_chat_context_tokens"))
+                else 0
+            )
+            prev_est_total = int(on_chunk.state.get("est_input_tokens") or 0)
+            prev_est_meta = on_chunk.state.get("est_usage_meta") if isinstance(on_chunk.state.get("est_usage_meta"), dict) else {}
+            if prior_known > 0:
+                est_total = max(prior_known + prompt_est, prev_est_total)
+                prior_ctx = prior_known
+                fresh_in = max(0, est_total - prior_ctx)
+            else:
+                est_total = max(prompt_est, prev_est_total)
+                prev_prior = int(prev_est_meta.get("prior_context_tokens") or 0)
+                prior_ctx = prev_prior if est_total > prev_prior else 0
+                fresh_in = max(0, est_total - prior_ctx)
+            if est_total > 0:
+                on_chunk.state["est_input_tokens"] = est_total
+                on_chunk.state["est_usage_meta"] = {
+                    "context_tokens": est_total,
+                    "prior_context_tokens": prior_ctx,
+                    "fresh_input_tokens": fresh_in,
+                    "estimated": True,
+                }
 
         async def _write_stdin():
             try:
@@ -31794,17 +32642,65 @@ class CliAgyMixin:
                         agy_conv_id = cid
                         if isinstance(mcp_ctx, dict):
                             mcp_ctx["agy_conv_id"] = cid
-                    usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
-                    if usage:
-                        u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
-                        u_out = int(usage.get("output_tokens") or 0)
-                        last_usage = {
-                            "input_tokens": u_in,
-                            "output_tokens": u_out,
-                            "total_tokens": int(usage.get("total_tokens") or (u_in + u_out)),
-                        }
-
                     st = ev.get("step_update") or {}
+                    usage = ev.get("result", {}).get("usage") or st.get("usage") or ev.get("usage")
+                    if isinstance(usage, dict):
+                        s_idx_u = ev.get("result", {}).get("step_index") if ev.get("result", {}).get("usage") else st.get("step_index")
+                        u_raw_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+                        u_cache = int(usage.get("cache_read_tokens") or usage.get("cached_input_tokens") or 0)
+                        u_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+                        u_think = int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0)
+                        u_ctx = u_raw_in + u_cache
+                        if stream_first_cache is None and (u_raw_in or u_cache):
+                            stream_first_cache = u_cache
+                        if u_ctx > 0:
+                            stream_latest_ctx = u_ctx
+                            stream_latest_cache = u_cache
+                        if s_idx_u is not None and not ev.get("result", {}).get("usage"):
+                            step_out_tokens[s_idx_u] = max(step_out_tokens.get(s_idx_u, 0), u_out)
+                            step_think_tokens[s_idx_u] = max(step_think_tokens.get(s_idx_u, 0), u_think)
+                            agg_out = sum(step_out_tokens.values())
+                            agg_think = sum(step_think_tokens.values())
+                        else:
+                            agg_out = max(sum(step_out_tokens.values()), u_out)
+                            agg_think = max(sum(step_think_tokens.values()), u_think)
+                        prior_ctx = min(stream_latest_ctx, int(stream_first_cache or 0))
+                        fresh_in = max(0, stream_latest_ctx - prior_ctx)
+                        last_usage = {
+                            "input_tokens": stream_latest_ctx,
+                            "output_tokens": agg_out,
+                            "cached_tokens": stream_latest_cache,
+                            "context_tokens": stream_latest_ctx,
+                            "prior_context_tokens": prior_ctx,
+                            "fresh_input_tokens": fresh_in,
+                            "reasoning_tokens": agg_think,
+                            "total_tokens": stream_latest_ctx + agg_out,
+                        }
+                        if isinstance(getattr(on_chunk, "state", None), dict):
+                            on_chunk.state["input_tokens"] = stream_latest_ctx
+                            on_chunk.state["output_tokens"] = agg_out
+                            on_chunk.state["usage_meta"] = dict(last_usage)
+
+                    if isinstance(st, dict) and (st.get("thinking_delta") or st.get("step_type") in {"thought", "thinking"}):
+                        th_idx = st.get("step_index", 0)
+                        th_delta = str(st.get("thinking_delta") or st.get("text_delta") or "")
+                        if th_delta:
+                            cur_total = sum(len(v) for v in live_thinking_map.values())
+                            if th_idx in live_thinking_map or len(live_thinking_map) < 32:
+                                room = max(0, 60000 - cur_total)
+                                if room > 0:
+                                    live_thinking_map[th_idx] = live_thinking_map.get(th_idx, "") + th_delta[:room]
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        th_steps = [
+                                            {"step": i, "title": "размышление", "text": txt}
+                                            for i, (_k, txt) in enumerate(sorted(live_thinking_map.items()), 1)
+                                        ]
+                                        on_chunk.state["thinking_steps"] = self._sanitize_full_thinking_steps(th_steps)
+                                        _runner = on_chunk.state.get("_runner")
+                                        if callable(_runner):
+                                            with contextlib.suppress(Exception):
+                                                await _runner()
+
                     if isinstance(st, dict) and st.get("step_type") == "tool":
                         s_idx = st.get("step_index", len(agy_tool_trace) + 1)
                         s_name = st.get("tool_name") or st.get("tool_info", {}).get("name") or "tool"
@@ -31824,11 +32720,22 @@ class CliAgyMixin:
                             if real_name:
                                 s_name = str(real_name).strip()
 
+                        def _pick_preview_value(mapping: dict) -> str:
+                            for v in mapping.values():
+                                if isinstance(v, str) and v.strip():
+                                    return v
+                            for v in mapping.values():
+                                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                    return str(v)
+                            return ""
+
                         preview = ""
                         if s_name.startswith("telegram_") or t_params.get("ServerName") == "telegram-bridge" or raw_args:
                             mcp_args = raw_args if raw_args else t_params
                             if "summary" in mcp_args and mcp_args["summary"]:
                                 preview = str(mcp_args["summary"])
+                            elif "question" in mcp_args and mcp_args["question"]:
+                                preview = str(mcp_args["question"])
                             elif "text" in mcp_args and mcp_args["text"]:
                                 tgt = f"[{mcp_args['target']}] " if mcp_args.get("target") else ""
                                 preview = f"{tgt}{mcp_args['text']}"
@@ -31849,10 +32756,7 @@ class CliAgyMixin:
                             elif "name" in mcp_args and mcp_args["name"]:
                                 preview = f"name: {mcp_args['name']}"
                             else:
-                                for v in mcp_args.values():
-                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
-                                        preview = str(v)
-                                        break
+                                preview = _pick_preview_value(mcp_args)
 
                         if not preview:
                             if "CommandLine" in t_params:
@@ -31870,10 +32774,7 @@ class CliAgyMixin:
                             elif "Url" in t_params:
                                 preview = str(t_params["Url"])
                             elif t_params:
-                                for v in t_params.values():
-                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
-                                        preview = str(v)
-                                        break
+                                preview = _pick_preview_value(t_params)
 
                         if preview:
                             preview = _scrub_secrets(_agy_plain(preview).strip())[:120]
@@ -31938,24 +32839,16 @@ class CliAgyMixin:
                                 agy_tool_trace.append(item)
                             await _sync_trace()
 
-                    _agy_u = ev.get("usage") if isinstance(ev.get("usage"), dict) else (
-                        (ev.get("step_update") or {}).get("usage") if isinstance((ev.get("step_update") or {}).get("usage"), dict) else None
-                    )
-                    if _agy_u and isinstance(getattr(on_chunk, "state", None), dict):
-                        _ui = int(_agy_u.get("input_tokens") or _agy_u.get("prompt_tokens") or 0)
-                        _uo = int(_agy_u.get("output_tokens") or _agy_u.get("completion_tokens") or 0)
-                        if _ui:
-                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), _ui)
-                        if _uo:
-                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), _uo)
                     delta = ""
                     if ev.get("event") == "step_update":
-                        delta = ev.get("step_update", {}).get("text_delta") or ""
+                        if not (isinstance(st, dict) and st.get("step_type") in {"thought", "thinking"}):
+                            delta = (st.get("text_delta") if isinstance(st, dict) else None) or ""
                     elif ev.get("event") == "result" or ev.get("type") == "result":
                         result_seen = True
                         resp = ev.get("result", {}).get("response") or ev.get("response")
                         if resp:
-                            result_text = resp
+                            if not result_text or len(resp) >= len(result_text) or not result_text.startswith(resp):
+                                result_text = resp
                         elif ev.get("result", {}).get("status") == "ERROR":
                             res_err = str(ev.get("result", {}).get("error") or "")
                             agy_error_text = res_err or agy_error_text
@@ -32040,8 +32933,28 @@ class CliAgyMixin:
             trace_sink.extend(agy_tool_trace)
 
         target_cid = agy_conv_id or (self._agy_conversations.get(chat_key) if hasattr(self, "_agy_conversations") and chat_key else None)
-        agy_usage = self._extract_agy_tokens(target_cid)
+        turn_data = await asyncio.to_thread(self._extract_agy_turn_data, target_cid, home_dir=attempt_env.get("HOME"))
+        tr_resp = str(turn_data.get("response_text") or "").strip()
+        rt_clean = str(result_text or "").strip()
+        if tr_resp and rt_clean and len(tr_resp) > len(rt_clean) and tr_resp.startswith(rt_clean):
+            logger.info(
+                "agy: recovered %d trailing char(s) clipped by stream-json from transcript",
+                len(tr_resp) - len(rt_clean),
+            )
+            result_text = tr_resp
+        agy_usage = turn_data.get("usage") or {}
+        agy_thinking = turn_data.get("thinking_steps") or []
+        if agy_thinking and isinstance(getattr(on_chunk, "state", None), dict):
+            on_chunk.state["thinking_steps"] = agy_thinking
+        elif live_thinking_map and isinstance(getattr(on_chunk, "state", None), dict):
+            th_steps = [
+                {"step": i, "title": "размышление", "text": txt}
+                for i, (_k, txt) in enumerate(sorted(live_thinking_map.items()), 1)
+            ]
+            on_chunk.state["thinking_steps"] = self._sanitize_full_thinking_steps(th_steps)
         if agy_usage and (agy_usage.get("input_tokens") or agy_usage.get("output_tokens")):
+            if last_usage and not agy_usage.get("reasoning_tokens") and last_usage.get("reasoning_tokens"):
+                agy_usage["reasoning_tokens"] = last_usage["reasoning_tokens"]
             last_usage = agy_usage
         elif not last_usage:
             in_est = max(1, len(actual_prompt) // 4)
@@ -32049,15 +32962,16 @@ class CliAgyMixin:
             last_usage = {
                 "input_tokens": in_est,
                 "output_tokens": out_est,
+                "cached_tokens": 0,
+                "context_tokens": in_est,
+                "prior_context_tokens": 0,
+                "fresh_input_tokens": in_est,
+                "reasoning_tokens": 0,
                 "total_tokens": in_est + out_est,
             }
 
         if result_text:
-            self._remember_provider_usage(provider, model_name or target_model, {
-                "input_tokens": last_usage.get("input_tokens", 0),
-                "output_tokens": last_usage.get("output_tokens", 0),
-                "total_tokens": last_usage.get("total_tokens", 0) or (last_usage.get("input_tokens", 0) + last_usage.get("output_tokens", 0)),
-            })
+            self._remember_provider_usage(provider, model_name or target_model, last_usage)
 
         returncode = proc.returncode
         if result_seen and not agy_error_text:
@@ -32080,7 +32994,7 @@ import asyncio
 import contextlib
 from heroku.inline.types import InlineCall
 from gnx import paths as gnx_paths
-from ..base import _reported
+from ..base import _reported, communicate_or_kill
 
 
 class CliAuthMixin:
@@ -32137,15 +33051,7 @@ class CliAuthMixin:
 
     @staticmethod
     async def _communicate_or_kill(proc, timeout: float):
-        try:
-            return await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except BaseException:
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-            raise
+        return await communicate_or_kill(proc, timeout)
 
     def _get_cli_binary(self, provider: str) -> str:
         spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})
@@ -32579,9 +33485,19 @@ import asyncio
 import json
 import contextlib
 from typing import Optional
-from gnx import paths as gnx_paths
+from gnx import paths as gnx_paths, timezone_utils as gnx_tz
+from gnx.cli.codex_app_server import (
+    _extract_reasoning_text,
+    _item_duration_s,
+    _item_is_error,
+    _safe_image_label,
+    _split_reasoning_title,
+    run_app_server,
+)
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, _owned_pgid
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import (ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _kill_process_tree, _scrub_secrets,
+from gnx.providers.http_clients import safe_nonneg_int
+from ..base import (ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _THINKING_SINK, _kill_process_tree, _scrub_secrets,
                     logger)
 
 
@@ -32795,15 +33711,22 @@ class CliClaudeCodexMixin:
             access_note = self._cli_access_note("claude_code", yolo, workdir)
             sys_text = (sys_text + "\n\n" + access_note).strip() if sys_text else access_note
             if mcp_json:
-                sys_text = (
-                    (sys_text + "\n\n") if sys_text else ""
-                ) + (
-                    "Инструменты Telegram доступны тебе нативно как MCP-инструменты сервера telegram-bridge "
-                    "(mcp__telegram-bridge__telegram_send, ..._telegram_chat_interact и др.) - вызывай их напрямую. "
-                    "JSON-действия моста в тексте ответа тоже поддерживаются, но нативный вызов предпочтительнее. "
-                    "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
-                    "Вопрос владельцу - только через mcp__telegram-bridge__telegram_ask_user. " + ASK_BY_BUTTONS_RU
-                )
+                if self._is_heroku_eval_only_mode():
+                    mcp_note = (
+                        "Включён автономный режим Heroku Eval (полный Telegram-мост отключён). "
+                        "Доступен mcp__telegram-bridge__telegram_eval (client, message, reply, chat_id, target, answer, resolve_peer, functions, types), "
+                        "а также mcp__telegram-bridge__telegram_ask_user и mcp__telegram-bridge__telegram_rich_attach. "
+                        "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
+                    )
+                else:
+                    mcp_note = (
+                        "Инструменты Telegram доступны тебе нативно как MCP-инструменты сервера telegram-bridge "
+                        "(mcp__telegram-bridge__telegram_send, ..._telegram_chat_interact, ..._telegram_message_click и др.) - вызывай их напрямую. "
+                        "JSON-действия моста в тексте ответа тоже поддерживаются, но нативный вызов предпочтительнее. "
+                        "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
+                        "Вопрос владельцу - только через mcp__telegram-bridge__telegram_ask_user. "
+                    )
+                sys_text = ((sys_text + "\n\n") if sys_text else "") + mcp_note + ASK_BY_BUTTONS_RU
             if sys_text:
                 cmd.extend(["--append-system-prompt", sys_text])
         else:
@@ -32811,15 +33734,21 @@ class CliClaudeCodexMixin:
             if target_model:
                 cmd.extend(["-m", target_model])
             codex_eff = str(self.config.get("codex_reasoning_effort") or "default").strip().lower()
-            if codex_eff in {"minimal", "low", "medium", "high", "xhigh"}:
+            if codex_eff in {"minimal", "low", "medium", "high", "xhigh", "max"}:
                 cmd.extend(["-c", f'model_reasoning_effort="{codex_eff}"'])
+            else:
+                codex_eff = None
             if yolo:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             else:
                 cmd.append("--approve-for-me")
+            if self.config.get("thinking_preview", True):
+                cmd.extend(["-c", 'model_reasoning_summary="detailed"'])
             cmd.append("-")
+            images = []
             for fp in (file_paths or ()):
                 if str(fp).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+                    images.append(str(fp))
                     cmd.extend(["-i", str(fp)])
 
         auth_kind = self._cli_pool_auth_kind(provider)
@@ -32840,6 +33769,30 @@ class CliClaudeCodexMixin:
         last_pool_err = ""
         matched_k = self._match_session_key(chat_id)
         sess_obj = self._request_sessions.get(matched_k) if matched_k else None
+        _live_th_placeholder = "Модель размышляет…"
+        _raw_prior = (
+            list(on_chunk.state.get("thinking_steps") or [])
+            if isinstance(getattr(on_chunk, "state", None), dict)
+            else []
+        )
+        if not _raw_prior:
+            _cur_sink = _THINKING_SINK.get()
+            if isinstance(_cur_sink, list):
+                _raw_prior = list(_cur_sink)
+        prior_thinking = [
+            dict(s) for s in _raw_prior
+            if isinstance(s, dict) and str(s.get("text") or "").strip() not in {"", _live_th_placeholder}
+        ]
+
+        def _combine_with_prior(steps: list) -> list:
+            merged = []
+            for item in (*prior_thinking, *steps):
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                entry["step"] = len(merged) + 1
+                merged.append(entry)
+            return self._sanitize_full_thinking_steps(merged)
 
         for attempt_idx in range(max_attempts):
             pool_acc = (
@@ -32857,33 +33810,77 @@ class CliClaudeCodexMixin:
             if pool_acc:
                 tried_ids.add(pool_acc.id)
 
-            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, attempt_env, provider, workdir, chat_id, file_paths,
-                                                                *self._cli_orch_roots())
-            proc = await asyncio.create_subprocess_exec(
-                *run_cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=run_env,
-                cwd=run_dir,
-                start_new_session=True,
-                limit=CLI_LINE_LIMIT,
-            )
-            if matched_k and matched_k in self._request_sessions:
-                self._request_sessions[matched_k]["proc"] = proc
+            async def _spawn(command, *, server=False):
+                env = gnx_tz.cli_env(dict(attempt_env))
+                run_cmd, run_env, run_dir = await self._cli_isolate(
+                    command, env, provider, workdir, chat_id, file_paths, *self._cli_orch_roots(),
+                )
+                child = await asyncio.create_subprocess_exec(
+                    *run_cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL if server else asyncio.subprocess.PIPE,
+                    env=gnx_tz.cli_env(run_env),
+                    cwd=run_dir,
+                    limit=CLI_LINE_LIMIT,
+                    **SUBPROCESS_GROUP_KWARGS,
+                )
+                if sess_obj is not None:
+                    sess_obj["proc"] = child
+                return child, run_dir, _owned_pgid(child.pid)
 
             streamed_text = ""
             assistant_text = ""
             final_result_text = ""
             codex_items: dict = {}
             codex_order: list = []
+            exec_used_tools = False
             stdout_plain = []
             stderr_lines = []
             err_from_events = ""
             last_usage = None
             rate_info_holder: dict = {}
             claude_tool_items: dict = {}
+            claude_first_cache = None
+            claude_latest_ctx = 0
+            claude_latest_cache = 0
+            claude_out_sum = 0
+            claude_cur_msg_out = 0
+            thinking_items: list = []
+            reasoning_idx_by_id: dict = {}
+            live_thinking_buf = ""
             t_start = time.time()
+            if isinstance(getattr(on_chunk, "state", None), dict):
+                if prior_thinking:
+                    on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                else:
+                    on_chunk.state.pop("thinking_steps", None)
+            _init_sink = _THINKING_SINK.get()
+            if isinstance(_init_sink, list):
+                _init_sink[:] = [dict(s) for s in prior_thinking]
+
+            def _push_thinking_state():
+                if not thinking_items and not live_thinking_buf.strip():
+                    return
+                raw_steps = list(thinking_items)
+                if live_thinking_buf.strip():
+                    raw_steps.append({"step": len(raw_steps) + 1, "title": "анализ", "text": live_thinking_buf.strip()})
+                sanitized = _combine_with_prior(raw_steps)
+                if isinstance(getattr(on_chunk, "state", None), dict):
+                    on_chunk.state["thinking_steps"] = sanitized
+                t_sink = _THINKING_SINK.get()
+                if isinstance(t_sink, list):
+                    t_sink[:] = list(sanitized)
+
+            async def _notify_thinking_runner():
+                if isinstance(getattr(on_chunk, "state", None), dict):
+                    _runner = on_chunk.state.get("_runner")
+                    if callable(_runner):
+                        with contextlib.suppress(Exception):
+                            await _runner()
+
+            codex_tool_items: dict = {}
+            show_cmds = bool(self.config.get("show_agent_commands", False))
 
             async def _write_stdin():
                 try:
@@ -32894,10 +33891,10 @@ class CliClaudeCodexMixin:
                 finally:
                     with contextlib.suppress(Exception):
                         proc.stdin.close()
-                        await proc.stdin.wait_closed()
 
             async def _read_stdout():
-                nonlocal streamed_text, assistant_text, final_result_text, err_from_events, last_usage
+                nonlocal streamed_text, assistant_text, final_result_text, err_from_events, last_usage, exec_used_tools
+                nonlocal claude_first_cache, claude_latest_ctx, claude_latest_cache, claude_out_sum, claude_cur_msg_out, live_thinking_buf
                 while True:
                     line = await proc.stdout.readline()
                     if not line:
@@ -32928,27 +33925,55 @@ class CliClaudeCodexMixin:
                         if ev_type == "stream_event":
                             inner = ev.get("event") or {}
                             if inner.get("type") == "message_start":
+                                if claude_cur_msg_out:
+                                    claude_out_sum += claude_cur_msg_out
+                                    claude_cur_msg_out = 0
                                 mu = (inner.get("message") or {}).get("usage")
-                                if isinstance(mu, dict) and isinstance(getattr(on_chunk, "state", None), dict):
-                                    u_in = (
-                                        int(mu.get("input_tokens") or 0)
-                                        + int(mu.get("cache_read_input_tokens") or 0)
-                                        + int(mu.get("cache_creation_input_tokens") or 0)
-                                    )
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                if isinstance(mu, dict):
+                                    m_in = int(mu.get("input_tokens") or 0)
+                                    m_cr = int(mu.get("cache_read_input_tokens") or 0)
+                                    m_cc = int(mu.get("cache_creation_input_tokens") or 0)
+                                    u_in = m_in + m_cr + m_cc
+                                    if claude_first_cache is None and u_in > 0:
+                                        claude_first_cache = m_cr
+                                    if u_in > 0:
+                                        claude_latest_ctx = u_in
+                                        claude_latest_cache = m_cr
+                                    if isinstance(getattr(on_chunk, "state", None), dict) and u_in:
+                                        prior_ctx = min(claude_latest_ctx, int(claude_first_cache or 0))
+                                        on_chunk.state["input_tokens"] = claude_latest_ctx
+                                        on_chunk.state["usage_meta"] = {
+                                            "input_tokens": claude_latest_ctx,
+                                            "output_tokens": claude_out_sum,
+                                            "cached_tokens": claude_latest_cache,
+                                            "context_tokens": claude_latest_ctx,
+                                            "prior_context_tokens": prior_ctx,
+                                            "fresh_input_tokens": max(0, claude_latest_ctx - prior_ctx),
+                                            "total_tokens": claude_latest_ctx + claude_out_sum,
+                                        }
                                 if streamed_text and not streamed_text.endswith("\n\n"):
                                     streamed_text = streamed_text.rstrip() + "\n\n"
                             elif inner.get("type") == "message_delta":
                                 du = inner.get("usage")
-                                if isinstance(du, dict) and isinstance(getattr(on_chunk, "state", None), dict) and du.get("output_tokens"):
-                                    on_chunk.state["output_tokens"] = max(
-                                        int(on_chunk.state.get("output_tokens") or 0),
-                                        int(du.get("output_tokens") or 0),
-                                    )
+                                if isinstance(du, dict) and du.get("output_tokens"):
+                                    claude_cur_msg_out = max(claude_cur_msg_out, int(du.get("output_tokens") or 0))
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        agg_out = claude_out_sum + claude_cur_msg_out
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), agg_out)
                             if inner.get("type") == "content_block_delta":
                                 delta = inner.get("delta") or {}
-                                if delta.get("type") == "text_delta" and delta.get("text"):
+                                if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                                    used_th = sum(len(str(x.get("text") or "")) for x in thinking_items) + len(live_thinking_buf)
+                                    room_th = max(0, 60000 - used_th)
+                                    if room_th > 0 and len(thinking_items) < 32:
+                                        live_thinking_buf += str(delta["thinking"])[:room_th]
+                                        _push_thinking_state()
+                                        await _notify_thinking_runner()
+                                elif delta.get("type") == "text_delta" and delta.get("text"):
+                                    if live_thinking_buf.strip():
+                                        thinking_items.append({"step": len(thinking_items) + 1, "title": "анализ", "text": live_thinking_buf.strip()})
+                                        live_thinking_buf = ""
+                                        _push_thinking_state()
                                     streamed_text += str(delta["text"])
                                     if on_chunk:
                                         with contextlib.suppress(Exception):
@@ -32956,6 +33981,14 @@ class CliClaudeCodexMixin:
                         elif ev_type == "assistant":
                             msg_obj = ev.get("message") or {}
                             blocks = msg_obj.get("content") or []
+                            for b in blocks:
+                                if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking"):
+                                    t_txt = str(b["thinking"]).strip()
+                                    if t_txt and not any(x.get("text") == t_txt for x in thinking_items):
+                                        thinking_items.append({"step": len(thinking_items) + 1, "title": "анализ", "text": t_txt})
+                                        live_thinking_buf = ""
+                                        _push_thinking_state()
+                                        await _notify_thinking_runner()
                             txt_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
                             if txt_parts:
                                 assistant_text = "\n".join(txt_parts)
@@ -32964,33 +33997,154 @@ class CliClaudeCodexMixin:
                                         await on_chunk(assistant_text, time.time() - t_start)
                             u = msg_obj.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                                m_in = int(u.get("input_tokens") or 0)
+                                m_cr = int(u.get("cache_read_input_tokens") or 0)
+                                m_cc = int(u.get("cache_creation_input_tokens") or 0)
+                                u_in = m_in + m_cr + m_cc
                                 u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if claude_first_cache is None and u_in > 0:
+                                    claude_first_cache = m_cr
+                                if u_in > 0:
+                                    claude_latest_ctx = u_in
+                                    claude_latest_cache = m_cr
+                                claude_cur_msg_out = max(claude_cur_msg_out, u_out)
+                                agg_out = claude_out_sum + claude_cur_msg_out
+                                prior_ctx = min(claude_latest_ctx, int(claude_first_cache or 0))
+                                last_usage = {
+                                    "input_tokens": claude_latest_ctx,
+                                    "output_tokens": agg_out,
+                                    "cached_tokens": claude_latest_cache,
+                                    "context_tokens": claude_latest_ctx,
+                                    "prior_context_tokens": prior_ctx,
+                                    "fresh_input_tokens": max(0, claude_latest_ctx - prior_ctx),
+                                    "total_tokens": claude_latest_ctx + agg_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = claude_latest_ctx
+                                    on_chunk.state["output_tokens"] = agg_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
                         elif ev_type == "result":
                             u = ev.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                                m_in = int(u.get("input_tokens") or 0)
+                                m_cr = int(u.get("cache_read_input_tokens") or 0)
+                                m_cc = int(u.get("cache_creation_input_tokens") or 0)
+                                raw_in = m_in + m_cr + m_cc
                                 u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                eff_ctx = claude_latest_ctx if claude_latest_ctx > 0 else raw_in
+                                eff_cache = claude_latest_cache if claude_latest_ctx > 0 else m_cr
+                                eff_prior = min(eff_ctx, int(claude_first_cache if claude_first_cache is not None else m_cr))
+                                eff_out = max(claude_out_sum + claude_cur_msg_out, u_out)
+                                last_usage = {
+                                    "input_tokens": eff_ctx,
+                                    "output_tokens": eff_out,
+                                    "cached_tokens": eff_cache,
+                                    "context_tokens": eff_ctx,
+                                    "prior_context_tokens": eff_prior,
+                                    "fresh_input_tokens": max(0, eff_ctx - eff_prior),
+                                    "total_tokens": eff_ctx + eff_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = eff_ctx
+                                    on_chunk.state["output_tokens"] = eff_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
                             if ev.get("is_error"):
                                 err_from_events = str(ev.get("result") or ev.get("error") or err_from_events)
                             elif ev.get("result"):
                                 final_result_text = str(ev.get("result"))
                     else:
-                        if ev_type in {"item.updated", "item.completed"}:
+                        if ev_type in {"item.started", "item.updated", "item.completed"}:
                             item = ev.get("item") or {}
-                            if isinstance(item, dict) and item.get("type") in {"agent_message", "message"}:
+                            item_type = item.get("type") if isinstance(item, dict) else ""
+                            if item_type and item_type not in {"agent_message", "message", "reasoning", "todo_list"}:
+                                exec_used_tools = True
+                                if trace_sink is not None and item_type in {
+                                    "command_execution", "mcp_tool_call", "web_search",
+                                    "file_change", "tool_call",
+                                }:
+                                    tk = str(item.get("id") or f"cx_{len(codex_tool_items)}")
+                                    prev_raw = ""
+                                    action_raw = str(item.get("tool") or item.get("name") or item_type)
+                                    if item_type == "command_execution" and show_cmds:
+                                        prev_raw = str(item.get("command") or "")
+                                    elif item_type == "web_search":
+                                        prev_raw = str(item.get("query") or "")
+                                    elif item_type == "file_change":
+                                        c_names = []
+                                        for ch in (item.get("changes") or ()):
+                                            pv = ch.get("path") if isinstance(ch, dict) else (ch if isinstance(ch, str) else "")
+                                            bn = os.path.basename(str(pv or "").strip())
+                                            if bn and bn not in c_names:
+                                                c_names.append(bn)
+                                            if len(c_names) >= 3:
+                                                break
+                                        prev_raw = ", ".join(c_names)
+                                    elif item_type == "tool_call":
+                                        args_obj = item.get("arguments")
+                                        if isinstance(args_obj, dict):
+                                            if args_obj.get("path"):
+                                                prev_raw = _safe_image_label(args_obj["path"])
+                                            else:
+                                                for k in ("query", "question", "file"):
+                                                    if isinstance(args_obj.get(k), str) and args_obj[k].strip():
+                                                        prev_raw = args_obj[k].strip()
+                                                        break
+                                    if tk not in codex_tool_items:
+                                        tool_num = sum(
+                                            1 for e in trace_sink
+                                            if isinstance(e, dict) and e.get("cycle") not in {"cli", "attachment"}
+                                        ) + 1
+                                        entry = {
+                                            "cycle": f"tool #{tool_num}",
+                                            "action": _scrub_secrets(action_raw)[:80],
+                                            "preview": _scrub_secrets(prev_raw)[:160],
+                                            "status": "running",
+                                        }
+                                        codex_tool_items[tk] = entry
+                                        trace_sink.append(entry)
+                                    elif not codex_tool_items[tk].get("preview") and prev_raw:
+                                        codex_tool_items[tk]["preview"] = _scrub_secrets(prev_raw)[:160]
+                                    if ev_type == "item.completed":
+                                        failed = _item_is_error(item)
+                                        codex_tool_items[tk]["status"] = "error" if failed else "success"
+                                        dur = _item_duration_s(item)
+                                        if dur is not None and not codex_tool_items[tk].get("preview"):
+                                            codex_tool_items[tk]["elapsed"] = f"{dur}s"
+                                    if on_step:
+                                        with contextlib.suppress(Exception):
+                                            await on_step(list(trace_sink))
+                            if isinstance(item, dict) and item_type == "reasoning":
+                                r_txt = _extract_reasoning_text(item)
+                                if r_txt:
+                                    scrubbed_r = _scrub_secrets(r_txt)
+                                    title, body = _split_reasoning_title(scrubbed_r)
+                                    if ev_type == "item.completed":
+                                        rid = str(item.get("id") or "")
+                                        if rid and rid in reasoning_idx_by_id:
+                                            idx_existing = reasoning_idx_by_id[rid]
+                                            thinking_items[idx_existing] = {
+                                                "step": idx_existing + 1,
+                                                "title": title,
+                                                "text": body,
+                                            }
+                                        else:
+                                            if rid:
+                                                reasoning_idx_by_id[rid] = len(thinking_items)
+                                            thinking_items.append({
+                                                "step": len(thinking_items) + 1,
+                                                "title": title,
+                                                "text": body,
+                                            })
+                                        live_thinking_buf = ""
+                                    else:
+                                        live_thinking_buf = scrubbed_r
+                                    _push_thinking_state()
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        _runner = on_chunk.state.get("_runner")
+                                        if callable(_runner):
+                                            with contextlib.suppress(Exception):
+                                                await _runner()
+                            if isinstance(item, dict) and item_type in {"agent_message", "message"}:
                                 item_id = str(item.get("id") or f"_anon_{len(codex_order)}")
                                 txt = str(item.get("text") or "").strip()
                                 if not txt and isinstance(item.get("content"), list):
@@ -33008,14 +34162,35 @@ class CliClaudeCodexMixin:
                         elif ev_type == "turn.completed":
                             u = ev.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0)
-                                u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                u_in = safe_nonneg_int(u.get("input_tokens"))
+                                u_cached = safe_nonneg_int(u.get("cached_input_tokens"))
+                                u_out = safe_nonneg_int(u.get("output_tokens"))
+                                u_think = safe_nonneg_int(u.get("reasoning_output_tokens") or u.get("reasoning_tokens"))
+                                prior_ctx = min(u_in, u_cached)
+                                last_usage = {
+                                    "input_tokens": u_in,
+                                    "output_tokens": u_out,
+                                    "cached_tokens": u_cached,
+                                    "context_tokens": u_in,
+                                    "prior_context_tokens": prior_ctx,
+                                    "fresh_input_tokens": max(0, u_in - prior_ctx),
+                                    "reasoning_tokens": u_think,
+                                    "total_tokens": u_in + u_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = u_in
+                                    on_chunk.state["output_tokens"] = u_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
+                                if u_think > 0 and not thinking_items and not live_thinking_buf.strip():
+                                    thinking_items.append({
+                                        "step": 1,
+                                        "title": "скрыто сервером",
+                                        "text": (
+                                            f"Модель размышляла ({u_think} ток.) - сервер OpenAI "
+                                            "не передал текст summary для этой модели."
+                                        ),
+                                    })
+                                    _push_thinking_state()
                         elif ev_type in {"error", "turn.failed"}:
                             err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                             err_msg = str(ev.get("message") or err_obj.get("message") or "").strip()
@@ -33031,40 +34206,75 @@ class CliClaudeCodexMixin:
                     if t:
                         stderr_lines.append(t)
 
+            cancel_event = sess_obj.get("cancel_event") if sess_obj else None
+
+            async def _attempt():
+                nonlocal proc
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError
+                if sub_prov == "codex":
+                    proc, cwd, server_pgid = await _spawn([cli, "app-server", "--listen", "stdio://"], server=True)
+                    turn = await run_app_server(
+                        proc, pgid=server_pgid, timeout=cli_timeout, cwd=cwd, prompt=actual_prompt, images=images,
+                        model=target_model, effort=codex_eff, yolo=yolo, on_chunk=on_chunk, trace_sink=trace_sink,
+                        on_step=on_step, show_commands=show_cmds,
+                        request_summary=bool(self.config.get("thinking_preview", True)),
+                        prior_thinking=prior_thinking,
+                    )
+                    if turn is not None:
+                        if turn.thinking_steps:
+                            sanitized_th = _combine_with_prior(turn.thinking_steps)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                on_chunk.state["thinking_steps"] = sanitized_th
+                            t_sink = _THINKING_SINK.get()
+                            if isinstance(t_sink, list):
+                                t_sink[:] = list(sanitized_th)
+                        return turn
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError
+                proc, _, exec_pgid = await _spawn(cmd)
+                try:
+                    await asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr(), proc.wait())
+                except BaseException:
+                    _kill_process_tree(proc, pgid=exec_pgid)
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    raise
+
+            proc = None
+            attempt = asyncio.create_task(_attempt())
             cancel_task = None
-            if sess_obj and sess_obj.get("cancel_event"):
+            if cancel_event:
                 async def _watch_cancel():
-                    ev = sess_obj.get("cancel_event")
-                    if ev:
-                        await ev.wait()
-                        _kill_process_tree(proc)
+                    await cancel_event.wait()
+                    attempt.cancel()
                 cancel_task = asyncio.create_task(_watch_cancel())
 
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr(), proc.wait()),
-                    timeout=cli_timeout,
-                )
+                turn = await asyncio.wait_for(attempt, timeout=cli_timeout)
             except asyncio.TimeoutError:
                 raise asyncio.TimeoutError(f"{provider} CLI timeout ({cli_timeout}s)")
             finally:
-                if cancel_task and not cancel_task.done():
+                if cancel_task:
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
-                if proc and proc.returncode is None:
-                    _kill_process_tree(proc)
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                if sess_obj and sess_obj.get("proc") is proc:
+                    sess_obj.pop("proc", None)
 
-            if sess_obj and sess_obj.get("cancel_event") and sess_obj["cancel_event"].is_set():
+            if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Request cancelled by user (.gstop)")
 
-            codex_text = "\n\n".join(codex_items[k] for k in codex_order if codex_items.get(k))
-            result_text = (final_result_text or streamed_text or assistant_text or codex_text or "\n".join(stdout_plain)).strip()
-            err_report = err_from_events or "\n".join(stderr_lines).strip()
+            if turn is not None:
+                result_text, last_usage, err_report = turn.text.strip(), turn.usage, turn.error
+                exit_code = 1 if err_report else 0
+            else:
+                codex_text = "\n\n".join(codex_items[k] for k in codex_order if codex_items.get(k))
+                result_text = (final_result_text or streamed_text or assistant_text or codex_text or "\n".join(stdout_plain)).strip()
+                err_report = err_from_events or "\n".join(stderr_lines).strip()
+                exit_code = proc.returncode
 
-            if result_text and proc.returncode == 0:
+            if result_text and exit_code == 0:
                 if pool and pool_acc:
                     pool.mark_success(sub_prov, pool_acc.id)
                 if not last_usage:
@@ -33074,8 +34284,8 @@ class CliClaudeCodexMixin:
                 self._remember_provider_usage(provider, target_model, last_usage)
                 return _scrub_secrets(result_text)
 
-            combined_err = (err_report or result_text or f"exit={proc.returncode}").strip()
-            had_tools = bool(trace_sink and self._has_executed_tools(trace_sink))
+            combined_err = (err_report or result_text or f"exit={exit_code}").strip()
+            had_tools = bool(exec_used_tools or (turn and turn.used_tools) or (trace_sink and self._has_executed_tools(trace_sink)))
             limit_reset_ts = 0.0
             if sub_prov == "claude" and gnx_cli_subs_pool and rate_info_holder.get("info"):
                 with contextlib.suppress(Exception):
@@ -33090,9 +34300,621 @@ class CliClaudeCodexMixin:
                 if attempt_idx + 1 < max_attempts:
                     continue
 
-            raise RuntimeError(f"{provider} exit {proc.returncode}: {_scrub_secrets(combined_err)[:500]}")
+            raise RuntimeError(f"{provider} exit {exit_code}: {_scrub_secrets(combined_err)[:500]}")
 
         raise RuntimeError(f"{provider}: {last_pool_err[:300] or 'all accounts failed'}")
+''')
+    _bundle['gnx.cli.codex_app_server'] = (False, r'''
+import asyncio
+import contextlib
+import json
+import os
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+from gnx.base import _scrub_secrets
+from gnx.proc_utils import _owned_pgid, kill_process_tree
+from gnx.providers.http_clients import safe_nonneg_int
+
+_INITIALIZE_TIMEOUT = 10
+_MAX_PENDING_BYTES = 8 * 1024 * 1024
+_RAW_REASONING_CAP = 240000
+_PARTIAL_CRED_URL_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@:]+:[^\s@]*)$")
+_REASONING_TITLE_RE = re.compile(r"^\*\*([^\n*]{1,80})\*\*\s*\n?(.*)$", re.S)
+_SAFE_TOOL_PREVIEW_KEYS = ("question", "query", "file")
+_FAILED_STATUSES = frozenset({"failed", "declined", "interrupted"})
+_RELEVANT_TURN_METHODS = frozenset({
+    "turn/completed",
+    "error",
+    "thread/tokenUsage/updated",
+    "item/agentMessage/delta",
+    "item/reasoning/summaryPartAdded",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/started",
+    "item/completed",
+})
+_TOOLS = {
+    "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
+    "collabAgentToolCall", "webSearch", "imageView", "imageGeneration",
+}
+
+
+@dataclass
+class TurnResult:
+    text: str = ""
+    usage: dict | None = None
+    error: str = ""
+    used_tools: bool = False
+    thinking_steps: list | None = None
+
+
+class _ProtocolError(Exception):
+    pass
+
+
+def _redact(text):
+    return _scrub_secrets(re.sub(r"(://)[^/\s@]+@", r"\1***@", text))
+
+
+def _redact_stream(text):
+    return _PARTIAL_CRED_URL_RE.sub(r"\1***", _redact(text))
+
+
+def _error_message(error):
+    if not isinstance(error, dict):
+        raise _ProtocolError("Invalid Codex error response")
+    details = error.get("data")
+    info = error.get("codexErrorInfo")
+    if not info and isinstance(details, dict):
+        info = details.get("codexErrorInfo")
+    if isinstance(info, str):
+        if info in ("usageLimitExceeded", "rateLimitExceeded") or info.endswith("SpendLimitExceeded"):
+            return "Codex rate limit exceeded"
+        if info == "unauthorized":
+            return "Codex unauthorized"
+    code = error.get("code")
+    if isinstance(info, dict):
+        for detail in info.values():
+            if isinstance(detail, dict) and detail.get("httpStatusCode"):
+                code = detail["httpStatusCode"]
+    prefix = f"{code} " if isinstance(code, int) else ""
+    return prefix + _redact(str(error.get("message") or "Codex request failed"))[:500]
+
+
+async def _send(proc, message):
+    proc.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+    await proc.stdin.drain()
+
+
+async def _receive(proc):
+    while True:
+        try:
+            line = await proc.stdout.readline()
+            if not line:
+                raise _ProtocolError("Codex app-server closed stdout")
+            message = json.loads(line)
+        except ValueError as exc:
+            raise _ProtocolError("Invalid Codex app-server frame") from exc
+        if not isinstance(message, dict):
+            raise _ProtocolError("Invalid Codex app-server message")
+        if "id" not in message or "method" not in message:
+            return message
+        await _send(proc, {"id": message["id"], "error": {
+            "code": -32601, "message": "Client method not supported",
+        }})
+
+
+async def _request(proc, request_id, method, params, pending=None, thread_id: str | None = None):
+    await _send(proc, {"id": request_id, "method": method, "params": params})
+    pending_bytes = 0
+    while True:
+        message = await _receive(proc)
+        if "method" in message:
+            if pending is not None:
+                ev_method = message.get("method")
+                ev_params = message.get("params") or {}
+                if ev_method not in _RELEVANT_TURN_METHODS:
+                    continue
+                if thread_id and isinstance(ev_params, dict) and ev_params.get("threadId") not in (None, thread_id):
+                    continue
+                ev_size = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
+                if pending_bytes + ev_size > _MAX_PENDING_BYTES:
+                    raise _ProtocolError("Too many buffered notifications before turn/start response")
+                pending.append(message)
+                pending_bytes += ev_size
+            continue
+        if message.get("id") != request_id:
+            raise _ProtocolError("Unexpected Codex response id")
+        if "error" in message:
+            raise _ProtocolError(_error_message(message["error"]))
+        if not isinstance(message.get("result"), dict):
+            raise _ProtocolError("Missing Codex result")
+        return message["result"]
+
+
+async def _initialize(proc):
+    result = await _request(proc, 1, "initialize", {
+        "clientInfo": {"name": "gnx", "version": "1.0"},
+    })
+    if not isinstance(result.get("userAgent"), str) or not result["userAgent"]:
+        raise _ProtocolError("Invalid Codex initialize response")
+    await _send(proc, {"method": "initialized"})
+
+
+def _extract_reasoning_text(item: dict) -> str:
+    if not isinstance(item, dict):
+        return ""
+    summary = item.get("summary")
+    if isinstance(summary, list):
+        parts = [str(x).strip() for x in summary if x and str(x).strip()]
+        if parts:
+            return "\n\n".join(parts)
+    elif isinstance(summary, str) and summary.strip():
+        return summary.strip()
+    content = item.get("content")
+    if isinstance(content, list):
+        parts = []
+        for entry in content:
+            if isinstance(entry, str) and entry.strip():
+                parts.append(entry.strip())
+            elif isinstance(entry, dict):
+                txt = str(entry.get("text") or "").strip()
+                if txt:
+                    parts.append(txt)
+        if parts:
+            return "\n\n".join(parts)
+    elif isinstance(content, str) and content.strip():
+        return content.strip()
+    return str(item.get("text") or "").strip()
+
+
+def _split_reasoning_title(text: str) -> tuple[str, str]:
+    clean = str(text or "").strip()
+    m = _REASONING_TITLE_RE.match(clean)
+    if m:
+        title = " ".join(m.group(1).split())[:60].strip()
+        body = m.group(2).strip() or clean
+        if title:
+            return title, body
+    return "анализ", clean
+
+
+def _safe_image_label(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return "image"
+    low = val.lower()
+    if low.startswith("data:"):
+        return "image"
+    if low.startswith(("http://", "https://")):
+        path = urlparse(val).path or ""
+        return os.path.basename(path) or "image"
+    return os.path.basename(val) or "image"
+
+
+def _tool_preview(item: dict, *, show_commands: bool) -> str:
+    kind = str(item.get("type") or "")
+    if kind == "commandExecution":
+        return str(item.get("command") or "") if show_commands else ""
+    if kind == "imageView":
+        return _safe_image_label(item.get("path"))
+    if kind == "webSearch":
+        return str(item.get("query") or "")
+    if kind == "fileChange":
+        names = []
+        for ch in (item.get("changes") or ()):
+            path_val = ch.get("path") if isinstance(ch, dict) else (ch if isinstance(ch, str) else "")
+            base = os.path.basename(str(path_val or "").strip())
+            if base and base not in names:
+                names.append(base)
+            if len(names) >= 3:
+                break
+        return ", ".join(names)
+    if kind in {"mcpToolCall", "dynamicToolCall"}:
+        args = item.get("arguments")
+        if isinstance(args, dict):
+            keys = ("command", *_SAFE_TOOL_PREVIEW_KEYS) if show_commands else _SAFE_TOOL_PREVIEW_KEYS
+            for k in keys:
+                val = args.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
+    if kind == "imageGeneration":
+        prompt = str(item.get("revisedPrompt") or "").strip()
+        if prompt:
+            return prompt
+        saved = str(item.get("savedPath") or "").strip()
+        return os.path.basename(saved) if saved else ""
+    return ""
+
+
+def _item_duration_s(item: dict, started_ts: float | None = None) -> float | None:
+    dur_ms = item.get("durationMs")
+    if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool) and dur_ms >= 0:
+        return round(float(dur_ms) / 1000.0, 2)
+    s_ms = item.get("startedAtMs")
+    c_ms = item.get("completedAtMs")
+    if (
+        isinstance(s_ms, (int, float)) and not isinstance(s_ms, bool)
+        and isinstance(c_ms, (int, float)) and not isinstance(c_ms, bool)
+        and c_ms >= s_ms
+    ):
+        return round((float(c_ms) - float(s_ms)) / 1000.0, 2)
+    if started_ts is not None:
+        elapsed = time.monotonic() - started_ts
+        if elapsed >= 0:
+            return round(elapsed, 2)
+    return None
+
+
+def _item_error_text(item: dict) -> str:
+    err = item.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("code") or "")
+    return str(err or "") if err else ""
+
+
+def _item_is_error(item: dict) -> bool:
+    if str(item.get("status") or "").lower() in _FAILED_STATUSES:
+        return True
+    for code_key in ("exitCode", "exit_code"):
+        code = item.get(code_key)
+        if code is not None and not isinstance(code, bool) and code != 0:
+            return True
+    return bool(_item_error_text(item))
+
+
+async def _trace_tool(
+    item,
+    method,
+    tools,
+    trace_sink,
+    on_step,
+    show_commands,
+    started_map=None,
+    *,
+    cycle_override: str | None = None,
+    action_override: str | None = None,
+):
+    kind, key = item["type"], item["id"]
+    if trace_sink is None:
+        return
+    preview_raw = _tool_preview(item, show_commands=show_commands)
+    if key not in tools:
+        tool_num = sum(1 for e in trace_sink if isinstance(e, dict) and e.get("cycle") not in {"cli", "attachment"}) + 1
+        tools[key] = {
+            "cycle": cycle_override if cycle_override is not None else f"tool #{tool_num}",
+            "action": _redact(str(action_override or item.get("tool") or kind))[:80],
+            "preview": _redact(preview_raw)[:160],
+        }
+        trace_sink.append(tools[key])
+        if started_map is not None and method == "item/started":
+            started_map[key] = time.monotonic()
+    elif not tools[key].get("preview") and preview_raw:
+        tools[key]["preview"] = _redact(preview_raw)[:160]
+
+    prev_status = str(tools[key].get("status") or "").lower()
+    is_err = _item_is_error(item)
+    if method == "item/started":
+        if prev_status not in {"success", "error"}:
+            tools[key]["status"] = "error" if is_err else "running"
+    else:
+        tools[key]["status"] = "error" if is_err else "success"
+        dur = _item_duration_s(item, started_map.pop(key, None) if started_map is not None else None)
+        if dur is not None and not tools[key].get("preview"):
+            tools[key]["elapsed"] = f"{dur}s"
+        if is_err:
+            err_txt = _item_error_text(item)
+            if err_txt:
+                tools[key]["error"] = _redact(err_txt)[:160]
+    if on_step:
+        with contextlib.suppress(Exception):
+            await on_step(list(trace_sink))
+
+
+async def _turn(proc, result, *, cwd, prompt, images, model, effort, yolo,
+                on_chunk, trace_sink, on_step, show_commands,
+                request_summary: bool = True, prior_thinking: list | tuple = ()):
+    settings = {
+        "cwd": cwd, "ephemeral": True, "approvalPolicy": "never",
+        "sandbox": "danger-full-access" if yolo else "workspace-write",
+    }
+    if model:
+        settings["model"] = model
+    thread = await _request(proc, 2, "thread/start", settings)
+    thread_id = thread["thread"]["id"]
+    inputs = [{"type": "text", "text": prompt}]
+    inputs.extend({"type": "localImage", "path": path} for path in images)
+    params = {"threadId": thread_id, "input": inputs}
+    if effort:
+        params["effort"] = effort
+    if request_summary:
+        params["summary"] = "detailed"
+    start = time.monotonic()
+    pending = deque()
+    response = await _request(proc, 3, "turn/start", params, pending, thread_id=thread_id)
+    turn_id = response["turn"]["id"]
+    texts = {}
+    tools = {}
+    tool_started = {}
+    seen_attachments: set[str] = set()
+    reasoning_order: list[str] = []
+    reasoning_items: dict[str, str] = {}
+    summary_parts: dict[str, dict[int, str]] = {}
+    content_parts: dict[str, dict[int, str]] = {}
+    reasoning_meta: dict[str, dict] = {}
+    reasoning_tokens = 0
+    first_cached = None
+
+    def _register_reasoning(rk: str, *, started_ms=None, completed_ms=None):
+        if rk not in reasoning_meta:
+            reasoning_order.append(rk)
+            reasoning_meta[rk] = {
+                "started_ms": started_ms,
+                "completed_ms": completed_ms,
+            }
+        else:
+            if started_ms is not None and reasoning_meta[rk].get("started_ms") is None:
+                reasoning_meta[rk]["started_ms"] = started_ms
+            if completed_ms is not None:
+                reasoning_meta[rk]["completed_ms"] = completed_ms
+
+    def _reasoning_total_duration_s() -> float | None:
+        total = 0.0
+        found = False
+        for meta in reasoning_meta.values():
+            s_ms = meta.get("started_ms")
+            c_ms = meta.get("completed_ms")
+            if (
+                isinstance(s_ms, (int, float)) and not isinstance(s_ms, bool)
+                and isinstance(c_ms, (int, float)) and not isinstance(c_ms, bool)
+                and c_ms >= s_ms
+            ):
+                total += (float(c_ms) - float(s_ms)) / 1000.0
+                found = True
+        return round(total, 2) if found else None
+
+    def _select_reasoning_text(rk: str) -> str:
+        s_map = summary_parts.get(rk) or {}
+        s_joined = "\n\n".join(s_map[i] for i in sorted(s_map) if str(s_map[i] or "").strip()).strip()
+        item_txt = str(reasoning_items.get(rk) or "").strip()
+        if item_txt and (not s_joined or len(item_txt) > len(s_joined)):
+            return item_txt
+        if s_joined:
+            return s_joined
+        c_map = content_parts.get(rk) or {}
+        return "\n\n".join(c_map[i] for i in sorted(c_map) if str(c_map[i] or "").strip()).strip()
+
+    def _publish_thinking(*, final: bool = False):
+        scrub = _redact if final else _redact_stream
+        steps = []
+        used = 0
+        for rk in reasoning_order:
+            if len(steps) >= 32:
+                break
+            raw_txt = _select_reasoning_text(rk)
+            if not raw_txt:
+                continue
+            rtxt = scrub(raw_txt)
+            lim = min(60000, 60000 - used)
+            if lim <= 1:
+                break
+            if len(rtxt) > lim:
+                rtxt = rtxt[:lim - 1].rstrip() + "…"
+            title, body = _split_reasoning_title(rtxt)
+            used += len(body)
+            steps.append({"step": len(steps) + 1, "title": title, "text": body})
+        if not steps and (reasoning_meta or reasoning_tokens > 0):
+            if final:
+                details = []
+                dur = _reasoning_total_duration_s()
+                if dur is not None and dur > 0:
+                    details.append(f"{dur:.2f}с" if dur < 10 else f"{dur:.1f}с")
+                if reasoning_tokens > 0:
+                    details.append(f"{reasoning_tokens} ток.")
+                suffix = f" ({', '.join(details)})" if details else ""
+                steps = [{
+                    "step": 1,
+                    "title": "скрыто сервером",
+                    "text": f"Модель размышляла{suffix} - сервер OpenAI не передал текст summary для этой модели.",
+                }]
+            elif reasoning_meta:
+                steps = [{"step": 1, "title": "анализ", "text": "Модель размышляет…"}]
+        if not steps:
+            return
+        result.thinking_steps = steps
+        if isinstance(getattr(on_chunk, "state", None), dict):
+            combined = []
+            for item in (*prior_thinking, *steps):
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                entry["step"] = len(combined) + 1
+                combined.append(entry)
+            on_chunk.state["thinking_steps"] = combined
+
+    async def _notify_runner():
+        if isinstance(getattr(on_chunk, "state", None), dict):
+            _runner = on_chunk.state.get("_runner")
+            if callable(_runner):
+                with contextlib.suppress(Exception):
+                    await _runner()
+
+    while True:
+        event = pending.popleft() if pending else await _receive(proc)
+        method = event.get("method")
+        data = event.get("params") or {}
+        if not isinstance(data, dict):
+            continue
+        if data.get("threadId") != thread_id or data.get("turnId", turn_id) != turn_id:
+            continue
+        if method == "turn/completed":
+            turn = data["turn"]
+            if turn["id"] != turn_id:
+                continue
+            for item in turn.get("items", ()):
+                if item["type"] in _TOOLS:
+                    result.used_tools = True
+                    await _trace_tool(item, "item/completed", tools, trace_sink, on_step, show_commands, tool_started)
+                elif item["type"] == "agentMessage" and item.get("text"):
+                    texts[item["id"]] = item["text"]
+                elif item["type"] == "reasoning":
+                    rk = item.get("id") or f"r_{len(reasoning_order)}"
+                    _register_reasoning(rk, started_ms=item.get("startedAtMs"), completed_ms=item.get("completedAtMs"))
+                    rtxt = _extract_reasoning_text(item)
+                    if rtxt and len(rtxt) >= len(reasoning_items.get(rk, "")):
+                        reasoning_items[rk] = rtxt
+            _publish_thinking(final=True)
+            result.text = _redact("\n\n".join(texts.values()))
+            if turn["status"] != "completed":
+                result.error = _error_message(turn["error"]) if turn.get("error") else "Codex turn interrupted"
+            return
+        if method == "error" and not data.get("willRetry"):
+            result.error = _error_message(data["error"])
+            return
+        if method == "thread/tokenUsage/updated":
+            tu = data.get("tokenUsage") if isinstance(data.get("tokenUsage"), dict) else {}
+            total = tu.get("total") if isinstance(tu.get("total"), dict) else {}
+            last = tu.get("last") if isinstance(tu.get("last"), dict) else total
+            ctx_in = safe_nonneg_int(last["inputTokens"] if last.get("inputTokens") is not None else total.get("inputTokens"))
+            cached = safe_nonneg_int(last["cachedInputTokens"] if last.get("cachedInputTokens") is not None else total.get("cachedInputTokens"))
+            if first_cached is None and (ctx_in or cached):
+                first_cached = cached
+            prior_ctx = min(ctx_in, int(first_cached if first_cached is not None else cached))
+            fresh_in = max(0, ctx_in - prior_ctx)
+            out_tok = safe_nonneg_int(total.get("outputTokens"))
+            think_tok = safe_nonneg_int(total.get("reasoningOutputTokens") or last.get("reasoningOutputTokens"))
+            if think_tok > reasoning_tokens:
+                reasoning_tokens = think_tok
+            tot_tok = safe_nonneg_int(total.get("totalTokens")) or (ctx_in + out_tok)
+            result.usage = {
+                "input_tokens": ctx_in,
+                "output_tokens": out_tok,
+                "total_tokens": tot_tok,
+            }
+            if prior_ctx > 0 or cached > 0 or think_tok > 0:
+                result.usage.update({
+                    "cached_tokens": cached,
+                    "context_tokens": ctx_in,
+                    "prior_context_tokens": prior_ctx,
+                    "fresh_input_tokens": fresh_in,
+                    "reasoning_tokens": think_tok,
+                })
+            if isinstance(getattr(on_chunk, "state", None), dict):
+                on_chunk.state["input_tokens"] = ctx_in
+                on_chunk.state["output_tokens"] = out_tok
+                on_chunk.state["total_tokens"] = tot_tok
+                if prior_ctx > 0 or cached > 0 or think_tok > 0:
+                    on_chunk.state["usage_meta"] = dict(result.usage)
+            continue
+        if method == "item/reasoning/summaryPartAdded":
+            rk = data.get("itemId") or "r_0"
+            _register_reasoning(rk)
+            idx = safe_nonneg_int(data.get("summaryIndex"))
+            summary_parts.setdefault(rk, {}).setdefault(idx, "")
+            continue
+        if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            rk = data.get("itemId") or "r_0"
+            _register_reasoning(rk)
+            is_summary = method == "item/reasoning/summaryTextDelta"
+            target_store = summary_parts if is_summary else content_parts
+            idx = safe_nonneg_int(data.get("summaryIndex" if is_summary else "contentIndex"))
+            pmap = target_store.setdefault(rk, {})
+            cur_part = pmap.get(idx, "")
+            if len(cur_part) < _RAW_REASONING_CAP:
+                pmap[idx] = (cur_part + str(data.get("delta") or ""))[:_RAW_REASONING_CAP]
+            _publish_thinking(final=False)
+            await _notify_runner()
+            continue
+        if method == "item/agentMessage/delta":
+            key = data["itemId"]
+            texts[key] = texts.get(key, "") + data["delta"]
+        elif method in ("item/started", "item/completed"):
+            item = data["item"]
+            kind, key = item["type"], item["id"]
+            if kind == "userMessage":
+                content = item.get("content")
+                if isinstance(content, list):
+                    for idx, elem in enumerate(content):
+                        if isinstance(elem, dict) and elem.get("type") in ("localImage", "image"):
+                            img_raw = str(elem.get("path") or elem.get("url") or f"image_{idx + 1}")
+                            img_label = _safe_image_label(img_raw)
+                            att_key = f"att:{img_label}:{idx}"
+                            if att_key in seen_attachments and method == "item/started":
+                                continue
+                            seen_attachments.add(att_key)
+                            await _trace_tool(
+                                {
+                                    "type": "imageView",
+                                    "id": att_key,
+                                    "path": img_label,
+                                    "startedAtMs": item.get("startedAtMs"),
+                                    "completedAtMs": item.get("completedAtMs"),
+                                },
+                                method,
+                                tools,
+                                trace_sink,
+                                on_step,
+                                show_commands,
+                                tool_started,
+                                cycle_override="attachment",
+                                action_override="image",
+                            )
+                continue
+            if kind in _TOOLS:
+                result.used_tools = True
+                await _trace_tool(item, method, tools, trace_sink, on_step, show_commands, tool_started)
+                continue
+            if kind == "reasoning":
+                _register_reasoning(key, started_ms=item.get("startedAtMs"), completed_ms=item.get("completedAtMs"))
+                txt = _extract_reasoning_text(item)
+                if txt and len(txt) >= len(reasoning_items.get(key, "")):
+                    reasoning_items[key] = txt
+                _publish_thinking(final=False)
+                await _notify_runner()
+                continue
+            if kind != "agentMessage" or method != "item/completed" or not item.get("text"):
+                continue
+            texts[key] = item["text"]
+        else:
+            continue
+        combined = _redact_stream("\n\n".join(texts.values()))
+        if combined != result.text:
+            result.text = combined
+            if on_chunk:
+                with contextlib.suppress(Exception):
+                    await on_chunk(combined, time.monotonic() - start)
+
+
+async def run_app_server(proc, *, timeout, pgid: int | None = None, **options) -> TurnResult | None:
+    owned_pgid = pgid if pgid is not None else _owned_pgid(getattr(proc, "pid", None))
+    result = TurnResult()
+    try:
+        try:
+            await asyncio.wait_for(_initialize(proc), min(_INITIALIZE_TIMEOUT, timeout / 2))
+        except (asyncio.TimeoutError, _ProtocolError, ConnectionError):
+            return None
+        try:
+            await _turn(proc, result, **options)
+        except _ProtocolError as exc:
+            result.error = str(exc)
+        except (OSError, ValueError, KeyError, TypeError):
+            result.error = "Invalid or incomplete Codex app-server response"
+        return result
+    finally:
+        kill_process_tree(proc, pgid=owned_pgid)
+        proc.stdin.close()
+
+        async def drain_stdout():
+            while await proc.stdout.read(65536):
+                pass
+
+        with contextlib.suppress(asyncio.TimeoutError, OSError):
+            await asyncio.wait_for(asyncio.gather(drain_stdout(), proc.wait()), timeout=2)
 ''')
     _bundle['gnx.cli.isolation'] = (False, r'''
 import re
@@ -33545,9 +35367,9 @@ class CliModelsMixin:
     def _sanitize_agy_model(self, model_name: str, effort: str = "") -> str:
         m = self._clean_model_name(model_name).lower().replace("_", "-")
         raw_eff = str(effort or "").strip().lower()
-        eff_x = raw_eff if raw_eff in {"low", "medium", "high", "xhigh"} else "medium"
+        eff_x = raw_eff if raw_eff in {"low", "medium", "high", "xhigh"} else ("xhigh" if raw_eff == "max" else "medium")
         eff_3 = "high" if eff_x == "xhigh" else eff_x
-        has_explicit_eff = raw_eff in {"low", "medium", "high", "xhigh"}
+        has_explicit_eff = raw_eff in {"low", "medium", "high", "xhigh", "max"}
 
         valid_models = {
             "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
@@ -33565,7 +35387,9 @@ class CliModelsMixin:
             "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low",
             "claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium",
         }
-        cached_agy = (self._model_catalog_cache.get("agy") or (0, []))[1] if hasattr(self, "_model_catalog_cache") else []
+        cache_map = getattr(self, "_model_catalog_cache", None) or {}
+        cache_key = self._model_catalog_cache_key("agy") if hasattr(self, "_model_catalog_cache_key") else "agy"
+        cached_agy = (cache_map.get(cache_key) or (0, []))[1]
         if cached_agy:
             valid_models.update(str(x).strip().lower() for x in cached_agy if x)
         if getattr(self, "agy_pool", None):
@@ -33574,6 +35398,17 @@ class CliModelsMixin:
 
         if m in valid_models:
             if has_explicit_eff:
+                base_m = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", m)
+                if base_m != m and not any(t in base_m for t in ("claude", "orchestrator")):
+                    exact = f"{base_m}-{raw_eff}"
+                    if exact in valid_models:
+                        return exact
+                    avail = [lvl for lvl in ("low", "medium", "high", "xhigh", "max") if f"{base_m}-{lvl}" in valid_models]
+                    if avail:
+                        order = ("low", "medium", "high", "xhigh", "max")
+                        target_idx = order.index(raw_eff)
+                        best = min(avail, key=lambda c: (abs(order.index(c) - target_idx), -order.index(c)))
+                        return f"{base_m}-{best}"
                 for xbase in ("gemini-4-hydrogen", "gemini-4-neon"):
                     if m.startswith(xbase):
                         return f"{xbase}-{eff_x}"
@@ -33828,8 +35663,18 @@ class CliRunnerMixin:
 
         full_prompt = prompt
         if file_paths:
-            refs = " ".join(f"@{p}" for p in file_paths)
-            full_prompt = f"{refs}\n\n{prompt}"
+            seen_fp = set()
+            unique_fps = []
+            for fp in file_paths:
+                fp_s = str(fp)
+                if not fp_s or fp_s in seen_fp:
+                    continue
+                seen_fp.add(fp_s)
+                if f"@{fp_s}" not in str(prompt or ""):
+                    unique_fps.append(fp_s)
+            if unique_fps:
+                refs = " ".join(f"@{p}" for p in unique_fps)
+                full_prompt = f"{refs}\n\n{prompt}"
 
         is_agy = provider in {"agy", "antigravity"} or ("agy" in os.path.basename(cli).lower())
 
@@ -33860,6 +35705,7 @@ class CliRunnerMixin:
                 self._write_agy_history_file(active_conv, full_history)
 
             bridge_available = self._bridge_available()
+            ask_rule_line = "• Вопрос владельцу: встроенный ask_question здесь НЕ работает (сразу возвращает пусто). " + ASK_BY_BUTTONS_RU
             if is_orch_worker:
                 sys_parts = [
                     "[DIRECTIVES]",
@@ -33874,12 +35720,23 @@ class CliRunnerMixin:
                     "• Вывод: строго обычный текст (prose) - он идёт напрямую в чат. ЗАПРЕЩЕНЫ сырые JSON-вызовы моста и системные команды терминала/сканирование логов без явной просьбы.",
                     "• Встроенный ask_question здесь не работает: если нужно уточнение, задай вопрос в самом ответе.",
                 ]
+            elif self._is_heroku_eval_only_mode():
+                sys_parts = [
+                    "[DIRECTIVES]",
+                    "• Роль: ИИ-ассистент в Telegram (режим Heroku Eval: полный мост отключён).",
+                    "• Prose vs Eval: на обычные вопросы отвечай СРАЗУ обычным текстом (prose). Для задач в Telegram вызывай telegram_eval / session.command.eval(code, timeout=1..300).",
+                    "• Песочница eval: client, message, reply, chat_id, target, answer, resolve_peer, functions, types. Чтение сразу, изменения - по подтверждению владельца (в YOLO до 5 простых).",
+                    ask_rule_line,
+                    "• Вложения в Rich-ответ: telegram_rich_attach(path=...).",
+                    self._agy_media_directive(),
+                    "• Границы: ЗАПРЕЩЕНО запускать shell/логи/grep, читать TELEGRAM_BRIDGE_TOOLS.md или loaded_modules/* без явной просьбы владельца. В eval не выводи секреты/токены/auth_key.",
+                ]
             else:
                 sys_parts = [
                     "[DIRECTIVES]",
                     "• Роль: ИИ-ассистент в Telegram.",
                     "• Prose vs Tools: на обычные вопросы и беседу отвечай СРАЗУ обычным текстом (prose, без JSON и без session.chat.interact - бот сам отправит ответ в чат).",
-                    "• Вопрос владельцу: встроенный ask_question здесь НЕ работает (сразу возвращает пусто). " + ASK_BY_BUTTONS_RU,
+                    ask_rule_line,
                     "• Протокол действий: нативные MCP-тулы telegram-bridge вызывай напрямую; либо верни СТРОГО один чистый JSON {\"action\": \"...\", ...} БЕЗ предварительного текста. Финальный ответ пиши один раз без JSON.",
                     "• Границы: ЗАПРЕЩЕНО запускать shell/логи/grep, читать TELEGRAM_BRIDGE_TOOLS.md или loaded_modules/* без явной просьбы владельца. В eval не выводи секреты/токены/auth_key.",
                     "• Веб: для свежих фактов, цен, новостей и ссылок ОБЯЗАТЕЛЬНО используй web.search(query, limit) и web.fetch(url) - никогда не выдумывай поиск.",
@@ -33888,7 +35745,7 @@ class CliRunnerMixin:
                     "• Основные действия моста:",
                     "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
-                    "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
+                    "  - Отправка/реплаи/кнопки (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) · session.message.click(target, message_id?, text|row+col|index|data) - нажать инлайн-кнопку.",
                     self._agy_other_tools_directive(),
                 ]
             target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
@@ -33937,7 +35794,7 @@ class CliRunnerMixin:
                 cmd.extend(["--model", target_model])
             if reasoning_effort and reasoning_effort.lower() in {"low", "medium", "high", "xhigh", "max"}:
                 if (
-                    not any(target_model.endswith(sfx) for sfx in ("-high", "-medium", "-low", "-xhigh", "-thinking"))
+                    not any(target_model.endswith(sfx) for sfx in ("-high", "-medium", "-low", "-xhigh", "-max", "-thinking"))
                     and "claude" not in target_model
                     and "orchestrator" not in target_model
                 ):
@@ -34179,7 +36036,7 @@ class CliRunnerMixin:
                 self._request_sessions[matched_k]["proc"] = proc
             try:
                 if provider == "opencode":
-                    run = OpenCodeRun(self, model_name or target_model, trace_sink)
+                    run = OpenCodeRun(self, model_name or target_model, trace_sink, on_chunk=on_chunk)
                     return await asyncio.wait_for(run.stream(proc, gen_prompt.encode("utf-8"), on_step), timeout=cli_timeout)
                 stdout, stderr = await asyncio.wait_for(proc.communicate(gen_prompt.encode("utf-8")), timeout=cli_timeout)
             except asyncio.TimeoutError:
@@ -34241,24 +36098,24 @@ class CommandsAutoMixin:
                 "<b>\U0001f916 gauto</b> <i>Автоответы, вероятность и automod в одном месте.</i>",
                 self._help_block(
                     "1. Основное",
-                    "<code>.gauto on</code> - включить автоответ в текущем чате.",
-                    "<code>.gauto off</code> - выключить автоответ в текущем чате.",
-                    "<code>.gauto @chat on</code> - включить для другого чата.",
-                    "<code>.gauto chats</code> - показать активные чаты gauto.",
+                    "<code>.gcfg auto on</code> - включить автоответ в текущем чате.",
+                    "<code>.gcfg auto off</code> - выключить автоответ в текущем чате.",
+                    "<code>.gcfg auto @chat on</code> - включить для другого чата.",
+                    "<code>.gcfg auto chats</code> - показать активные чаты gauto.",
                 ),
                 self._help_block(
                     "2. Вероятность ответов",
-                    "<code>.gauto chance</code> - показать глобальный шанс и chat overrides.",
-                    "<code>.gauto chance 30</code> - поставить 30% для текущего чата.",
-                    "<code>.gauto chance 50 @chat</code> - поставить 50% для другого чата.",
-                    "<code>.gauto chance reset</code> - убрать override у текущего чата.",
+                    "<code>.gcfg auto chance</code> - показать глобальный шанс и chat overrides.",
+                    "<code>.gcfg auto chance 30</code> - поставить 30% для текущего чата.",
+                    "<code>.ggen auto chance 50 @chat</code> - поставить 50% для другого чата.",
+                    "<code>.ggen auto chance reset</code> - убрать override у текущего чата.",
                 ),
                 self._help_block(
                     "3. Automod",
-                    "<code>.gauto mod status</code> - статус автомода.",
-                    "<code>.gauto mod on</code> / <code>off</code> - включить или выключить.",
-                    "<code>.gauto mod rules ...</code> - задать правила.",
-                    "<code>.gauto mod clear</code> - сбросить правила.",
+                    "<code>.ggen auto mod status</code> - статус автомода.",
+                    "<code>.ggen auto mod on</code> / <code>off</code> - включить или выключить.",
+                    "<code>.ggen auto mod rules ...</code> - задать правила.",
+                    "<code>.ggen auto mod clear</code> - сбросить правила.",
                 ),
             ]
         )
@@ -34288,9 +36145,9 @@ class CommandsAutoMixin:
                     f"\U0001f3b2 <b>gauto chance</b>\n"
                     f"\u2022 Глобальный шанс: <code>{global_pct}%</code>\n"
                     f"\u2022 Чат-оверрайды: <i>не настроены</i>\n\n"
-                    f"<b>Использование:</b> <code>.gauto chance 30</code>\n"
-                    f"<code>.gauto chance 50 @username</code>\n"
-                    f"<code>.gauto chance reset</code>"
+                    f"<b>Использование:</b> <code>.ggen auto chance 30</code>\n"
+                    f"<code>.ggen auto chance 50 @username</code>\n"
+                    f"<code>.ggen auto chance reset</code>"
                 )
             lines = ["\U0001f3b2 <b>gauto chance - per-chat вероятности:</b>"]
             for line in chance_cfg.splitlines():
@@ -34334,7 +36191,7 @@ class CommandsAutoMixin:
                     return await self._ui_answer(message, f"\U0001f6ab <b>Чат не найден:</b> <code>{args[1]}</code>\n<i>{e}</i>")
         except ValueError:
             if len(args) < 2:
-                return await self._ui_answer(message, "\u26a0\ufe0f <b>Использование:</b> <code>.gauto chance [0-100] [chat]</code> или <code>.gauto chance reset</code>")
+                return await self._ui_answer(message, "\u26a0\ufe0f <b>Использование:</b> <code>.ggen auto chance [0-100] [chat]</code> или <code>.ggen auto chance reset</code>")
             try:
                 target = await self.client.get_entity(args[0])
                 chat_id = target.id
@@ -34380,10 +36237,10 @@ class CommandsAutoMixin:
                 f"\U0001f6e1\ufe0f <b>gauto mod</b>: {'✅ включён' if enabled else '❌ выключен'}\n"
                 f"<b>Действие:</b> <code>{action}</code>\n"
                 f"<b>Правила:</b> {rules}\n\n"
-                f"<code>.gauto mod on</code>\n"
-                f"<code>.gauto mod off</code>\n"
-                f"<code>.gauto mod rules Текст...</code>\n"
-                f"<code>.gauto mod clear</code>"
+                f"<code>.ggen auto mod on</code>\n"
+                f"<code>.ggen auto mod off</code>\n"
+                f"<code>.ggen auto mod rules Текст...</code>\n"
+                f"<code>.ggen auto mod clear</code>"
             )
         parts = args.split(maxsplit=1)
         action = parts[0].lower()
@@ -34401,7 +36258,7 @@ class CommandsAutoMixin:
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod выключен</b> для этого чата.")
         if action == "rules":
             if not payload:
-                return await self._ui_answer(message, "\u26a0\ufe0f Укажи правила после <code>.gauto mod rules</code>")
+                return await self._ui_answer(message, "\u26a0\ufe0f Укажи правила после <code>.ggen auto mod rules</code>")
             self.automod_rules[str(chat_id)] = payload[:4000]
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_RULES_KEY, self.automod_rules)
             return await self._ui_answer(message, "\U0001f4cb <b>Правила gauto mod обновлены.</b>")
@@ -34411,10 +36268,8 @@ class CommandsAutoMixin:
             return await self._ui_answer(message, "\U0001f5d1\ufe0f <b>Правила gauto mod сброшены.</b>")
         await self._ui_answer(message, "\u26a0\ufe0f Неизвестное действие: on / off / rules / clear / status")
 
-    @loader.command()
-    async def gauto(self, message: Message):
-        """<on/off/[id]> | chats | chance | mod - управление автоответом и автомодерацией."""
-        args_raw = utils.get_args_raw(message).strip()
+    async def gauto(self, message: Message, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if not args_raw or args_raw.lower() in {"help", "--help", "-help", "status"}:
             return await self._ui_answer(message, self._gauto_help_text())
         parts = args_raw.split(maxsplit=1)
@@ -34589,6 +36444,7 @@ class CommandsAutoMixin:
         '\n'
         'import re\n'
         'import time\n'
+        'import types\n'
         'import asyncio\n'
         'import contextlib\n'
         'from heroku import loader, utils\n'
@@ -34596,14 +36452,76 @@ class CommandsAutoMixin:
         'from herokutl.tl.types import Message\n'
         'from pathlib import Path\n'
         'from gnx import net_egress as gnx_net_egress, paths as gnx_paths\n'
-        'from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, logger\n'
+        'from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, _scrub_secrets, logger\n'
+        '\n'
+        '\n'
+        '_SUBCOMMAND_SPECS = {\n'
+        '    "ggen": {\n'
+        '        "img": "gimg", "image": "gimg", "gimg": "gimg",\n'
+        '        "music": "gmusic", "audio": "gmusic", "gmusic": "gmusic",\n'
+        '        "3d": "g3d", "g3d": "g3d",\n'
+        '        "code": "gcode", "file": "gcode", "gcode": "gcode",\n'
+        '        "research": "gresearch", "deep": "gresearch", "gresearch": "gresearch",\n'
+        '        "ch": "gch", "chat": "gch", "analyze": "gch", "gch": "gch",\n'
+        '        "compact": "gcompact", "gcompact": "gcompact",\n'
+        '        "window": "gwindow", "win": "gwindow", "gwindow": "gwindow",\n'
+        '        "notes": "gnotes", "note": "gnotes", "gnotes": "gnotes",\n'
+        '        "themes": "gthemes", "gthemes": "gthemes",\n'
+        '        "kb": "gkb", "gkb": "gkb",\n'
+        '        "prompt": "gprompt", "gprompt": "gprompt",\n'
+        '        "presets": "gpresets", "preset": "gpresets", "gpresets": "gpresets",\n'
+        '        "auto": "gauto", "gauto": "gauto",\n'
+        '        "tgp": "tgp", "emoji": "tgp",\n'
+        '        "mcp": "gmcp", "gmcp": "gmcp",\n'
+        '        "skills": "gskills", "skill": "gskills", "gskills": "gskills",\n'
+        '        "keys": "gskey", "skey": "gskey", "gskey": "gskey",\n'
+        '        "proxy": "gproxy", "gproxy": "gproxy",\n'
+        '        "auth": "gauth", "provider": "gauth", "gauth": "gauth",\n'
+        '        "theme": "gtheme", "ui": "gtheme", "gtheme": "gtheme",\n'
+        '        "doctor": "gdoctor", "gdoctor": "gdoctor",\n'
+        '        "stat": "gstat", "stats": "gstat", "gstat": "gstat",\n'
+        '        "info": "ginfo", "ginfo": "ginfo",\n'
+        '        "map": "gsh", "sh": "gsh", "gsh": "gsh",\n'
+        '    },\n'
+        '    "gcfg": {\n'
+        '        "profile": "gprofile", "gprofile": "gprofile",\n'
+        '        "think": "gthink", "gthink": "gthink",\n'
+        '        "tools": "gtools", "gtools": "gtools",\n'
+        '        "model": "_gcfg_cmd_model",\n'
+        '        "perf": "gperf", "gperf": "gperf",\n'
+        '        "preview": "gpreview", "gpreview": "gpreview",\n'
+        '        "log": "glog", "glog": "glog",\n'
+        '        "cmdlog": "gcmdlog", "gcmdlog": "gcmdlog",\n'
+        '        "window": "gwindow", "gwindow": "gwindow",\n'
+        '        "gen": "ggen", "ext": "ggen", "ggen": "ggen",\n'
+        '        "auth": "gauth", "gauth": "gauth",\n'
+        '        "keys": "gskey", "skey": "gskey", "gskey": "gskey",\n'
+        '        "proxy": "gproxy", "gproxy": "gproxy",\n'
+        '        "theme": "gtheme", "gtheme": "gtheme",\n'
+        '        "tgp": "tgp",\n'
+        '        "auto": "gauto", "gauto": "gauto",\n'
+        '        "doctor": "gdoctor", "gdoctor": "gdoctor",\n'
+        '        "stat": "gstat", "stats": "gstat", "gstat": "gstat",\n'
+        '        "mcp": "gmcp", "gmcp": "gmcp",\n'
+        '        "skills": "gskills", "skill": "gskills", "gskills": "gskills",\n'
+        '        "info": "ginfo", "ginfo": "ginfo",\n'
+        '        "map": "gsh", "sh": "gsh", "gsh": "gsh",\n'
+        '    },\n'
+        '    "gmem": {\n'
+        '        "compact": "gcompact", "gcompact": "gcompact",\n'
+        '        "window": "gwindow", "win": "gwindow", "gwindow": "gwindow",\n'
+        '        "notes": "gnotes", "note": "gnotes", "gnotes": "gnotes",\n'
+        '        "themes": "gthemes", "theme": "gthemes", "gthemes": "gthemes",\n'
+        '        "kb": "gkb", "gkb": "gkb",\n'
+        '        "prompt": "gprompt", "gprompt": "gprompt",\n'
+        '        "presets": "gpresets", "preset": "gpresets", "gpresets": "gpresets",\n'
+        '        "ch": "gch", "analyze": "gch", "gch": "gch",\n'
+        '    },\n'
+        '}\n'
         '\n'
         '\n'
         'class CommandsChatMixin:\n'
-        '    @loader.command(\n'
-        '        alias="г",\n'
-        '        aliases=["г", "д"],\n'
-        '    )\n'
+        '    @loader.command()\n'
         '    async def g(self, message: Message):\n'
         '        """[текст или reply] - спросить у модели (-m: вся память, -nm X-Y: срез пар). Все настройки в .gcfg."""\n'
         '        if not self._has_any_model_access():\n'
@@ -34931,7 +36849,7 @@ class CommandsAutoMixin:
         '            if provider not in supported:\n'
         '                return await self._ui_answer(\n'
         '                    message,\n'
-        '                    "\\u26a0\\ufe0f Используйте <code>.gskey check all</code> или имя провайдера, например "\n'
+        '                    "\\u26a0\\ufe0f Используйте <code>.ggen skey check all</code> или имя провайдера, например "\n'
         '                    "<code>google</code>, <code>openrouter</code>, <code>openai</code>.",\n'
         '                )\n'
         '            providers = [provider]\n'
@@ -35049,10 +36967,322 @@ class CommandsAutoMixin:
         '            display_prompt=clean_args or None, ephemeral=True\n'
         '        )\n'
         '\n'
+        '    def _resolve_subcommand(self, scope: str, raw_sub: str):\n'
+        '        token = (raw_sub or "").strip().lower().lstrip(".")\n'
+        '        method_name = _SUBCOMMAND_SPECS.get(scope, {}).get(token)\n'
+        '        return getattr(self, method_name, None) if method_name else None\n'
+        '\n'
+        '    def _call_history_key(self, call):\n'
+        '        if bool(self.config.get("global_memory")):\n'
+        '            return "global_context"\n'
+        '        raw_chat_id = getattr(call, "chat_id", None)\n'
+        '        if raw_chat_id is None:\n'
+        '            unit = (getattr(getattr(self, "inline", None), "_units", None) or {}).get(getattr(call, "unit_id", None)) or {}\n'
+        '            raw_chat_id = unit.get("chat")\n'
+        '        if raw_chat_id is None:\n'
+        '            return None\n'
+        '        return str(utils.get_chat_id(types.SimpleNamespace(chat_id=raw_chat_id)))\n'
+        '\n'
+        '    def _ggen_context_labels(self) -> tuple:\n'
+        '        txt_label = ""\n'
+        '        img_label = ""\n'
+        '        with contextlib.suppress(Exception):\n'
+        '            cur_p = self._normalize_provider_name()\n'
+        '            if cur_p in getattr(self, "CLI_PROVIDERS", ()):\n'
+        '                txt_label = f"{self._cli_label(cur_p)} (CLI)"\n'
+        '            else:\n'
+        '                txt_label = self._provider_label(cur_p)\n'
+        '        with contextlib.suppress(Exception):\n'
+        '            cur_img = self._current_image_provider()\n'
+        '            img_label = self._image_provider_specs().get(cur_img, {}).get("label", cur_img)\n'
+        '        return txt_label, img_label\n'
+        '\n'
+        '    @staticmethod\n'
+        '    def _ggen_rich_cmd_table(pairs: list, col1: str = "Команда", col2: str = "Описание") -> str:\n'
+        '        rows = [f"<tr><th>{col1}</th><th>{col2}</th></tr>"]\n'
+        '        rows.extend(f"<tr><td>{cmd}</td><td>{desc}</td></tr>" for cmd, desc in pairs)\n'
+        '        return f\'<table bordered striped compact>{"".join(rows)}</table>\'\n'
+        '\n'
+        '    def _ggen_view(self, section: str = "home", notice: str = "") -> tuple:\n'
+        '        sec_id = section if section in {"home", "gen", "mem", "tools", "diag"} else "home"\n'
+        '        p = utils.escape_html(self.get_prefix() if hasattr(self, "get_prefix") else ".")\n'
+        '        action_rows = []\n'
+        '        rich_on = self._rich_enabled()\n'
+        '        rich_blocks = []\n'
+        '\n'
+        '        if sec_id == "gen":\n'
+        '            title_icon = self._ui_icon("paint", "🎨")\n'
+        '            title_plain = "Генерация и разбор"\n'
+        '            cmd_pairs = [\n'
+        '                (f"<code>{p}ggen img &lt;промпт&gt;</code>", "картинки (реплай на фото для правки)"),\n'
+        '                (f"<code>{p}ggen music &lt;промпт&gt;</code>", "музыка/аудио (Lyria)"),\n'
+        '                (f"<code>{p}ggen 3d &lt;текст/фото&gt;</code>", "3D-модель (NVIDIA TRELLIS)"),\n'
+        '                (f"<code>{p}ggen code &lt;запрос&gt; [--py/--md/--txt/--js]</code>", "ответ файлом"),\n'
+        '                (f"<code>{p}ggen research [--max] &lt;запрос&gt;</code>", "Deep Research"),\n'
+        '                (f"<code>{p}ggen ch [chat] &lt;N&gt; &lt;вопрос&gt;</code>", "разбор истории чата"),\n'
+        '            ]\n'
+        '            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]\n'
+        '            ascii_sections = [lines]\n'
+        '            if rich_on:\n'
+        '                rich_blocks = [\n'
+        '                    f"<h3>{title_icon} {title_plain}</h3>",\n'
+        '                    self._ggen_rich_cmd_table(cmd_pairs),\n'
+        '                ]\n'
+        '            if hasattr(self, "_gcfg_image_home_cb"):\n'
+        '                action_rows.append([{"text": "🎨 Провайдеры картинок", "callback": self._gcfg_image_home_cb, "args": ("gen",)}])\n'
+        '        elif sec_id == "mem":\n'
+        '            title_icon = self._ui_icon("brain", "🧠")\n'
+        '            title_plain = "Память и промпты"\n'
+        '            cmd_pairs = [\n'
+        '                (f"<code>{p}gmem compact [keep=N]</code>", f"сжать сессию (или <code>{p}ggen compact</code>)"),\n'
+        '                (f"<code>{p}gmem window [on/off/N]</code>", "скользящее окно"),\n'
+        '                (f"<code>{p}gmem notes [add/del/clear]</code>", "заметки ИИ вне окна"),\n'
+        '                (f"<code>{p}gmem themes [лист/cfg/reindex]</code>", "векторные главы памяти"),\n'
+        '                (f"<code>{p}gmem kb &lt;add/list/forget&gt;</code>", "база знаний"),\n'
+        '                (f"<code>{p}gmem prompt &lt;текст/show/-c&gt;</code>", "системный промпт"),\n'
+        '                (f"<code>{p}gmem presets &lt;save/load/del/list&gt;</code>", "пресеты промпта"),\n'
+        '            ]\n'
+        '            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]\n'
+        '            ascii_sections = [lines]\n'
+        '            if rich_on:\n'
+        '                rich_blocks = [\n'
+        '                    f"<h3>{title_icon} {title_plain}</h3>",\n'
+        '                    self._ggen_rich_cmd_table(cmd_pairs),\n'
+        '                ]\n'
+        '            action_rows.extend([\n'
+        '                [\n'
+        '                    {"text": "📝 Заметки", "callback": self._ggen_open_panel_cb, "args": ("notes",)},\n'
+        '                    {"text": "🗺️ Главы памяти", "callback": self._ggen_open_panel_cb, "args": ("themes",)},\n'
+        '                ],\n'
+        '                [\n'
+        '                    {"text": "🛡️ Триггеры окна", "callback": self._ggen_open_panel_cb, "args": ("triggers",)},\n'
+        '                ],\n'
+        '            ])\n'
+        '        elif sec_id == "tools":\n'
+        '            title_icon = self._ui_icon("toolbox", "🧰")\n'
+        '            title_plain = "Инструменты и авто"\n'
+        '            cmd_pairs = [\n'
+        '                (f"<code>{p}ggen skey</code>", f"скан и панель API-ключей (или <code>{p}gcfg keys</code>)"),\n'
+        '                (f"<code>{p}ggen proxy [url/off]</code>", "прокси для проверки ключей"),\n'
+        '                (f"<code>{p}ggen mcp [setup/add/edit/...]</code>", "Telegram MCP и свои тулы"),\n'
+        '                (f"<code>{p}ggen skills [list/add/edit/...]</code>", "библиотека навыков ИИ"),\n'
+        '                (f"<code>{p}ggen auto [on/off/chats/chance/mod]</code>", "автоответ и модерация"),\n'
+        '                (f"<code>{p}ggen tgp [add/del/clear]</code>", "кастомные эмодзи-паки"),\n'
+        '                (f"<code>{p}ggen auth [provider]</code>", "выбор провайдера"),\n'
+        '            ]\n'
+        '            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]\n'
+        '            ascii_sections = [lines]\n'
+        '            if rich_on:\n'
+        '                rich_blocks = [\n'
+        '                    f"<h3>{title_icon} {title_plain}</h3>",\n'
+        '                    self._ggen_rich_cmd_table(cmd_pairs),\n'
+        '                ]\n'
+        '            second_row = [{"text": "🧩 Навыки", "callback": self._ggen_open_panel_cb, "args": ("skills",)}]\n'
+        '            if hasattr(self, "_gcfg_net_home_cb"):\n'
+        '                second_row.append({"text": "🌐 Сеть", "callback": self._gcfg_net_home_cb, "args": ("", "tools")})\n'
+        '            action_rows.extend([\n'
+        '                [\n'
+        '                    {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},\n'
+        '                    {"text": "🔌 MCP", "callback": self._ggen_open_panel_cb, "args": ("mcp",)},\n'
+        '                ],\n'
+        '                second_row,\n'
+        '            ])\n'
+        '        elif sec_id == "diag":\n'
+        '            title_icon = self._ui_icon("med", "🩺")\n'
+        '            title_plain = "Система и диагностика"\n'
+        '            cmd_pairs = [\n'
+        '                (f"<code>{p}ggen theme [minimal/premium/emoji/ascii/hybrid]</code>", "стиль UI"),\n'
+        '                (f"<code>{p}ggen doctor</code>", "диагностика окружения и CLI"),\n'
+        '                (f"<code>{p}ggen stat [keys/providers/runtime/reset]</code>", "статистика сессии"),\n'
+        '                (f"<code>{p}ggen info</code>", "архитектура и статус модуля"),\n'
+        '                (f"<code>{p}ggen map</code>", "полная карта всех команд"),\n'
+        '            ]\n'
+        '            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]\n'
+        '            ascii_sections = [lines]\n'
+        '            if rich_on:\n'
+        '                rich_blocks = [\n'
+        '                    f"<h3>{title_icon} {title_plain}</h3>",\n'
+        '                    self._ggen_rich_cmd_table(cmd_pairs),\n'
+        '                ]\n'
+        '            action_rows.append([\n'
+        '                {"text": "🎨 Тема UI", "callback": self._ggen_open_panel_cb, "args": ("theme",)},\n'
+        '                {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},\n'
+        '            ])\n'
+        '        else:\n'
+        '            title_icon = self._ui_icon("box", "📦")\n'
+        '            title_plain = f"{MODULE_TITLE} - доп. команды"\n'
+        '            txt_label, img_label = self._ggen_context_labels()\n'
+        '            ctx_lines = []\n'
+        '            ctx_rows = []\n'
+        '            if txt_label:\n'
+        '                ctx_lines.append(f"• <b>Текст:</b> <code>{utils.escape_html(txt_label)}</code>")\n'
+        '                ctx_rows.append(\n'
+        '                    f"<tr><td>{self._ui_icon(\'spark\', \'✨\')} Текст</td>"\n'
+        '                    f"<td><code>{utils.escape_html(txt_label)}</code></td></tr>"\n'
+        '                )\n'
+        '            if img_label:\n'
+        '                ctx_lines.append(f"• <b>Картинки:</b> <code>{utils.escape_html(img_label)}</code>")\n'
+        '                ctx_rows.append(\n'
+        '                    f"<tr><td>{self._ui_icon(\'paint\', \'🎨\')} Картинки</td>"\n'
+        '                    f"<td><code>{utils.escape_html(img_label)}</code></td></tr>"\n'
+        '                )\n'
+        '            intro_lines = [\n'
+        '                f"Формат: <code>{p}ggen &lt;команда&gt; [аргументы]</code>. "\n'
+        '                f"Старые имена (например <code>{p}ggen gimg</code>, <code>{p}ggen gskey</code>) тоже работают.",\n'
+        '            ]\n'
+        '            quick_pairs = [\n'
+        '                (f"<code>{p}ggen img кот в космосе</code>", "сгенерировать картинку"),\n'
+        '                (f"<code>{p}ggen skey -h</code>", "открыть панель ключей"),\n'
+        '                (f"<code>{p}ggen doctor</code>", "проверить окружение и CLI"),\n'
+        '            ]\n'
+        '            quick_lines = [f"• {cmd} - {desc}" for cmd, desc in quick_pairs]\n'
+        '            lines = []\n'
+        '            if ctx_lines:\n'
+        '                lines.extend(ctx_lines)\n'
+        '                lines.append("")\n'
+        '            lines.extend(intro_lines)\n'
+        '            lines.append("")\n'
+        '            lines.append("<b>Быстрый старт</b>")\n'
+        '            lines.extend(quick_lines)\n'
+        '            ascii_sections = ([ctx_lines] if ctx_lines else []) + [intro_lines, quick_lines]\n'
+        '            if rich_on:\n'
+        '                rich_blocks = [f"<h3>{title_icon} {title_plain}</h3>"]\n'
+        '                if ctx_rows:\n'
+        '                    rich_blocks.append(f\'<table bordered compact>{"".join(ctx_rows)}</table>\')\n'
+        '                rich_blocks.append(f"<p>{intro_lines[0]}</p>")\n'
+        '                rich_blocks.append(f"<h4>{self._ui_icon(\'spark\', \'✨\')} Быстрый старт</h4>")\n'
+        '                rich_blocks.append(self._ggen_rich_cmd_table(quick_pairs, col1="Команда", col2="Что делает"))\n'
+        '            action_rows.append([\n'
+        '                {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},\n'
+        '                {"text": "🔌 MCP", "callback": self._ggen_open_panel_cb, "args": ("mcp",)},\n'
+        '                {"text": "🧩 Навыки", "callback": self._ggen_open_panel_cb, "args": ("skills",)},\n'
+        '            ])\n'
+        '\n'
+        '        plain_blocks = [f"{title_icon} <b>{title_plain}</b>"]\n'
+        '        if notice:\n'
+        '            clean_notice = str(notice).strip()\n'
+        '            plain_blocks.extend(["", clean_notice])\n'
+        '            if rich_on:\n'
+        '                rich_blocks.insert(1, f"<blockquote>{clean_notice.replace(chr(10), \'<br>\')}</blockquote>")\n'
+        '            ascii_sections.insert(0, [clean_notice])\n'
+        '        plain_blocks.extend(["", "\\n".join(lines)])\n'
+        '\n'
+        '        def _tab(sec, label):\n'
+        '            mark = "✓ " if sec == sec_id else ""\n'
+        '            return {"text": f"{mark}{label}", "callback": self._ggen_cb, "args": (sec,)}\n'
+        '\n'
+        '        close_btn = {"text": "✖️ Закрыть", "callback": self._ggen_close_cb}\n'
+        '        settings_btn = (\n'
+        '            {"text": "⚙️ Настройки", "callback": self._gcfg_home_cb}\n'
+        '            if hasattr(self, "_gcfg_home_cb")\n'
+        '            else _tab("home", "📋 Обзор")\n'
+        '        )\n'
+        '        tab_rows = [\n'
+        '            [_tab("gen", "🎨 Генерация"), _tab("mem", "🧠 Память")],\n'
+        '            [_tab("tools", "🧰 Инструменты"), _tab("diag", "🩺 Система")],\n'
+        '        ]\n'
+        '        if sec_id == "home":\n'
+        '            nav_row = [settings_btn, close_btn]\n'
+        '        elif sec_id == "diag":\n'
+        '            nav_row = [settings_btn, _tab("home", "📋 Обзор"), close_btn]\n'
+        '        else:\n'
+        '            nav_row = [_tab("home", "📋 Обзор"), close_btn]\n'
+        '\n'
+        '        raw_rows = list(action_rows) + tab_rows + [nav_row]\n'
+        '        if self._is_ascii_layout():\n'
+        '            body = self._ui_ascii_panel("G E N  •  C O M M A N D S", ascii_sections)\n'
+        '        else:\n'
+        '            body = "\\n".join(plain_blocks)\n'
+        '\n'
+        '        text = self._apply_ui_theme_text(body, promote_leading=True)\n'
+        '        if rich_on:\n'
+        '            themed_rich_blocks = [\n'
+        '                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks\n'
+        '            ]\n'
+        '            rich_sections = list(themed_rich_blocks)\n'
+        '            if action_rows:\n'
+        '                rich_sections.append(action_rows)\n'
+        '            rich_sections.append(tab_rows)\n'
+        '            rich_sections.append([nav_row])\n'
+        '            text = self._rich_panel_text(text, rich_sections)\n'
+        '        return text, self._theme_buttons(raw_rows)\n'
+        '\n'
+        '    async def _ggen_cb(self, call: InlineCall, section: str = "home"):\n'
+        '        text, btns = self._ggen_view(section)\n'
+        '        await self._panel_edit(call, text, btns)\n'
+        '\n'
+        '    async def _ggen_open_panel_cb(self, call: InlineCall, panel: str):\n'
+        '        if panel == "skey":\n'
+        '            text, btns = self._gskey_view("overview")\n'
+        '        elif panel == "mcp":\n'
+        '            text, btns = self._gmcp_home_view()\n'
+        '        elif panel == "skills":\n'
+        '            text, btns = self._gskills_list_view(page=1)\n'
+        '        elif panel == "theme":\n'
+        '            text, btns = self._gtheme_view()\n'
+        '        elif panel == "notes":\n'
+        '            history_key = self._call_history_key(call)\n'
+        '            if history_key is None:\n'
+        '                with contextlib.suppress(Exception):\n'
+        '                    await call.answer("Не удалось определить чат.", show_alert=True)\n'
+        '                return\n'
+        '            text, btns = self._gnotes_view(history_key)\n'
+        '        elif panel == "themes":\n'
+        '            history_key = self._call_history_key(call)\n'
+        '            if history_key is None:\n'
+        '                with contextlib.suppress(Exception):\n'
+        '                    await call.answer("Не удалось определить чат.", show_alert=True)\n'
+        '                return\n'
+        '            text, btns = self._gthemes_list_view(history_key, page=1)\n'
+        '        elif panel == "triggers":\n'
+        '            text, btns = self._gwindow_triggers_view()\n'
+        '        else:\n'
+        '            text, btns = self._ggen_view("home")\n'
+        '        await self._panel_edit(call, text, btns)\n'
+        '        with contextlib.suppress(Exception):\n'
+        '            await call.answer()\n'
+        '\n'
+        '    async def _ggen_close_cb(self, call: InlineCall):\n'
+        '        await self._close_fast_panel_call(call, "<b>Панель расширенных команд закрыта.</b>")\n'
+        '\n'
         '    @loader.command()\n'
-        '    async def gproxy(self, message: Message):\n'
-        "        '''[proxy/off] - Прокси для .gskey проверок: http://, socks5:// или tg://socks?...'''\n"
-        '        args = utils.get_args_raw(message).strip()\n'
+        '    async def ggen(self, message: Message, raw_args: str = None):\n'
+        '        """[команда] [аргументы] - расширенные команды (img, music, 3d, code, research, mcp, skills, doctor и др.)."""\n'
+        '        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()\n'
+        '        if not args_raw or args_raw.lower() in {"help", "--help", "-help", "list", "menu"}:\n'
+        '            text, btns = self._ggen_view("home")\n'
+        '            await self._open_fast_panel(message, text, btns)\n'
+        '            return\n'
+        '        parts = args_raw.split(maxsplit=1)\n'
+        '        sub = parts[0].lower()\n'
+        '        rest = parts[1].strip() if len(parts) > 1 else ""\n'
+        '        if sub in {"gen", "mem", "tools", "diag"} and not rest:\n'
+        '            text, btns = self._ggen_view(sub)\n'
+        '            await self._open_fast_panel(message, text, btns)\n'
+        '            return\n'
+        '        handler = self._resolve_subcommand("ggen", sub)\n'
+        '        if handler is None:\n'
+        '            looks_secret = bool(\n'
+        '                re.match(r"^(?:sk-|aiza|gsk_|hf_|xai-|pplx-|ghp_|gho_|bearer)", sub, re.IGNORECASE)\n'
+        '                or re.search(r"\\d{6,}", sub)\n'
+        '            )\n'
+        '            is_safe_label = (\n'
+        '                not looks_secret\n'
+        '                and bool(re.fullmatch(r"[a-zа-яё0-9_-]{1,16}", sub, re.IGNORECASE))\n'
+        '                and _scrub_secrets(sub) == sub\n'
+        '            )\n'
+        '            notice = (\n'
+        '                f"⚠️ Неизвестная команда: <code>{utils.escape_html(sub)}</code>"\n'
+        '                if is_safe_label\n'
+        '                else "⚠️ Неизвестная команда."\n'
+        '            )\n'
+        '            text, btns = self._ggen_view("home", notice=notice)\n'
+        '            await self._open_fast_panel(message, text, btns)\n'
+        '            return\n'
+        '        return await handler(message, rest)\n'
+        '\n'
+        '    async def gproxy(self, message: Message, raw_args: str = None):\n'
+        '        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()\n'
         '        if not args:\n'
         '            reply = await message.get_reply_message()\n'
         '            if reply and getattr(reply, "raw_text", None):\n'
@@ -35062,9 +37292,9 @@ class CommandsAutoMixin:
         '                message,\n'
         '                "🌐 <b>Gemini key-check proxy:</b> "\n'
         '                f"{self._masked_proxy_text()}\\n"\n'
-        '                "<code>.gproxy socks5://user:pass@host:port</code>\\n"\n'
-        '                "<code>.gproxy http://host:port</code>\\n"\n'
-        '                "<code>.gproxy off</code>\\n\\n"\n'
+        '                "<code>.ggen proxy socks5://user:pass@host:port</code>\\n"\n'
+        '                "<code>.ggen proxy http://host:port</code>\\n"\n'
+        '                "<code>.ggen proxy off</code>\\n\\n"\n'
         '                "ℹ️ <code>tg://proxy</code> (MTProto) подходит для Telegram, но не для HTTP API ключей. "\n'
         '                "Если ссылка <code>tg://socks</code>, я сам превращу ее в <code>socks5://</code>."\n'
         '            )\n'
@@ -35073,7 +37303,7 @@ class CommandsAutoMixin:
         '            return await self._ui_answer(\n'
         '                message,\n'
         '                f"❗️ <b>Прокси не установлен:</b>\\n{utils.escape_html(warning)}\\n\\n"\n'
-        '                "Для <code>.gskey</code> нужен именно HTTP/SOCKS-прокси. "\n'
+        '                "Для <code>.ggen skey</code> нужен именно HTTP/SOCKS-прокси. "\n'
         '                "Обычный MTProto можешь включить в Telegram отдельно, но Gemini API через него не пойдет."\n'
         '            )\n'
         '        if not proxy:\n'
@@ -35086,72 +37316,56 @@ class CommandsAutoMixin:
         '        shown = gnx_net_egress.mask_proxy(proxy) if gnx_net_egress else "•••"\n'
         '        await self._ui_answer(message, f"🌐 <b>Прокси для проверки ключей установлен:</b> <code>{utils.escape_html(shown)}</code>{extra}")\n'
         '\n'
-        '    @loader.command()\n'
-        '    async def gsh(self, message: Message):\n'
-        '        """- интерактивная карта и список всех команд GeminiNexus."""\n'
+        '    async def gsh(self, message: Message, raw_args: str = None):\n'
         '        head_icon = self._ui_icon("map", "🗺️")\n'
         '        spark_icon = self._ui_icon("spark", "✨")\n'
         '        brain_icon = self._ui_icon("brain", "🧠")\n'
         '        cfg_icon = self._ui_icon("gear", "⚙️")\n'
         '        mcp_icon = self._ui_icon("plug", "🔌")\n'
         '        stat_icon = self._ui_icon("stats", "📊")\n'
-        '        ctrl_icon = self._ui_icon("shield", "🛡️")\n'
         '        if self._is_minimal_layout():\n'
-        '            spark_icon, brain_icon, cfg_icon, mcp_icon, stat_icon, ctrl_icon = "1.", "2.", "3.", "4.", "5.", "6."\n'
+        '            spark_icon, brain_icon, cfg_icon, mcp_icon, stat_icon = "1.", "2.", "3.", "4.", "5."\n'
         '\n'
         '        text = "\\n\\n".join(\n'
         '            [\n'
         '                f"<b>{head_icon} {MODULE_TITLE} Command Map</b>",\n'
         '                self._help_block(\n'
-        '                    f"{spark_icon} 1. Общение и мультимодальная генерация",\n'
+        '                    f"{spark_icon} 1. Основные команды (верхний уровень - 9)",\n'
         '                    "• <code>.g</code> - основной запрос (<code>-m</code> фулл память, <code>-nm 10-40</code> срез пар).",\n'
         '                    "• <code>.gask</code> - быстрый вопрос без записи в память.",\n'
-        '                    "• <code>.gimg</code> - генерация и редактирование изображений.",\n'
-        '                    "• <code>.gcode</code> - ответ в виде файла кода.",\n'
-        '                    "• <code>.gresearch</code> - глубокое исследование (Deep Research).",\n'
-        '                    "• <code>.gmusic</code> - генерация музыки/аудио · <code>.g3d</code> - 3D (NVIDIA TRELLIS).",\n'
-        '                ),\n'
-        '                self._help_block(\n'
-        '                    f"{brain_icon} 2. Память, контекст и знания",\n'
-        '                    "• <code>.gmem</code> - менеджер памяти (<code>show</code>/<code>find</code>/<code>clear</code>/<code>reset</code>/<code>export</code>/<code>import</code>/<code>chats</code>).",\n'
-        '                    "• <code>.gwindow</code> - скользящее окно (<code>on</code>/<code>off</code>/<code>N</code>/<code>auto</code>/<code>triggers</code>).",\n'
-        '                    "• <code>.gcompact</code> - ручное сжатие рабочей сессии (при выкл. скользящем окне).",\n'
-        '                    "• <code>.gnotes</code> - постоянные заметки ИИ вне окна · <code>.gthemes</code> - векторные главы памяти.",\n'
-        '                    "• <code>.gprompt</code> / <code>.gpresets</code> - системный промпт и пресеты · <code>.gkb</code> - база знаний · <code>.gch</code> - анализ чата.",\n'
-        '                ),\n'
-        '                self._help_block(\n'
-        '                    f"{cfg_icon} 3. Провайдеры, подписки и оркестратор",\n'
-        '                    "• <code>.gcfg</code> - интерактивный конфигуратор провайдеров, CLI и глобальных настроек.",\n'
-        '                    "• <code>.gauth</code> - быстрое переключение text/image провайдера.",\n'
-        '                    "• <code>.gorch</code> - конструктор мультимодельного Оркестратора (Совет / Конвейер / Делегирование).",\n'
-        '                    "• <code>.gsubs</code> - пул подписок и ключей (<code>agy</code> / <code>claude</code> / <code>codex</code>).",\n'
-        '                    "• <code>.gskey</code> - скан/экспорт API-ключей · <code>.gproxy</code> - прокси проверок.",\n'
-        '                ),\n'
-        '                self._help_block(\n'
-        '                    f"{mcp_icon} 4. MCP-мост и навыки агента",\n'
-        '                    "• <code>.gmcp</code> - Telegram MCP Bridge и модульные тулы (<code>setup</code>/<code>add</code>/<code>edit</code>/<code>approve</code>/<code>export</code>/<code>import</code>).",\n'
-        '                    "• <code>.gskills</code> - библиотека кастомных навыков ИИ (<code>add</code>/<code>edit</code>/<code>export</code>/<code>import</code>).",\n'
-        '                ),\n'
-        '                self._help_block(\n'
-        '                    f"{stat_icon} 5. Оформление, статус и диагностика",\n'
-        '                    "• <code>.gtheme</code> - стиль UI ThemeMod (<code>minimal</code> | <code>premium</code> | <code>emoji</code> | <code>ascii</code> | <code>hybrid</code>).",\n'
-        '                    "• <code>.gstat</code> - статистика сессии (<code>keys</code>/<code>providers</code>/<code>runtime</code>/<code>cfgcheck</code>/<code>reset</code>).",\n'
-        '                    "• <code>.ginfo</code> - архитектура и статус GeminiNexus · <code>.gdoctor</code> - полная диагностика.",\n'
-        '                ),\n'
-        '                self._help_block(\n'
-        '                    f"{ctrl_icon} 6. Управление, авто-режим и TGP",\n'
         '                    "• <code>.gstop</code> - остановить генерацию в чате (или <code>.gstop all</code>).",\n'
-        '                    "• <code>.gauto</code> - автоответчик и ИИ-модерация (<code>on</code>/<code>off</code>/<code>chats</code>/<code>chance</code>/<code>mod</code>).",\n'
-        '                    "• <code>.tgp</code> / <code>.gtgp</code> - кастомные Premium эмодзи-паки для ИИ (<code>add</code>/<code>del</code>/<code>clear</code>).",\n'
+        '                    "• <code>.gans</code> - ответить на вопрос модели (<code>ask_user</code>).",\n'
+        '                    "• <code>.gcfg</code> - настройки · <code>.gsubs</code> - подписки · <code>.gorch</code> - оркестратор.",\n'
+        '                    "• <code>.gmem</code> - память и промпты · <code>.ggen</code> - расширенные команды.",\n'
+        '                ),\n'
+        '                self._help_block(\n'
+        '                    f"{brain_icon} 2. Генерация (.ggen)",\n'
+        '                    "• <code>.ggen img</code> - картинки · <code>.ggen music</code> - музыка · <code>.ggen 3d</code> - 3D.",\n'
+        '                    "• <code>.ggen code</code> - ответ файлом · <code>.ggen research</code> - Deep Research · <code>.ggen ch</code> - разбор чата.",\n'
+        '                ),\n'
+        '                self._help_block(\n'
+        '                    f"{cfg_icon} 3. Память и контекст (.gmem / .ggen)",\n'
+        '                    "• <code>.gmem show|find|clear|reset|export|import|chats</code> - история.",\n'
+        '                    "• <code>.gmem compact</code> - сжать сессию · <code>.gmem window</code> - скользящее окно.",\n'
+        '                    "• <code>.gmem notes</code> - заметки · <code>.gmem themes</code> - главы · <code>.gmem kb</code> - база знаний.",\n'
+        '                    "• <code>.gmem prompt</code> / <code>.gmem presets</code> - системный промпт и пресеты.",\n'
+        '                ),\n'
+        '                self._help_block(\n'
+        '                    f"{mcp_icon} 4. Инструменты и авто (.gcfg / .ggen)",\n'
+        '                    "• <code>.gcfg mcp</code> - Telegram MCP и свои тулы · <code>.gcfg skills</code> - навыки ИИ.",\n'
+        '                    "• <code>.gcfg auto</code> - автоответчик и модерация · <code>.gcfg tgp</code> - эмодзи-паки.",\n'
+        '                ),\n'
+        '                self._help_block(\n'
+        '                    f"{stat_icon} 5. Провайдеры, сеть и диагностика (.gcfg / .ggen)",\n'
+        '                    "• <code>.gcfg auth</code> - провайдер · <code>.gcfg keys</code> - API-ключи · <code>.gcfg proxy</code> - прокси.",\n'
+        '                    "• <code>.gcfg theme</code> - стиль UI · <code>.gcfg doctor</code> - диагностика · <code>.gcfg stat</code> - статистика · <code>.gcfg info</code> - о модуле.",\n'
         '                ),\n'
         '            ]\n'
         '        )\n'
         '        await utils.answer(message, self._apply_ui_theme_text(text))\n'
         '\n'
-        '    @loader.command()\n'
-        '    async def gstat(self, message: Message):\n'
-        "        '''- Показать статистику сессии (запросы, токены, время).'''\n"
-        '        args_raw = (utils.get_args_raw(message) or "").strip()\n'
+        '    async def gstat(self, message: Message, raw_args: str = None):\n'
+        '        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()\n'
         '        if args_raw.lower() in {"help", "--help", "-help"}:\n'
         '            return await self._ui_answer(message, self._gstat_help_text())\n'
         '        if args_raw:\n'
@@ -35332,9 +37546,10 @@ import os
 import time
 import asyncio
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx import timezone_utils as gnx_tz, xray_link as gnx_xray
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS
 from ..base import (
     DOCX_AVAILABLE,
     GOOGLE_AVAILABLE,
@@ -35343,6 +37558,7 @@ from ..base import (
     ProxyConnector,
     _parse_switch,
     _scrub_secrets,
+    communicate_or_kill,
     genai,
     types,
 )
@@ -35419,9 +37635,7 @@ class CommandsDiagnosticsMixin:
         ]
         await self._ui_answer(message, "\n".join(lines))
 
-    @loader.command(ru_doc="Диагностика: ключи, CLI-агенты, прокси.")
     async def gdoctor(self, message: Message, raw_args: str = ""):
-        """- глубокая диагностика: окружение, SDK, ping всех настроенных провайдеров, проверка CLI."""
         status = await utils.answer(message, self._apply_ui_theme_text(f"{self._ui_icon('wait', '⏳')} <b>Запускаю диагностику…</b>"))
         lines = [f"{self._ui_icon('med', '🩺')} <b>Gemini Doctor</b>"]
 
@@ -35467,9 +37681,10 @@ class CommandsDiagnosticsMixin:
         )
         try:
             ff_v = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                "ffmpeg", "-version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            ffmpeg_out, _ = await ff_v.communicate()
+            ffmpeg_out, _ = await communicate_or_kill(ff_v, 8)
             ffmpeg_v = ffmpeg_out.decode("utf-8", errors="replace").splitlines()[0] if ffmpeg_out else "?"
             lines.append(f"• <b>ffmpeg:</b> <code>{utils.escape_html(ffmpeg_v[:80])}</code>")
         except FileNotFoundError:
@@ -35542,8 +37757,9 @@ class CommandsDiagnosticsMixin:
                     cli_bin, "--version",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     env=gnx_tz.cli_env(os.environ.copy()),
+                    **SUBPROCESS_GROUP_KWARGS,
                 )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=8)
+                out, err = await communicate_or_kill(proc, 8)
                 version_line = (out.decode("utf-8", errors="replace") or err.decode("utf-8", errors="replace") or "").splitlines()
                 version_line = (version_line[0] if version_line else "?")[:80]
                 if proc.returncode == 0:
@@ -35638,7 +37854,7 @@ class CommandsDiagnosticsMixin:
 import re
 import random
 import html
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
@@ -35825,7 +38041,7 @@ class CommandsEmojiPacksMixin:
 
         if not packs:
             if not saved:
-                return [self._own_prefix(f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.tgp add &lt;ссылка/реплай&gt;</code></blockquote>")]
+                return [self._own_prefix(f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.ggen tgp add &lt;ссылка/реплай&gt;</code></blockquote>")]
             return [self._own_prefix(f"{header}\n<blockquote expandable>По запросу «{utils.escape_html(query)}» ничего не найдено.</blockquote>")]
 
         if show_titles:
@@ -35875,27 +38091,11 @@ class CommandsEmojiPacksMixin:
         for text in msgs:
             await self.client.send_message(call.chat_id, text)
 
-    @loader.command(
-        ru_doc="Управление и список кастомных эмодзи-паков Telegram Premium (TGP).\n"
-               "Использование:\n"
-               "• .tgp - показать список паков\n"
-               "• .tgp add <ссылка/название/reply> - добавить пак\n"
-               "• .tgp del <название/номер/reply> - удалить пак\n"
-               "• .tgp clear - очистить весь список паков",
-    )
-    async def tgp(self, message: Message):
-        """[add/del/clear/flags] [args] - управление и просмотр кастомных эмодзи-паков Telegram Premium."""
-        await self._tgp_handler(message)
+    async def tgp(self, message: Message, raw_args: str = None):
+        await self._tgp_handler(message, raw_args=raw_args)
 
-    @loader.command(
-        ru_doc="Алиас для .tgp - управление кастомными эмодзи-паками Telegram Premium.",
-    )
-    async def gtgp(self, message: Message):
-        """[add/del/clear/flags] [args] - алиас для .tgp."""
-        await self._tgp_handler(message)
-
-    async def _tgp_handler(self, message: Message):
-        raw_args = utils.get_args_raw(message) or ""
+    async def _tgp_handler(self, message: Message, raw_args: str = None):
+        raw_args = (raw_args if raw_args is not None else utils.get_args_raw(message)) or ""
         clean_args = raw_args.strip()
         tokens = clean_args.split()
         subcmd = tokens[0].lower() if tokens else ""
@@ -36009,7 +38209,7 @@ class CommandsEmojiPacksMixin:
             return await utils.answer(
                 message,
                 f"<tg-emoji emoji-id=5350477112677515642>⚠️</tg-emoji> <b>Укажите название, ссылку или номер для удаления:</b>\n"
-                f"<code>{self._hint('tgp del')} &lt;название/номер&gt;</code>\n\n"
+                f"<code>{self._hint('ggen tgp del')} &lt;название/номер&gt;</code>\n\n"
                 f"Сохранённые паки:\n" + "\n".join(lines)
             )
 
@@ -36059,428 +38259,426 @@ class CommandsEmojiPacksMixin:
             f'<i>ИИ больше не использует кастомные эмодзи.</i>'
         )
 ''')
-    _bundle['gnx.commands.generation'] = (False, (
-        '\n'
-        'import re\n'
-        'import io\n'
-        'import time\n'
-        'import uuid\n'
-        'from heroku import loader, utils\n'
-        'from herokutl.tl.types import Message\n'
-        'from ..base import GOOGLE_AVAILABLE, genai\n'
-        '\n'
-        '\n'
-        'class CommandsGenerationMixin:\n'
-        '    @loader.command()\n'
-        '    async def gresearch(self, message: Message):\n'
-        "        '''[--max] [--plan] [--viz] запрос - Gemini Deep Research Agent.'''\n"
-        '        return await self._run_stoppable("research", "🔬 Deep Research", message, self._gresearch_impl)\n'
-        '\n'
-        '    async def _gresearch_impl(self, message: Message):\n'
-        '        raw = utils.get_args_raw(message).strip()\n'
-        '        if not raw:\n'
-        '            return await self._ui_answer(message, self.strings["gresearch_usage"])\n'
-        '        flags = set(re.findall(r"(?<!\\S)--[a-zA-Z0-9_-]+", raw))\n'
-        '        prompt = re.sub(r"(?<!\\S)--(?:max|plan|viz|visual|fast)\\b", "", raw).strip()\n'
-        '        if not prompt:\n'
-        '            return await self._ui_answer(message, self.strings["gresearch_usage"])\n'
-        '        agent = "deep-research-max-preview-04-2026" if "--max" in flags else str(self.config.get("deep_research_agent") or "deep-research-preview-04-2026")\n'
-        '        if "--fast" in flags:\n'
-        '            agent = "deep-research-preview-04-2026"\n'
-        '        plan_mode = "--plan" in flags\n'
-        '        visualization = bool({"--viz", "--visual"}.intersection(flags))\n'
-        '        keys = self._get_sorted_keys()\n'
-        '        if not keys:\n'
-        '            return await self._ui_answer(message, self.strings["no_api_key"])\n'
-        '        status_msg = await self._ui_answer(\n'
-        '            message,\n'
-        '            self.strings["gresearch_processing"].format(utils.escape_html(agent), "starting"),\n'
-        '        )\n'
-        '        status_msg = await self.client.get_messages(status_msg.chat_id, ids=status_msg.id)\n'
-        '        self._stop_attach_status(status_msg)\n'
-        '        last_error = None\n'
-        '        for api_key in keys:\n'
-        '            try:\n'
-        '                text, images, interaction_id, status = await self._run_deep_research_once(\n'
-        '                    api_key,\n'
-        '                    prompt,\n'
-        '                    agent,\n'
-        '                    plan_mode=plan_mode,\n'
-        '                    visualization=visualization,\n'
-        '                    status_msg=status_msg,\n'
-        '                )\n'
-        '                if not text and not images:\n'
-        '                    text = self.strings["gresearch_no_output"]\n'
-        '                caption = (\n'
-        '                    f"🔎 <b>Gemini Deep Research</b>\\n"\n'
-        '                    f"🤖 <code>{utils.escape_html(agent)}</code>\\n"\n'
-        '                    f"🆔 <code>{utils.escape_html(interaction_id)}</code>\\n"\n'
-        '                    f"📌 <code>{utils.escape_html(status)}</code>"\n'
-        '                )\n'
-        '                if text and len(text) <= 3900:\n'
-        '                    response_html = self._markdown_to_html(text)\n'
-        '                    await utils.answer(status_msg, f"{caption}\\n\\n{self._format_response_with_smart_separation(response_html)}")\n'
-        '                elif text:\n'
-        '                    file = io.BytesIO(text.encode("utf-8"))\n'
-        '                    file.name = f"gemini_deep_research_{interaction_id}.txt"\n'
-        '                    await status_msg.delete()\n'
-        '                    await self.client.send_file(utils.get_chat_id(message), file, caption=caption, reply_to=message.id)\n'
-        '                else:\n'
-        '                    await self._ui_answer(status_msg, caption)\n'
-        '                for idx, (image_bytes, ext) in enumerate(images, 1):\n'
-        '                    image_file = io.BytesIO(image_bytes)\n'
-        '                    image_file.name = f"deep_research_visual_{idx}.{ext or \'png\'}"\n'
-        '                    await self.client.send_file(\n'
-        '                        utils.get_chat_id(message),\n'
-        '                        image_file,\n'
-        '                        caption=f"📊 <b>Deep Research visual</b> <code>{idx}</code>",\n'
-        '                        reply_to=message.id,\n'
-        '                    )\n'
-        '                return\n'
-        '            except Exception as e:\n'
-        '                err_str = str(e).lower()\n'
-        '                last_error = e\n'
-        '                if any(x in err_str for x in ["quota", "exhausted", "429", "rate limit"]):\n'
-        '                    self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))\n'
-        '                    continue\n'
-        '                if any(x in err_str for x in ["api key not valid", "api_key_invalid", "permission_denied", "client application"]):\n'
-        '                    self._set_key_cooldown(api_key, 86400 * 365)\n'
-        '                    continue\n'
-        '                break\n'
-        '        await self._ui_answer(status_msg, self._handle_error(last_error or RuntimeError("Deep Research failed")))\n'
-        '\n'
-        '    @loader.command()\n'
-        '    async def gmusic(self, message: Message):\n'
-        '        """<промпт> - сгенерировать музыку/аудио через Gemini (Lyria)."""\n'
-        '        return await self._run_stoppable("music", "🎵 Музыка", message, self._gmusic_impl)\n'
-        '\n'
-        '    async def _gmusic_impl(self, message: Message):\n'
-        '        if not GOOGLE_AVAILABLE:\n'
-        '            return await self._ui_answer(message, self.strings["new_sdk_missing"])\n'
-        '        args = utils.get_args_raw(message)\n'
-        '        if not args:\n'
-        '            return await self._ui_answer(message, "🎵 <b>Введите промпт для генерации музыки.</b>\\nПример: <code>.gmusic веселая мелодия на гитаре</code>")\n'
-        '        m = await self._ui_answer(message, "🎵 <b>Генерация аудио...</b>")\n'
-        '        self._stop_attach_status(m)\n'
-        '        keys = self._get_sorted_keys()\n'
-        '        if not keys:\n'
-        '            return await self._ui_answer(m, self.strings["all_keys_exhausted"].format(len(self.api_keys)))\n'
-        '        audio_bytes = None\n'
-        '        lyrics_text = ""\n'
-        '        last_error = None\n'
-        '        for key in keys:\n'
-        '            try:\n'
-        '                client = genai.Client(api_key=key, http_options=self._google_http_options())\n'
-        '                interaction = await client.aio.interactions.create(\n'
-        '                    model="lyria-3-clip-preview",\n'
-        '                    input=args\n'
-        '                )\n'
-        '                if interaction.outputs:\n'
-        '                    for output in interaction.outputs:\n'
-        '                        if output.type == "audio" and output.data:\n'
-        '                            import base64\n'
-        '                            audio_bytes = base64.b64decode(output.data)\n'
-        '                        elif output.type == "text" and output.text:\n'
-        '                            lyrics_text = output.text\n'
-        '                if audio_bytes:\n'
-        '                    break\n'
-        '                raise ValueError("Модель не вернула аудио-данные (возможно, сработал фильтр безопасности)")\n'
-        '            except Exception as e:\n'
-        '                err_str = str(e).lower()\n'
-        '                if any(x in err_str for x in ["429", "quota", "exhausted"]):\n'
-        '                    self._set_key_cooldown(key, 3600)\n'
-        '                elif any(x in err_str for x in ["api key not valid", "api_key_invalid", "permission_denied", "client application"]) and "model" not in err_str:\n'
-        '                    self._set_key_cooldown(key, 86400 * 365)\n'
-        '                last_error = e\n'
-        '                continue\n'
-        '        if not audio_bytes:\n'
-        '            return await self._ui_answer(m, f"❌ <b>Ошибка генерации музыки:</b> {utils.escape_html(str(last_error or \'Не удалось получить аудио\'))[:400]}")\n'
-        '        out = io.BytesIO(audio_bytes)\n'
-        '        out.name = f"gemini_music_{uuid.uuid4().hex[:6]}.mp3"\n'
-        '        caption = f"🎵 <b>Gemini Music (Lyria-3)</b>\\n📜 <code>{utils.escape_html(args[:100])}</code>"\n'
-        '        if lyrics_text:\n'
-        '            caption += f"\\n\\n🎤 <b>Текст:</b>\\n<blockquote>{utils.escape_html(lyrics_text[:800])}</blockquote>"\n'
-        '        await self.client.send_file(\n'
-        '            utils.get_chat_id(message),\n'
-        '            out,\n'
-        '            caption=caption,\n'
-        '            reply_to=message.id,\n'
-        '            voice=True\n'
-        '        )\n'
-        '        await m.delete()\n'
-        '\n'
-        '    @loader.command()\n'
-        '    async def gcode(self, message: Message):\n'
-        '        """[текст/reply] [--py/--md/--txt/--js] - отправить ответ Gemini как скачиваемый файл кода."""\n'
-        '        args_raw = utils.get_args_raw(message).strip()\n'
-        '        ext_map = {"--py": "py", "--python": "py", "--md": "md", "--markdown": "md",\n'
-        '                   "--js": "js", "--ts": "ts", "--json": "json", "--txt": "txt",\n'
-        '                   "--html": "html", "--css": "css", "--sh": "sh", "--bash": "sh"}\n'
-        '        file_ext = "txt"\n'
-        '        kept = []\n'
-        '        for tok in args_raw.split(" "):\n'
-        '            low = tok.strip().lower()\n'
-        '            if low in ext_map and file_ext == "txt":\n'
-        '                file_ext = ext_map[low]\n'
-        '                continue\n'
-        '            kept.append(tok)\n'
-        '        args_raw = " ".join(kept).strip()\n'
-        '        if not args_raw:\n'
-        '            reply = await message.get_reply_message()\n'
-        '            if reply and reply.raw_text:\n'
-        '                args_raw = reply.raw_text\n'
-        '        if not args_raw:\n'
-        '            return await self._ui_answer(message, "⚠️ <i>Введите текст запроса или ответьте на сообщение.</i>")\n'
-        '\n'
-        '        status_msg = await self._ui_answer(message, self.strings.get("processing", \'<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Обработка...</b>\'))\n'
-        '        try:\n'
-        '            status_msg = await self.client.get_messages(status_msg.chat_id, ids=status_msg.id)\n'
-        '        except Exception:\n'
-        '            pass\n'
-        '        try:\n'
-        '            parts, warnings = await self._prepare_parts(message, custom_text=args_raw)\n'
-        '            if not parts:\n'
-        '                return await self._ui_answer(status_msg, self.strings.get("no_prompt_or_media", "⚠️ Нет запроса."))\n'
-        '            result_text = None\n'
-        '            provider = self._normalize_provider_name()\n'
-        '            target_model = self._resolve_effective_model(provider, self.config.get("model_name"), parts, args_raw)\n'
-        '            sys_instruct = self._with_secrets_directive(self.config.get("system_instruction") or None)\n'
-        '\n'
-        '            if provider == "google":\n'
-        '                if not self._get_sorted_keys():\n'
-        '                    return await self._ui_answer(status_msg, self.strings["no_api_key"])\n'
-        '                result_text = await self._google_generate_text_ephemeral(\n'
-        '                    model_name=target_model,\n'
-        '                    prompt=args_raw,\n'
-        '                    parts=parts,\n'
-        '                    system_instruction=sys_instruct,\n'
-        '                    use_url_context=bool(re.search(r"https?://\\S+", args_raw or "")),\n'
-        '                )\n'
-        '            elif provider in self.CLI_PROVIDERS or provider == "orchestrator":\n'
-        '                result_text = await self._orchestrator_invoke_provider(\n'
-        '                    provider, "" if provider == "orchestrator" else target_model, args_raw, system_prompt=sys_instruct\n'
-        '                )\n'
-        '                if provider == "orchestrator":\n'
-        '                    target_model = self._resolve_effective_model("google", "", [], "")\n'
-        '            elif provider == "anthropic":\n'
-        '                openai_msgs = self._convert_google_history_to_openai([], sys_instruct)\n'
-        '                content_list = [{"type": "text", "text": p.text} for p in parts if hasattr(p, "text") and p.text]\n'
-        '                openai_msgs.append({"role": "user", "content": content_list or args_raw})\n'
-        '                result_text = await self._send_to_anthropic_api(target_model, openai_msgs, self._temperature_for("anthropic"))\n'
-        '            else:\n'
-        '                openai_msgs = self._convert_google_history_to_openai([], sys_instruct)\n'
-        '                content_list = [{"type": "text", "text": p.text} for p in parts if hasattr(p, "text") and p.text]\n'
-        '                openai_msgs.append({"role": "user", "content": content_list or args_raw})\n'
-        '                result_text = await self._send_to_OpenAI_format_api(provider, target_model, openai_msgs, self._temperature_for(provider))\n'
-        '\n'
-        '            if not result_text:\n'
-        '                return await self._ui_answer(status_msg, "⚠️ <b>Ответ пустой.</b>")\n'
-        '\n'
-        '            style = self._provider_response_style(provider)\n'
-        '            safe_prompt = re.sub(r"[^\\w\\s-]", "", args_raw[:30]).strip().replace(" ", "_")\n'
-        '            fallback_name = f"{style[\'file\']}_{safe_prompt or \'response\'}.{file_ext}"\n'
-        '            resolved_name, clean = self._extract_generated_file(result_text, fallback_name=fallback_name)\n'
-        '            resolved_name = self._safe_generated_filename(resolved_name, fallback_name)\n'
-        '            if "." not in resolved_name:\n'
-        '                resolved_name += f".{file_ext}"\n'
-        '            file_buf = io.BytesIO(clean.encode("utf-8"))\n'
-        '            file_buf.name = resolved_name\n'
-        '\n'
-        '            await status_msg.delete()\n'
-        '            caption = (\n'
-        '                f"📄 <b>{utils.escape_html(self._provider_label(provider))} → файл</b>\\n"\n'
-        '                f"🤖 <code>{utils.escape_html(target_model)}</code>\\n"\n'
-        '                f"📝 <code>{file_buf.name}</code>\\n"\n'
-        '                f"📏 {len(clean)} символов"\n'
-        '            )\n'
-        '            await self.client.send_file(\n'
-        '                utils.get_chat_id(message),\n'
-        '                file_buf,\n'
-        '                caption=caption,\n'
-        '                reply_to=message.id,\n'
-        '            )\n'
-        '        except Exception as e:\n'
-        '            await self._ui_answer(status_msg, self.strings.get("generic_error", "❗ Ошибка:\\n<code>{}</code>").format(utils.escape_html(str(e))))\n'
-        '\n'
-        '    @loader.command()\n'
-        '    async def gimg(self, message: Message):\n'
-        '        """<промпт> [реплай на фото] - генерация и редактирование изображений через Gemini."""\n'
-        '        return await self._run_stoppable("image", "🎨 Картинка", message, self._gimg_impl)\n'
-        '\n'
-        '    async def _gimg_impl(self, message: Message):\n'
-        '        args = utils.get_args_raw(message) or ""\n'
-        '        reply = await message.get_reply_message()\n'
-        '        chat_id = utils.get_chat_id(message)\n'
-        '        retry_entry = None\n'
-        '        if args.lower() in ["-h", "--history", "history"]:\n'
-        '            history = self.gimg_sessions.get(str(chat_id), [])\n'
-        '            if not history:\n'
-        '                return await self._ui_answer(message, "ℹ️ <b>История промптов пуста.</b>")\n'
-        '            text = "🕒 <b>История промптов:</b>\\n\\n"\n'
-        '            for i, entry in enumerate(reversed(history[-15:]), 1):\n'
-        '                entry_provider = self._normalize_image_provider_name(entry.get("provider")) or self._current_image_provider()\n'
-        '                entry_model = entry.get("model") or self._image_provider_model_name(entry_provider)\n'
-        '                text += (\n'
-        '                    f"{i}. <code>{utils.escape_html(entry[\'prompt\'][:160])}</code>\\n"\n'
-        '                    f"   <i>{utils.escape_html(self._image_provider_specs().get(entry_provider, {}).get(\'label\', entry_provider))}</i>"\n'
-        '                    f" · <code>{utils.escape_html(str(entry_model)[:80])}</code>\\n\\n"\n'
-        '                )\n'
-        '            return await self._ui_answer(message, text)\n'
-        '        if args.lower() in ["-r", "--retry", "retry"]:\n'
-        '            history = self.gimg_sessions.get(str(chat_id), [])\n'
-        '            if not history:\n'
-        '                return await self._ui_answer(message, "ℹ️ <b>Нет предыдущего запроса для повтора.</b>")\n'
-        '            retry_entry = history[-1]\n'
-        '            args = retry_entry["prompt"]\n'
-        '        input_imgs = []\n'
-        '        if reply:\n'
-        '            media_messages = []\n'
-        '            if getattr(reply, "grouped_id", None):\n'
-        '                try:\n'
-        '                    msgs = await self.client.get_messages(reply.chat_id, limit=10, min_id=reply.id - 10, max_id=reply.id + 10)\n'
-        '                    msgs = [m for m in msgs if getattr(m, "grouped_id", None) == reply.grouped_id and (m.photo or (m.document and m.document.mime_type.startswith("image/")))]\n'
-        '                    if not any(m.id == reply.id for m in msgs):\n'
-        '                        if reply.photo or (reply.document and reply.document.mime_type.startswith("image/")):\n'
-        '                            msgs.append(reply)\n'
-        '                    msgs.sort(key=lambda x: x.id)\n'
-        '                    media_messages = msgs\n'
-        '                except Exception:\n'
-        '                    media_messages = [reply]\n'
-        '            else:\n'
-        '                media_messages = [reply]\n'
-        '            attachments = []\n'
-        '            for item in media_messages:\n'
-        '                attachments.extend(await self._message_attachments(item))\n'
-        '            for m in attachments[:self._RICH_MEDIA_MAX]:\n'
-        '                if m.photo or (m.document and m.document.mime_type.startswith("image/")):\n'
-        '                    b = await self.client.download_media(m, bytes)\n'
-        '                    if b:\n'
-        '                        input_imgs.append(b)\n'
-        '        if not args and not input_imgs:\n'
-        '            return await self._ui_answer(message, "🎨 <b>Введите промпт.</b>\\nПример: <code>.gimg кот в космосе</code>")\n'
-        '        prompt = args if args else "Describe/Modify this image"\n'
-        '        image_provider = self._normalize_image_provider_name((retry_entry or {}).get("provider")) or self._current_image_provider()\n'
-        '        model = self._image_provider_model_name(image_provider, (retry_entry or {}).get("model"))\n'
-        '        target = None\n'
-        '        try:\n'
-        '            target = await self.inline.form(\n'
-        '                text=self._apply_ui_theme_text(self.strings["gimg_process"].format(model=model), promote_leading=True),\n'
-        '                message=message,\n'
-        '            )\n'
-        '        except Exception:\n'
-        '            pass\n'
-        '        if not target:\n'
-        '            target = await self._ui_answer(message, self.strings["gimg_process"].format(model=model))\n'
-        '        self._stop_attach_status(target)\n'
-        '        hist = self.gimg_sessions.setdefault(str(chat_id), [])\n'
-        '        hist.append({"prompt": prompt, "model": model, "provider": image_provider, "date": time.time()})\n'
-        '        if len(hist) > 15:\n'
-        '            hist.pop(0)\n'
-        '        try:\n'
-        '            img_bytes, img_ext, model, image_label = await self._run_generation_with_retries(\n'
-        '                lambda: self._generate_image_with_provider(\n'
-        '                    image_provider,\n'
-        '                    prompt,\n'
-        '                    input_imgs=input_imgs,\n'
-        '                    model_name=model,\n'
-        '                ),\n'
-        '                provider_name=f"{image_provider} image",\n'
-        '            )\n'
-        '            session_id = uuid.uuid4().hex[:8]\n'
-        '            self.gimg_sessions[session_id] = {\n'
-        '                "img_bytes": img_bytes,\n'
-        '                "prompt": prompt,\n'
-        '                "model": model,\n'
-        '                "chat_id": chat_id,\n'
-        '                "provider": image_provider,\n'
-        '                "input_imgs": input_imgs or None,\n'
-        '            }\n'
-        '            caption = (\n'
-        '                f"🎨 <b>{utils.escape_html(image_label)}</b>\\n"\n'
-        '                f"🧠 <code>{model}</code>\\n"\n'
-        '                f"📜 <code>{utils.escape_html(prompt[:100])}</code>"\n'
-        '            )\n'
-        '            inline_buttons = []\n'
-        '            if self.config["interactive_buttons"]:\n'
-        '                inline_buttons = [\n'
-        '                    [\n'
-        '                        {"text": "🔄 Повтор", "callback": self._gimg_inline_retry, "args": (session_id,)},\n'
-        '                        {"text": "☁️ Ссылка", "callback": self._gimg_inline_upload, "args": (session_id,)},\n'
-        '                    ]\n'
-        '                ]\n'
-        '            self._gimg_prune_sessions()\n'
-        '            if hasattr(target, "edit"):\n'
-        '                ok = await self._gimg_show_photo(target, img_bytes, img_ext, caption, inline_buttons if inline_buttons else None)\n'
-        '                if ok:\n'
-        '                    return\n'
-        '            if hasattr(target, "delete"):\n'
-        '                try:\n'
-        '                    await target.delete()\n'
-        '                except Exception:\n'
-        '                    pass\n'
-        '            out = io.BytesIO(img_bytes)\n'
-        '            out.name = f"gemini_{session_id}.{img_ext}"\n'
-        '            await self.client.send_file(\n'
-        '                chat_id,\n'
-        '                out,\n'
-        '                caption=caption,\n'
-        '                reply_to=message.id,\n'
-        '            )\n'
-        '        except Exception as e:\n'
-        '            err_text = f"❌ <b>Ошибка:</b>\\n<code>{utils.escape_html(str(e))}</code>"\n'
-        '            if hasattr(target, "edit"):\n'
-        '                try:\n'
-        '                    await target.edit(self._own_prefix(err_text))\n'
-        '                    return\n'
-        '                except Exception:\n'
-        '                    pass\n'
-        '            await self._ui_answer(message, err_text)\n'
-        '\n'
-        '\n'
-        '    @loader.command()\n'
-        '    async def g3d(self, message: Message):\n'
-        '        """[текст/reply image] - генерация 3D модели через NVIDIA TRELLIS"""\n'
-        '        if not self._get_provider_keys("nvidia"):\n'
-        '            return await self._ui_answer(\n'
-        '                message,\n'
-        '                "❗️ <b>NVIDIA API key не настроен.</b>\\n"\n'
-        '                "<code>.cfg gemini Nvidia_api_key КЛЮЧ</code>\\n"\n'
-        '                "Получить: https://build.nvidia.com/explore/discover",\n'
-        '            )\n'
-        '        args = utils.get_args_raw(message)\n'
-        '        status_msg = await self._ui_answer(message, self.strings["processing"])\n'
-        '        parts, warnings = await self._prepare_parts(message, custom_text=args)\n'
-        '        prompt = self._extract_request_text_for_display(parts, args) if parts else args\n'
-        '        if not prompt or prompt in ("[запрос без текста]", self.strings.get("no_text_query", "[запрос без текста]")):\n'
-        '            prompt = args\n'
-        '        image_parts = []\n'
-        '        for p in parts or []:\n'
-        '            blob = getattr(p, "inline_data", None)\n'
-        '            mime = str(getattr(blob, "mime_type", "") or "")\n'
-        '            if blob is not None and mime.startswith("image/") and getattr(blob, "data", None):\n'
-        '                image_parts.append({"media_bytes": blob.data, "mime": mime})\n'
-        '        if not prompt and not image_parts:\n'
-        '            return await self._ui_answer(status_msg, self.strings["no_prompt_or_media"])\n'
-        '        if not prompt:\n'
-        '            prompt = "3D model of the object in the image"\n'
-        '        try:\n'
-        '            data = await self._nvidia_3d_generate(prompt, parts=image_parts or None)\n'
-        '        except Exception as e:\n'
-        '            return await self._ui_answer(status_msg, self.strings["api_error"].format(str(e)))\n'
-        '        preview = io.BytesIO(data["preview_bytes"])\n'
-        '        preview.name = f"trellis_preview.{data[\'preview_ext\']}"\n'
-        '        model_file = io.BytesIO(data["model_bytes"])\n'
-        '        model_file.name = f"trellis_model.{data[\'model_ext\']}"\n'
-        '        cap = (\n'
-        '            f"🤖 <b>NVIDIA TRELLIS 3D</b>\\n"\n'
-        '            f"📜 <code>{utils.escape_html(prompt[:100])}</code>\\n"\n'
-        '            f"📎 <b>Модель:</b> <code>{model_file.name}</code>"\n'
-        '        )\n'
-        "        await status_msg.delete() if hasattr(status_msg, 'delete') else None\n"
-        '        chat_id = utils.get_chat_id(message)\n'
-        '        await self.client.send_file(chat_id, preview, caption=cap)\n'
-        '        await self.client.send_file(chat_id, model_file, caption="📎 <b>GLB модель</b>")\n'
-    ))
+    _bundle['gnx.commands.generation'] = (False, r'''
+import re
+import io
+import time
+import uuid
+from heroku import utils
+from herokutl.tl.types import Message
+from ..base import GOOGLE_AVAILABLE, genai
+
+
+class CommandsGenerationMixin:
+    async def gresearch(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "research", "🔬 Deep Research", message,
+            lambda m: self._gresearch_impl(m, raw_args=raw_args),
+        )
+
+    async def _gresearch_impl(self, message: Message, raw_args: str = None):
+        raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
+        if not raw:
+            return await self._ui_answer(message, self.strings["gresearch_usage"])
+        flags = set(re.findall(r"(?<!\S)--[a-zA-Z0-9_-]+", raw))
+        prompt = re.sub(r"(?<!\S)--(?:max|plan|viz|visual|fast)\b", "", raw).strip()
+        if not prompt:
+            return await self._ui_answer(message, self.strings["gresearch_usage"])
+        agent = "deep-research-max-preview-04-2026" if "--max" in flags else str(self.config.get("deep_research_agent") or "deep-research-preview-04-2026")
+        if "--fast" in flags:
+            agent = "deep-research-preview-04-2026"
+        plan_mode = "--plan" in flags
+        visualization = bool({"--viz", "--visual"}.intersection(flags))
+        keys = self._get_sorted_keys()
+        if not keys:
+            return await self._ui_answer(message, self.strings["no_api_key"])
+        status_msg = await self._ui_answer(
+            message,
+            self.strings["gresearch_processing"].format(utils.escape_html(agent), "starting"),
+        )
+        status_msg = await self.client.get_messages(status_msg.chat_id, ids=status_msg.id)
+        self._stop_attach_status(status_msg)
+        last_error = None
+        for api_key in keys:
+            try:
+                text, images, interaction_id, status = await self._run_deep_research_once(
+                    api_key,
+                    prompt,
+                    agent,
+                    plan_mode=plan_mode,
+                    visualization=visualization,
+                    status_msg=status_msg,
+                )
+                if not text and not images:
+                    text = self.strings["gresearch_no_output"]
+                caption = (
+                    f"🔎 <b>Gemini Deep Research</b>\n"
+                    f"🤖 <code>{utils.escape_html(agent)}</code>\n"
+                    f"🆔 <code>{utils.escape_html(interaction_id)}</code>\n"
+                    f"📌 <code>{utils.escape_html(status)}</code>"
+                )
+                if text and len(text) <= 3900:
+                    response_html = self._markdown_to_html(text)
+                    await utils.answer(status_msg, f"{caption}\n\n{self._format_response_with_smart_separation(response_html)}")
+                elif text:
+                    file = io.BytesIO(text.encode("utf-8"))
+                    file.name = f"gemini_deep_research_{interaction_id}.txt"
+                    await status_msg.delete()
+                    await self.client.send_file(utils.get_chat_id(message), file, caption=caption, reply_to=message.id)
+                else:
+                    await self._ui_answer(status_msg, caption)
+                for idx, (image_bytes, ext) in enumerate(images, 1):
+                    image_file = io.BytesIO(image_bytes)
+                    image_file.name = f"deep_research_visual_{idx}.{ext or 'png'}"
+                    await self.client.send_file(
+                        utils.get_chat_id(message),
+                        image_file,
+                        caption=f"📊 <b>Deep Research visual</b> <code>{idx}</code>",
+                        reply_to=message.id,
+                    )
+                return
+            except Exception as e:
+                err_str = str(e).lower()
+                last_error = e
+                if any(x in err_str for x in ["quota", "exhausted", "429", "rate limit"]):
+                    self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))
+                    continue
+                if any(x in err_str for x in ["api key not valid", "api_key_invalid", "permission_denied", "client application"]):
+                    self._set_key_cooldown(api_key, 86400 * 365)
+                    continue
+                break
+        await self._ui_answer(status_msg, self._handle_error(last_error or RuntimeError("Deep Research failed")))
+
+    async def gmusic(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "music", "🎵 Музыка", message,
+            lambda m: self._gmusic_impl(m, raw_args=raw_args),
+        )
+
+    async def _gmusic_impl(self, message: Message, raw_args: str = None):
+        if not GOOGLE_AVAILABLE:
+            return await self._ui_answer(message, self.strings["new_sdk_missing"])
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
+        if not args:
+            return await self._ui_answer(message, "🎵 <b>Введите промпт для генерации музыки.</b>\nПример: <code>.ggen music веселая мелодия на гитаре</code>")
+        m = await self._ui_answer(message, "🎵 <b>Генерация аудио...</b>")
+        self._stop_attach_status(m)
+        keys = self._get_sorted_keys()
+        if not keys:
+            return await self._ui_answer(m, self.strings["all_keys_exhausted"].format(len(self.api_keys)))
+        audio_bytes = None
+        lyrics_text = ""
+        last_error = None
+        for key in keys:
+            try:
+                client = genai.Client(api_key=key, http_options=self._google_http_options())
+                interaction = await client.aio.interactions.create(
+                    model="lyria-3-clip-preview",
+                    input=args
+                )
+                if interaction.outputs:
+                    for output in interaction.outputs:
+                        if output.type == "audio" and output.data:
+                            import base64
+                            audio_bytes = base64.b64decode(output.data)
+                        elif output.type == "text" and output.text:
+                            lyrics_text = output.text
+                if audio_bytes:
+                    break
+                raise ValueError("Модель не вернула аудио-данные (возможно, сработал фильтр безопасности)")
+            except Exception as e:
+                err_str = str(e).lower()
+                if any(x in err_str for x in ["429", "quota", "exhausted"]):
+                    self._set_key_cooldown(key, 3600)
+                elif any(x in err_str for x in ["api key not valid", "api_key_invalid", "permission_denied", "client application"]) and "model" not in err_str:
+                    self._set_key_cooldown(key, 86400 * 365)
+                last_error = e
+                continue
+        if not audio_bytes:
+            return await self._ui_answer(m, f"❌ <b>Ошибка генерации музыки:</b> {utils.escape_html(str(last_error or 'Не удалось получить аудио'))[:400]}")
+        out = io.BytesIO(audio_bytes)
+        out.name = f"gemini_music_{uuid.uuid4().hex[:6]}.mp3"
+        caption = f"🎵 <b>Gemini Music (Lyria-3)</b>\n📜 <code>{utils.escape_html(args[:100])}</code>"
+        if lyrics_text:
+            caption += f"\n\n🎤 <b>Текст:</b>\n<blockquote>{utils.escape_html(lyrics_text[:800])}</blockquote>"
+        await self.client.send_file(
+            utils.get_chat_id(message),
+            out,
+            caption=caption,
+            reply_to=message.id,
+            voice=True
+        )
+        await m.delete()
+
+    async def gcode(self, message: Message, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
+        ext_map = {"--py": "py", "--python": "py", "--md": "md", "--markdown": "md",
+                   "--js": "js", "--ts": "ts", "--json": "json", "--txt": "txt",
+                   "--html": "html", "--css": "css", "--sh": "sh", "--bash": "sh"}
+        file_ext = "txt"
+        kept = []
+        for tok in args_raw.split(" "):
+            low = tok.strip().lower()
+            if low in ext_map and file_ext == "txt":
+                file_ext = ext_map[low]
+                continue
+            kept.append(tok)
+        args_raw = " ".join(kept).strip()
+        if not args_raw:
+            reply = await message.get_reply_message()
+            if reply and reply.raw_text:
+                args_raw = reply.raw_text
+        if not args_raw:
+            return await self._ui_answer(message, "⚠️ <i>Введите текст запроса или ответьте на сообщение.</i>")
+
+        status_msg = await self._ui_answer(message, self.strings.get("processing", '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Обработка...</b>'))
+        try:
+            status_msg = await self.client.get_messages(status_msg.chat_id, ids=status_msg.id)
+        except Exception:
+            pass
+        try:
+            parts, warnings = await self._prepare_parts(message, custom_text=args_raw)
+            if not parts:
+                return await self._ui_answer(status_msg, self.strings.get("no_prompt_or_media", "⚠️ Нет запроса."))
+            result_text = None
+            provider = self._normalize_provider_name()
+            target_model = self._resolve_effective_model(provider, self.config.get("model_name"), parts, args_raw)
+            sys_instruct = self._with_secrets_directive(self.config.get("system_instruction") or None)
+
+            if provider == "google":
+                if not self._get_sorted_keys():
+                    return await self._ui_answer(status_msg, self.strings["no_api_key"])
+                result_text = await self._google_generate_text_ephemeral(
+                    model_name=target_model,
+                    prompt=args_raw,
+                    parts=parts,
+                    system_instruction=sys_instruct,
+                    use_url_context=bool(re.search(r"https?://\S+", args_raw or "")),
+                )
+            elif provider in self.CLI_PROVIDERS or provider == "orchestrator":
+                result_text = await self._orchestrator_invoke_provider(
+                    provider, "" if provider == "orchestrator" else target_model, args_raw, system_prompt=sys_instruct
+                )
+                if provider == "orchestrator":
+                    target_model = self._resolve_effective_model("google", "", [], "")
+            elif provider == "anthropic":
+                openai_msgs = self._convert_google_history_to_openai([], sys_instruct)
+                content_list = [{"type": "text", "text": p.text} for p in parts if hasattr(p, "text") and p.text]
+                openai_msgs.append({"role": "user", "content": content_list or args_raw})
+                result_text = await self._send_to_anthropic_api(target_model, openai_msgs, self._temperature_for("anthropic"))
+            else:
+                openai_msgs = self._convert_google_history_to_openai([], sys_instruct)
+                content_list = [{"type": "text", "text": p.text} for p in parts if hasattr(p, "text") and p.text]
+                openai_msgs.append({"role": "user", "content": content_list or args_raw})
+                result_text = await self._send_to_OpenAI_format_api(provider, target_model, openai_msgs, self._temperature_for(provider))
+
+            if not result_text:
+                return await self._ui_answer(status_msg, "⚠️ <b>Ответ пустой.</b>")
+
+            style = self._provider_response_style(provider)
+            safe_prompt = re.sub(r"[^\w\s-]", "", args_raw[:30]).strip().replace(" ", "_")
+            fallback_name = f"{style['file']}_{safe_prompt or 'response'}.{file_ext}"
+            resolved_name, clean = self._extract_generated_file(result_text, fallback_name=fallback_name)
+            resolved_name = self._safe_generated_filename(resolved_name, fallback_name)
+            if "." not in resolved_name:
+                resolved_name += f".{file_ext}"
+            file_buf = io.BytesIO(clean.encode("utf-8"))
+            file_buf.name = resolved_name
+
+            await status_msg.delete()
+            caption = (
+                f"📄 <b>{utils.escape_html(self._provider_label(provider))} → файл</b>\n"
+                f"🤖 <code>{utils.escape_html(target_model)}</code>\n"
+                f"📝 <code>{file_buf.name}</code>\n"
+                f"📏 {len(clean)} символов"
+            )
+            await self.client.send_file(
+                utils.get_chat_id(message),
+                file_buf,
+                caption=caption,
+                reply_to=message.id,
+            )
+        except Exception as e:
+            await self._ui_answer(status_msg, self.strings.get("generic_error", "❗ Ошибка:\n<code>{}</code>").format(utils.escape_html(str(e))))
+
+    async def gimg(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "image", "🎨 Картинка", message,
+            lambda m: self._gimg_impl(m, raw_args=raw_args),
+        )
+
+    async def _gimg_impl(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)) or ""
+        reply = await message.get_reply_message()
+        chat_id = utils.get_chat_id(message)
+        retry_entry = None
+        if args.lower() in ["-h", "--history", "history"]:
+            history = self.gimg_sessions.get(str(chat_id), [])
+            if not history:
+                return await self._ui_answer(message, "ℹ️ <b>История промптов пуста.</b>")
+            text = "🕒 <b>История промптов:</b>\n\n"
+            for i, entry in enumerate(reversed(history[-15:]), 1):
+                entry_provider = self._normalize_image_provider_name(entry.get("provider")) or self._current_image_provider()
+                entry_model = entry.get("model") or self._image_provider_model_name(entry_provider)
+                text += (
+                    f"{i}. <code>{utils.escape_html(entry['prompt'][:160])}</code>\n"
+                    f"   <i>{utils.escape_html(self._image_provider_specs().get(entry_provider, {}).get('label', entry_provider))}</i>"
+                    f" · <code>{utils.escape_html(str(entry_model)[:80])}</code>\n\n"
+                )
+            return await self._ui_answer(message, text)
+        if args.lower() in ["-r", "--retry", "retry"]:
+            history = self.gimg_sessions.get(str(chat_id), [])
+            if not history:
+                return await self._ui_answer(message, "ℹ️ <b>Нет предыдущего запроса для повтора.</b>")
+            retry_entry = history[-1]
+            args = retry_entry["prompt"]
+        input_imgs = []
+        if reply:
+            media_messages = []
+            if getattr(reply, "grouped_id", None):
+                try:
+                    msgs = await self.client.get_messages(reply.chat_id, limit=10, min_id=reply.id - 10, max_id=reply.id + 10)
+                    msgs = [m for m in msgs if getattr(m, "grouped_id", None) == reply.grouped_id and (m.photo or (m.document and m.document.mime_type.startswith("image/")))]
+                    if not any(m.id == reply.id for m in msgs):
+                        if reply.photo or (reply.document and reply.document.mime_type.startswith("image/")):
+                            msgs.append(reply)
+                    msgs.sort(key=lambda x: x.id)
+                    media_messages = msgs
+                except Exception:
+                    media_messages = [reply]
+            else:
+                media_messages = [reply]
+            attachments = []
+            for item in media_messages:
+                attachments.extend(await self._message_attachments(item))
+            for m in attachments[:self._RICH_MEDIA_MAX]:
+                if m.photo or (m.document and m.document.mime_type.startswith("image/")):
+                    b = await self.client.download_media(m, bytes)
+                    if b:
+                        input_imgs.append(b)
+        if not args and not input_imgs:
+            return await self._ui_answer(message, "🎨 <b>Введите промпт.</b>\nПример: <code>.ggen img кот в космосе</code>")
+        prompt = args if args else "Describe/Modify this image"
+        image_provider = self._normalize_image_provider_name((retry_entry or {}).get("provider")) or self._current_image_provider()
+        model = self._image_provider_model_name(image_provider, (retry_entry or {}).get("model"))
+        target = None
+        try:
+            target = await self.inline.form(
+                text=self._apply_ui_theme_text(self.strings["gimg_process"].format(model=model), promote_leading=True),
+                message=message,
+            )
+        except Exception:
+            pass
+        if not target:
+            target = await self._ui_answer(message, self.strings["gimg_process"].format(model=model))
+        self._stop_attach_status(target)
+        hist = self.gimg_sessions.setdefault(str(chat_id), [])
+        hist.append({"prompt": prompt, "model": model, "provider": image_provider, "date": time.time()})
+        if len(hist) > 15:
+            hist.pop(0)
+        try:
+            img_bytes, img_ext, model, image_label = await self._run_generation_with_retries(
+                lambda: self._generate_image_with_provider(
+                    image_provider,
+                    prompt,
+                    input_imgs=input_imgs,
+                    model_name=model,
+                ),
+                provider_name=f"{image_provider} image",
+            )
+            session_id = uuid.uuid4().hex[:8]
+            self.gimg_sessions[session_id] = {
+                "img_bytes": img_bytes,
+                "prompt": prompt,
+                "model": model,
+                "chat_id": chat_id,
+                "provider": image_provider,
+                "input_imgs": input_imgs or None,
+            }
+            caption = (
+                f"🎨 <b>{utils.escape_html(image_label)}</b>\n"
+                f"🧠 <code>{model}</code>\n"
+                f"📜 <code>{utils.escape_html(prompt[:100])}</code>"
+            )
+            inline_buttons = []
+            if self.config["interactive_buttons"]:
+                inline_buttons = [
+                    [
+                        {"text": "🔄 Повтор", "callback": self._gimg_inline_retry, "args": (session_id,)},
+                        {"text": "☁️ Ссылка", "callback": self._gimg_inline_upload, "args": (session_id,)},
+                    ]
+                ]
+            self._gimg_prune_sessions()
+            if hasattr(target, "edit"):
+                ok = await self._gimg_show_photo(target, img_bytes, img_ext, caption, inline_buttons if inline_buttons else None)
+                if ok:
+                    return
+            if hasattr(target, "delete"):
+                try:
+                    await target.delete()
+                except Exception:
+                    pass
+            out = io.BytesIO(img_bytes)
+            out.name = f"gemini_{session_id}.{img_ext}"
+            await self.client.send_file(
+                chat_id,
+                out,
+                caption=caption,
+                reply_to=message.id,
+            )
+        except Exception as e:
+            err_text = f"❌ <b>Ошибка:</b>\n<code>{utils.escape_html(str(e))}</code>"
+            if hasattr(target, "edit"):
+                try:
+                    await target.edit(self._own_prefix(err_text))
+                    return
+                except Exception:
+                    pass
+            await self._ui_answer(message, err_text)
+
+
+    async def g3d(self, message: Message, raw_args: str = None):
+        if not self._get_provider_keys("nvidia"):
+            return await self._ui_answer(
+                message,
+                "❗️ <b>NVIDIA API key не настроен.</b>\n"
+                "<code>.cfg gemini Nvidia_api_key КЛЮЧ</code>\n"
+                "Получить: https://build.nvidia.com/explore/discover",
+            )
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
+        status_msg = await self._ui_answer(message, self.strings["processing"])
+        parts, warnings = await self._prepare_parts(message, custom_text=args)
+        prompt = self._extract_request_text_for_display(parts, args) if parts else args
+        if not prompt or prompt in ("[запрос без текста]", self.strings.get("no_text_query", "[запрос без текста]")):
+            prompt = args
+        image_parts = []
+        for p in parts or []:
+            blob = getattr(p, "inline_data", None)
+            mime = str(getattr(blob, "mime_type", "") or "")
+            if blob is not None and mime.startswith("image/") and getattr(blob, "data", None):
+                image_parts.append({"media_bytes": blob.data, "mime": mime})
+        if not prompt and not image_parts:
+            return await self._ui_answer(status_msg, self.strings["no_prompt_or_media"])
+        if not prompt:
+            prompt = "3D model of the object in the image"
+        try:
+            data = await self._nvidia_3d_generate(prompt, parts=image_parts or None)
+        except Exception as e:
+            return await self._ui_answer(status_msg, self.strings["api_error"].format(str(e)))
+        preview = io.BytesIO(data["preview_bytes"])
+        preview.name = f"trellis_preview.{data['preview_ext']}"
+        model_file = io.BytesIO(data["model_bytes"])
+        model_file.name = f"trellis_model.{data['model_ext']}"
+        cap = (
+            f"🤖 <b>NVIDIA TRELLIS 3D</b>\n"
+            f"📜 <code>{utils.escape_html(prompt[:100])}</code>\n"
+            f"📎 <b>Модель:</b> <code>{model_file.name}</code>"
+        )
+        await status_msg.delete() if hasattr(status_msg, 'delete') else None
+        chat_id = utils.get_chat_id(message)
+        await self.client.send_file(chat_id, preview, caption=cap)
+        await self.client.send_file(chat_id, model_file, caption="📎 <b>GLB модель</b>")
+''')
     _bundle['gnx.commands.mcp'] = (False, r'''
 import re
 import os
@@ -36492,7 +38690,7 @@ import json
 import contextlib
 import nexus_mcp_tools
 from datetime import datetime
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from typing import Optional
@@ -36548,7 +38746,7 @@ class CommandsMcpMixin:
         self.custom_mcp.mark_reviewed(tool["name"], tool["code_sha256"])
 
     async def _gmcp_confirm_card(self, message, tool: dict, notice: str) -> None:
-        command = utils.escape_html(f"{self._safe_cmd_prefix()}gmcp approve {tool['name']}")
+        command = utils.escape_html(f"{self._safe_cmd_prefix()}ggen mcp approve {tool['name']}")
         text, btns = self._gmcp_custom_detail_view(
             tool, page=1, notice=f"{notice} Прочитайте код и нажмите «Одобрить и включить» (или <code>{command}</code>).")
         form = await self._panel_form(text=text, message=message, reply_markup=btns)
@@ -36612,8 +38810,8 @@ class CommandsMcpMixin:
         if notice:
             lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
         lines.append(
-            "\n<i>Команды:</i> <code>.gmcp add</code> · <code>.gmcp edit</code> · <code>.gmcp approve</code> · "
-            "<code>.gmcp export [имя]</code> · <code>.gmcp import</code>"
+            "\n<i>Команды:</i> <code>.gcfg mcp add</code> · <code>.gcfg mcp edit</code> · <code>.gcfg mcp approve</code> · "
+            "<code>.gcfg mcp export [имя]</code> · <code>.gcfg mcp import</code>"
         )
         custom_label = f"🧩 Модульные ({len(custom_tools)})" + (f" ⚠️{pending_cnt}" if pending_cnt else "")
         btns = [
@@ -36630,11 +38828,49 @@ class CommandsMcpMixin:
                 {"text": "⚡ Настроить MCP", "data": "gemini:gmcp_setup"},
             ],
             [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
                 {"text": "🔄 Обновить", "data": "gemini:gmcp_refresh"},
                 {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
             ],
         ]
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            builtin_val = f"<code>{builtin_allowed}</code>" + (
+                f" <i>(скрыто {disabled_builtins})</i>" if disabled_builtins else ""
+            )
+            custom_val = f"<code>{active_custom_cnt}/{len(custom_tools)}</code>" + (
+                f" · ⚠️ <b>ждут: {pending_cnt}</b>" if pending_cnt else ""
+            )
+            tbl_rows = [
+                '<tr><th>Компонент</th><th>Статус</th></tr>',
+                f"<tr><td>IPC Сокет</td><td>{'✓ активен' if is_sock else '✕ выкл'}</td></tr>",
+                f"<tr><td>Скрипт / Конфиг</td><td>{'✓ OK' if is_script else '✕ нет'} · {'✓ OK' if is_cfg else '✕ нет'}</td></tr>",
+                f"<tr><td>Режим моста</td><td><code>{mode}</code></td></tr>",
+                f"<tr><td>Встроенные тулы</td><td>{builtin_val}</td></tr>",
+                f"<tr><td>Модульные тулы</td><td>{custom_val}</td></tr>",
+                f"<tr><td>Навыки ИИ</td><td><code>{active_skills}/{len(skills)}</code></td></tr>",
+            ]
+            if agy_total:
+                tbl_rows.append(f"<tr><td>Профили agy</td><td><code>{agy_linked}/{agy_total}</code></td></tr>")
+            rich_blocks = [
+                f"<h3>{self._ui_icon('plug', '🔌')} Telegram MCP Bridge</h3>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_blocks.append(f"<blockquote>{notice}</blockquote>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды MCP</summary>\n\n"
+                "<p><code>.gcfg mcp add</code> · <code>.gcfg mcp edit</code> · "
+                "<code>.gcfg mcp approve</code> · <code>.gcfg mcp export [имя]</code> · "
+                "<code>.gcfg mcp import</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gmcp_help_view(self, page: int = 1) -> tuple:
         pages = tool_help.pages(self._safe_cmd_prefix())
@@ -36662,8 +38898,8 @@ class CommandsMcpMixin:
             lines = [
                 f"{self._ui_icon('tools', '🧩')} <b>Модульные MCP-тулы</b>\n",
                 "<i>Пока нет пользовательских тулов.</i> Кнопка «❓ Как сделать тул» - готовые примеры.",
-                "• Создать: <code>.gmcp add имя | http|python|telethon|shell|macro | описание | код/URL</code>",
-                "• Импортировать: <code>.gmcp import</code> <i>(реплаем на .json; чужие тулы требуют ручного одобрения)</i>",
+                "• Создать: <code>.gcfg mcp add имя | http|python|telethon|shell|macro | описание | код/URL</code>",
+                "• Импортировать: <code>.gcfg mcp import</code> <i>(реплаем на .json; чужие тулы требуют ручного одобрения)</i>",
             ]
             if notice:
                 lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
@@ -36719,7 +38955,38 @@ class CommandsMcpMixin:
             {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
             {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th>Тул</th><th align="center">Тип</th><th>Статус</th></tr>']
+            for offset, t in enumerate(chunk):
+                idx = start + offset + 1
+                if not t.get("verified"):
+                    st_txt = f"{self._ui_icon('warn', '⚠️')} ждёт проверки"
+                elif t.get("enabled"):
+                    st_txt = "✓ вкл"
+                else:
+                    st_txt = "✕ выкл"
+                badge = utils.escape_html(nexus_mcp_tools.risk_badge(t.get("kind", "")))
+                desc = utils.escape_html(_one_line(t.get("description"), 60))
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td><code>{utils.escape_html(t["name"])}</code>'
+                    + (f"<br><i>{desc}</i>" if desc else "")
+                    + f'</td><td align="center">{badge}</td>'
+                    f'<td>{st_txt}</td></tr>'
+                )
+            rich_sections = [
+                self._apply_ui_theme_text(
+                    f"<h3>{self._ui_icon('tools', '🧩')} Модульные MCP-тулы ({page}/{total_pages})</h3>",
+                    promote_leading=False,
+                ),
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gmcp_custom_detail_view(self, tool: dict, page: int = 1, notice: str = "") -> tuple:
         mgr = getattr(self, "custom_mcp", None)
@@ -36821,7 +39088,32 @@ class CommandsMcpMixin:
             {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
             {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Тул</th><th>Описание</th></tr>']
+            for offset, canonical in enumerate(chunk):
+                idx = start + offset + 1
+                mark = "✓" if canonical not in disabled else "✕"
+                desc = utils.escape_html(str((BRIDGE_ACTION_METADATA.get(canonical) or {}).get("description", ""))[:55])
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td align="center">{mark}</td>'
+                    f'<td><code>{utils.escape_html(canonical)}</code></td>'
+                    f'<td><i>{desc or "-"}</i></td></tr>'
+                )
+            rich_blocks = [
+                f"<h3>{self._ui_icon('toolbox', '🧰')} Встроенные MCP-тулы ({page}/{total_pages})</h3>",
+                f"<p><i>Скрыто: {len(disabled)}. Нажмите номер ниже, чтобы переключить тул:</i></p>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_blocks.append(f"<blockquote>{notice}</blockquote>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gmcp_close_cb(self, call: InlineCall):
         await self._delete_inline_call_message(call, self._apply_ui_theme_text("🔌 <b>Панель MCP закрыта.</b>", promote_leading=True), refs_attr="_gmcp_form_refs")
@@ -36965,7 +39257,7 @@ class CommandsMcpMixin:
                 caption=self._apply_ui_theme_text(
                     f"📤 <b>Экспорт модульного MCP-тула:</b> <code>{utils.escape_html(tool['name'])}</code>\n"
                     f"• Тип: {nexus_mcp_tools.risk_badge(tool.get('kind'))}\n"
-                    f"<i>У получателя тул импортируется через</i> <code>.gmcp import</code> <i>в выключенном виде до ручного подтверждения.</i>",
+                    f"<i>У получателя тул импортируется через</i> <code>.ggen mcp import</code> <i>в выключенном виде до ручного подтверждения.</i>",
                     promote_leading=True,
                 ),
             )
@@ -36983,7 +39275,7 @@ class CommandsMcpMixin:
                 chat_id,
                 buf,
                 caption=self._apply_ui_theme_text(
-                    f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
+                    f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.ggen mcp import</code>",
                     promote_leading=True,
                 ),
             )
@@ -37041,10 +39333,8 @@ class CommandsMcpMixin:
         cat = self._sync_mcp_tools_json_files()
         return f"Сервер и каталог ({cat.get('total_tools', 0)} тулов) обновлены."
 
-    @loader.command()
-    async def gmcp(self, message: Message):
-        """[help/setup/add/edit/approve/toggle/del/export/import/file/cfg] - управление MCP-сервером и модульными тулами."""
-        args_raw = (utils.get_args_raw(message) or "").strip()
+    async def gmcp(self, message: Message, raw_args: str = None):
+        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
         if not args_raw or args_raw.lower() in {"status", "panel"}:
             text, btns = self._gmcp_home_view()
             form = await self._panel_form(text=text, message=message, reply_markup=btns)
@@ -37100,7 +39390,7 @@ class CommandsMcpMixin:
                     chat_id,
                     file_buf,
                     caption=self._apply_ui_theme_text(
-                        f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
+                        f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.ggen mcp import</code>",
                         promote_leading=True,
                     ),
                     reply_to=message.id,
@@ -37129,9 +39419,9 @@ class CommandsMcpMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ <b>Создать модульный MCP-тул:</b>\n"
-                    "<code>.gmcp add &lt;имя&gt; | &lt;http|python|telethon|shell|macro&gt; | &lt;описание&gt; | &lt;URL/код/команда&gt;</code>\n\n"
-                    "Пример (HTTP): <code>.gmcp add weather_api | http | Погода по городу | https://wttr.in/{query}?format=3</code>\n"
-                    "Пример (Python): <code>.gmcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>\n\n"
+                    "<code>.gcfg mcp add &lt;имя&gt; | &lt;http|python|telethon|shell|macro&gt; | &lt;описание&gt; | &lt;URL/код/команда&gt;</code>\n\n"
+                    "Пример (HTTP): <code>.gcfg mcp add weather_api | http | Погода по городу | https://wttr.in/{query}?format=3</code>\n"
+                    "Пример (Python): <code>.gcfg mcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>\n\n"
                     "Тул сохранится выключенным и включится после кнопки «Одобрить и включить»."
                 )
             segs = [s.strip() for s in rest.split("|", 3)]
@@ -37168,7 +39458,7 @@ class CommandsMcpMixin:
             if not mgr or not rest:
                 return await self._ui_answer(
                     message,
-                    "ℹ️ Формат: <code>.gmcp edit &lt;имя|№&gt; &lt;desc|code|url|method|command|effect|schema&gt; &lt;значение&gt;</code>"
+                    "ℹ️ Формат: <code>.ggen mcp edit &lt;имя|№&gt; &lt;desc|code|url|method|command|effect|schema&gt; &lt;значение&gt;</code>"
                 )
             eparts = rest.split(maxsplit=2)
             if len(eparts) < 3:
@@ -37215,7 +39505,7 @@ class CommandsMcpMixin:
 
         elif sub in ("approve", "confirm", "verify"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер тула: <code>.gmcp approve &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер тула: <code>.ggen mcp approve &lt;имя|№&gt;</code>")
             tool = mgr.get_tool(rest)
             if not tool:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -37230,7 +39520,7 @@ class CommandsMcpMixin:
                     message,
                     f"📄 <b>Сначала посмотрите код:</b> файл с <code>{name}</code> отправлен в Избранное.\n"
                     f"<blockquote expandable>{report}</blockquote>\n"
-                    f"Если всё в порядке, повторите <code>.gmcp approve {name}</code>.",
+                    f"Если всё в порядке, повторите <code>.ggen mcp approve {name}</code>.",
                 )
             approved = mgr.approve_tool(tool["name"], enable=True)
             self._sync_mcp_tools_json_files()
@@ -37242,7 +39532,7 @@ class CommandsMcpMixin:
 
         elif sub in ("toggle", "on", "off"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.gmcp toggle &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.ggen mcp toggle &lt;имя|№&gt;</code>")
             updated, st = mgr.toggle_tool(rest)
             if not updated:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -37262,7 +39552,7 @@ class CommandsMcpMixin:
 
         elif sub in ("del", "delete", "rm"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.gmcp del &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.ggen mcp del &lt;имя|№&gt;</code>")
             removed = mgr.delete_tool(rest)
             if not removed:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -37290,7 +39580,7 @@ class CommandsMcpMixin:
             if not raw_json:
                 return await self._ui_answer(
                     message,
-                    "ℹ️ <b>Ответьте на .json файл модульного тула командой:</b> <code>.gmcp import</code>"
+                    "ℹ️ <b>Ответьте на .json файл модульного тула командой:</b> <code>.ggen mcp import</code>"
                 )
             try:
                 cat = json.loads(raw_json)
@@ -37344,7 +39634,7 @@ class CommandsMcpMixin:
                     "ℹ️ Это каталог встроенных действий. Мост встроен в модуль, поэтому каталог не импортируется: "
                     "принимаются только ваши тулы.",
                 )
-            return await self._ui_answer(message, "🚫 В этом JSON нет тула. Примеры: <code>.gmcp help</code>")
+            return await self._ui_answer(message, "🚫 В этом JSON нет тула. Примеры: <code>.ggen mcp help</code>")
 
         elif sub in ("file", "get", "send"):
             if not await asyncio.to_thread(os.path.exists, server_path):
@@ -37554,7 +39844,7 @@ class CommandsMemoryMixin:
                 self._write_agy_history_file(sess_id, hist)
             scope_label = "глобальной памяти" if use_global else ("памяти gauto" if gauto_mode else "памяти чата")
             note = (
-                f"\n⚠️ Они уже были в темах ({marked}) - эти темы помечены. Откройте <code>.gthemes</code> "
+                f"\n⚠️ Они уже были в темах ({marked}) - эти темы помечены. Откройте <code>.gmem themes</code> "
                 "и нажмите «⚡ Индексировать»."
                 if marked
                 else ""
@@ -37796,7 +40086,7 @@ import re
 import time
 import asyncio
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx.memory import session_tools as gnx_session_tools
 from gnx.providers import routing as gnx_provider_routing
@@ -37815,7 +40105,7 @@ class CommandsMemoryToolsMixin:
         ]
         btns = []
         if not triggers:
-            lines.append("<i>Список пуст. Добавьте через запятую в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>или командой:</i> <code>.gwindow trigger add слово1, слово2</code>")
+            lines.append("<i>Список пуст. Добавьте через запятую в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>или командой:</i> <code>.gmem window trigger add слово1, слово2</code>")
         else:
             del_row = []
             for idx, tr in enumerate(triggers, 1):
@@ -37828,17 +40118,45 @@ class CommandsMemoryToolsMixin:
                 btns.append(del_row)
         if notice:
             lines.append(f"\n· {notice}")
-        lines.append("\n<i>Также в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>(через запятую). Команды:</i> <code>.gwindow trigger add &lt;текст|re:...&gt;</code> · <code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code>")
+        lines.append("\n<i>Также в</i> <code>.cfg GeminiNexus</code> → <code>auto_window_triggers</code> <i>(через запятую). Команды:</i> <code>.gmem window trigger add &lt;текст|re:...&gt;</code> · <code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code>")
         act_row = []
         if triggers:
             act_row.append({"text": ("× Очистить" if is_min else "🧹 Очистить"), "data": "gemini:gwin_tr_clear"})
+        act_row.append({"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"})
         act_row.append({"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gwin_tr_close"})
         btns.append(act_row)
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{ic} Триггеры авто-окна ({len(triggers)})</h3>", promote_leading=False),
+                self._apply_ui_theme_text(
+                    "<p><i>При совпадении в ответе/ошибке сработает авто-лесенка 15→10→5→3, фраза не попадёт в память.</i></p>",
+                    promote_leading=False,
+                ),
+            ]
+            if triggers:
+                tbl_rows = ['<tr><th align="center">#</th><th>Триггер</th></tr>']
+                for idx, tr in enumerate(triggers, 1):
+                    tbl_rows.append(
+                        f'<tr><td align="center"><code>{idx}</code></td>'
+                        f'<td><code>{utils.escape_html(tr)}</code></td></tr>'
+                    )
+                rich_sections.append(f'<table bordered striped compact>{"".join(tbl_rows)}</table>')
+            else:
+                rich_sections.append("<p><i>Список пуст.</i></p>")
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды</summary>\n\n"
+                "<p><code>.gmem window trigger add &lt;текст|re:...&gt;</code> · "
+                "<code>del &lt;№&gt;</code> · <code>clear</code> · <code>test &lt;текст&gt;</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
-    @loader.command()
     async def gwindow(self, message: Message, raw_args: str = None):
-        """[on/off/N/auto on/off/triggers ...] - скользящее окно контекста и кастомные триггеры авто-окна."""
         raw_full = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
         args = raw_full.lower()
         tr_cnt = len(self._get_auto_window_triggers())
@@ -37849,7 +40167,7 @@ class CommandsMemoryToolsMixin:
             return await self._ui_answer(
                 message,
                 f"🔒 <b>gwindow (скользящее окно):</b> <code>{state}</code> (размер: <code>{size}</code> пар, авто-окно: <code>{auto_state}</code>, триггеров: <code>{tr_cnt}</code>)\n"
-                f"Использование: <code>.gwindow on|off|число</code>, <code>.gwindow auto on|off</code>, <code>.gwindow triggers</code>"
+                f"Использование: <code>.gmem window on|off|число</code>, <code>.gmem window auto on|off</code>, <code>.gmem window triggers</code>"
             )
         parts_orig = raw_full.split()
         parts = args.split()
@@ -37865,7 +40183,7 @@ class CommandsMemoryToolsMixin:
                     rep = await message.get_reply_message()
                     t_rest = (getattr(rep, "raw_text", None) or getattr(rep, "text", None) or "").strip()
                 if not t_rest:
-                    return await self._ui_answer(message, "⚠️ Укажите фразы через запятую (или <code>|</code>), либо <code>re:шаблон</code> после <code>.gwindow trigger add</code>.")
+                    return await self._ui_answer(message, "⚠️ Укажите фразы через запятую (или <code>|</code>), либо <code>re:шаблон</code> после <code>.gmem window trigger add</code>.")
                 candidates = (
                     gnx_session_tools.split_trigger_inputs(t_rest)
                     if gnx_session_tools
@@ -37894,7 +40212,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, f"✅ <b>Добавлены триггеры авто-окна ({len(added)}):</b> {added_s}\nВсего: <code>{len(cur_list)}</code>")
             if t_sub in {"del", "delete", "rm", "remove", "удалить"}:
                 if not t_rest:
-                    return await self._ui_answer(message, "⚠️ Укажите номер или текст триггера: <code>.gwindow trigger del 1</code>")
+                    return await self._ui_answer(message, "⚠️ Укажите номер или текст триггера: <code>.gmem window trigger del 1</code>")
                 cur_list = self._get_auto_window_triggers()
                 removed = None
                 if t_rest.lstrip("#").isdigit():
@@ -37922,7 +40240,7 @@ class CommandsMemoryToolsMixin:
                     rep = await message.get_reply_message()
                     sample = (getattr(rep, "raw_text", None) or getattr(rep, "text", None) or "").strip()
                 if not sample:
-                    return await self._ui_answer(message, "⚠️ Передайте текст или ответьте на сообщение: <code>.gwindow trigger test текст</code>")
+                    return await self._ui_answer(message, "⚠️ Передайте текст или ответьте на сообщение: <code>.gmem window trigger test текст</code>")
                 cur_list = self._get_auto_window_triggers()
                 match = gnx_session_tools.matches_custom_trigger(sample, cur_list) if gnx_session_tools else None
                 is_builtin = self._is_safety_refusal(sample)
@@ -37933,7 +40251,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, "ℹ️ Ни один триггер авто-окна на этот текст не сработал.")
             return await self._ui_answer(
                 message,
-                "⚠️ Использование: <code>.gwindow triggers</code>, <code>.gwindow trigger add &lt;фраза|re:...&gt;</code>, "
+                "⚠️ Использование: <code>.gmem window triggers</code>, <code>.gmem window trigger add &lt;фраза|re:...&gt;</code>, "
                 "<code>del &lt;№&gt;</code>, <code>clear</code>, <code>test &lt;текст&gt;</code>"
             )
         if parts[0] in {"auto", "авто"}:
@@ -37957,16 +40275,14 @@ class CommandsMemoryToolsMixin:
             self.config["sliding_window"] = True
             self.config["sliding_window_size"] = size
             return await self._ui_answer(message, f"🔒 <b>gwindow:</b> скользящее окно <b>включено</b> (размер: <code>{size}</code> пар).")
-        await self._ui_answer(message, "⚠️ Использование: <code>.gwindow on|off|число</code>, <code>.gwindow auto on|off</code>, <code>.gwindow triggers</code> или <code>.gcfg window on|off|число</code>")
+        await self._ui_answer(message, "⚠️ Использование: <code>.gmem window on|off|число</code>, <code>.gmem window auto on|off</code>, <code>.gmem window triggers</code> или <code>.gcfg window on|off|число</code>")
 
-    @loader.command(alias="гкомпакт", aliases=["гкомпакт", "compact"])
     async def gcompact(self, message: Message, raw_args: str = None):
-        """[keep=N] [фокус] - сжать старые реплики текущей рабочей сессии в сводку (только при .gwindow off)."""
         if bool(self.config.get("sliding_window")):
             return await self._ui_answer(
                 message,
-                "⚠️ <b>Команда <code>.gcompact</code> отключена при активном скользящем окне.</b>\n"
-                "Она работает только в режиме полной рабочей сессии при <code>.gwindow off</code>."
+                "⚠️ <b>Команда <code>.gmem compact</code> отключена при активном скользящем окне.</b>\n"
+                "Она работает только в режиме полной рабочей сессии при <code>.gmem window off</code>."
             )
         if not gnx_session_tools:
             return await self._ui_answer(message, "❌ Модуль <code>gnx.memory.session_tools</code> не загружен.")
@@ -38022,7 +40338,7 @@ class CommandsMemoryToolsMixin:
         if bool(self.config.get("sliding_window")):
             await call.answer(
                 "Скользящее окно включено: модель и так видит только последние пары. "
-                f"Сжатие работает при {self._hint('gwindow off', html=False)}.",
+                f"Сжатие работает при {self._hint('gmem window off', html=False)}.",
                 show_alert=True,
             )
             return
@@ -38189,9 +40505,7 @@ class CommandsMemoryToolsMixin:
         return True
 
 
-    @loader.command(alias="гзаметки", aliases=["гзаметки", "гзаметка", "gnote"])
     async def gnotes(self, message: Message, raw_args: str = None):
-        """[del <N> | clear | add <текст>] - личные постоянные заметки ИИ вне скользящего окна."""
         chat_id = utils.get_chat_id(message)
         is_global = bool(self.config.get("global_memory"))
         history_key = "global_context" if is_global else str(chat_id)
@@ -38208,7 +40522,7 @@ class CommandsMemoryToolsMixin:
 
         if sub in {"del", "delete", "rm", "remove", "удалить"}:
             if not rest:
-                return await self._ui_answer(message, "⚠️ Укажите номер заметки: <code>.gnotes del 1</code>")
+                return await self._ui_answer(message, "⚠️ Укажите номер заметки: <code>.gmem notes del 1</code>")
             if self._delete_ai_note(history_key, rest):
                 return await self._ui_answer(message, f"✅ <b>Заметка #{utils.escape_html(rest)} удалена.</b>")
             return await self._ui_answer(message, f"❌ Заметка #{utils.escape_html(rest)} не найдена.")
@@ -38219,7 +40533,7 @@ class CommandsMemoryToolsMixin:
 
         if sub in {"add", "добавить", "+"}:
             if not rest:
-                return await self._ui_answer(message, "⚠️ Введите текст заметки: <code>.gnotes add текст</code>")
+                return await self._ui_answer(message, "⚠️ Введите текст заметки: <code>.gmem notes add текст</code>")
             note = self._add_ai_note(history_key, rest)
             if note:
                 note_icon = '<tg-emoji emoji-id="5352957447701047124">📝</tg-emoji>' if self._user_is_premium() else "📝"
@@ -38231,7 +40545,7 @@ class CommandsMemoryToolsMixin:
                 return await self._ui_answer(message, f"✅ <b>Заметка #{parts[0]} удалена.</b>")
             return await self._ui_answer(message, f"❌ Заметка #{parts[0]} не найдена.")
 
-        return await self._ui_answer(message, "⚠️ Использование: <code>.gnotes</code>, <code>.gnotes del <номер></code>, <code>.gnotes clear</code> или <code>.gnotes add <текст></code>")
+        return await self._ui_answer(message, "⚠️ Использование: <code>.gmem notes</code>, <code>.gmem notes del <номер></code>, <code>.gmem notes clear</code> или <code>.gmem notes add <текст></code>")
 
     async def _run_reindex_with_status(self, entity, chat_key: str, full_hist: list):
         google_k, openai_k = self._get_active_embedding_keys()
@@ -38281,7 +40595,7 @@ class CommandsMemoryToolsMixin:
                 f"{marked}"
                 f"• Новых глав создано: <code>{created}</code>\n"
                 f"• Всего тем в базе: <code>{stats.get('total_themes', 0)}</code>\n\n"
-                f"<i>Открыть список тем:</i> <code>.gthemes</code>"
+                f"<i>Открыть список тем:</i> <code>.gmem themes</code>"
             )
             if hasattr(entity, "edit"):
                 await self._ui_edit(entity, self._own_prefix(final_txt), reply_markup=[[{"text": "📖 Обзор", "data": f"gemini:gthemes_page:{chat_key}:1"}, {"text": "✖️ Закрыть", "data": "gemini:gthemes_close"}]])
@@ -38334,17 +40648,16 @@ class CommandsPromptsMixin:
             return await (self.gmemon if switch else self.gmemoff)(message, rest)
         if sub in {"chats", "list"}:
             return await self.gmemchats(message, rest)
-        if sub in {"notes", "note", "заметки", "заметка"}:
-            return await self.gnotes(message, rest)
+        handler = self._resolve_subcommand("gmem", sub)
+        if handler is not None:
+            return await handler(message, rest)
         return await self._ui_answer(message, self._gmem_help_text())
 
-    @loader.command()
-    async def gch(self, message: Message):
-        """<[id чата]> <кол-во> <вопрос> - проанализировать историю чата."""
+    async def gch(self, message: Message, raw_args: str = None):
         gch_provider = self._normalize_provider_name()
         if gch_provider in {"google", "orchestrator"} and not GOOGLE_AVAILABLE:
             return await self._ui_answer(message, self.strings["new_sdk_missing"])
-        args_str = utils.get_args_raw(message)
+        args_str = raw_args if raw_args is not None else utils.get_args_raw(message)
         if not args_str: return await self._ui_answer(message, self.strings["gch_usage"])
         parts = args_str.split()
         target_chat_id = utils.get_chat_id(message)
@@ -38434,10 +40747,8 @@ class CommandsPromptsMixin:
         except Exception as e:
             await self._ui_answer(status_msg, self._handle_error(e))
 
-    @loader.command()
-    async def gpresets(self, message: Message):
-        """<save/load/del/list> - управление пресетами системного промпта."""
-        args = utils.get_args_raw(message)
+    async def gpresets(self, message: Message, raw_args: str = None):
+        args = raw_args if raw_args is not None else utils.get_args_raw(message)
         if not args: return await self._ui_answer(message, self.strings["gpresets_usage"])
         match = re.match(r"^(\w+)(?:\s+\[(.+?)\]|\s+(\S+))?(?:\s+(.*))?$", args, re.DOTALL)
         if not match: return await self._ui_answer(message, self.strings["gpresets_usage"])
@@ -38451,7 +40762,7 @@ class CommandsPromptsMixin:
                 text += f"<b>{idx}.</b> <code>{utils.escape_html(str(p.get('name') or ''))}</code> ({len(p.get('content') or '')} симв.)\n"
             return await self._ui_answer(message, text)
         if action == "save":
-            if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gpresets save [Имя] текст</code>")
+            if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gmem presets save [Имя] текст</code>")
             reply = await message.get_reply_message()
             original, reply = reply, await self._rich_file_reply(reply)
             if not content and reply:
@@ -38482,10 +40793,8 @@ class CommandsPromptsMixin:
         else:
              await self._ui_answer(message, self.strings["gpresets_usage"])
 
-    @loader.command()
-    async def gprompt(self, message: Message):
-        """<текст / пресет / -c / show> - установить системный промпт; show - показать его целиком."""
-        args = utils.get_args_raw(message)
+    async def gprompt(self, message: Message, raw_args: str = None):
+        args = raw_args if raw_args is not None else utils.get_args_raw(message)
         reply = await self._rich_file_reply(await message.get_reply_message())
         if args == "-c":
             self.config["system_instruction"] = ""
@@ -38516,7 +40825,7 @@ class CommandsPromptsMixin:
             return await self._ui_answer(
                 message,
                 f"📝 <b>Системный промпт задан</b> ({len(current_prompt)} симв.).\n"
-                "<i>Показать целиком:</i> <code>.gprompt show</code> <i>(лучше в Избранном)</i>",
+                "<i>Показать целиком:</i> <code>.gmem prompt show</code> <i>(лучше в Избранном)</i>",
             )
         if not current_prompt:
             return await self._ui_answer(message, self.strings["gprompt_usage"])
@@ -38527,11 +40836,9 @@ class CommandsPromptsMixin:
         else:
             await self._ui_answer(message, f"{self.strings['gprompt_current']}\n<code>{utils.escape_html(current_prompt)}</code>")
 
-    @loader.command()
-    async def gkb(self, message: Message):
-        """<add/list/forget> [текст/ID] - управление базой знаний (факты в контексте)."""
-        args = utils.get_args_raw(message).split()
-        if not args: return await self._ui_answer(message, "ℹ️ <code>.gkb &lt;add/list/forget&gt; [текст/ID]</code>")
+    async def gkb(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).split()
+        if not args: return await self._ui_answer(message, "ℹ️ <code>.gmem kb &lt;add/list/forget&gt; [текст/ID]</code>")
         action = args[0].lower()
         content = " ".join(args[1:])
         if action == "add":
@@ -38556,9 +40863,9 @@ class CommandsPromptsMixin:
         else:
             await self._ui_answer(message, "ℹ️ Неизвестное действие. Доступно: add, list, forget.")
 ''')
-    _bundle['gnx.commands.providers'] = (False, r"""
+    _bundle['gnx.commands.providers'] = (False, r'''
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from ..base import PRIVACY_CLI_PROVIDERS
@@ -38583,10 +40890,8 @@ class CommandsProvidersMixin:
             )
         await self._ui_answer(message, "\n\n".join(rows))
 
-    @loader.command()
-    async def gauth(self, message: Message):
-        '''[provider] | image [provider] - Быстро переключить text/image провайдера или открыть меню.'''
-        args = (utils.get_args_raw(message) or "").strip()
+    async def gauth(self, message: Message, raw_args: str = None):
+        args = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
         if args:
             parts = args.split(maxsplit=1)
             if parts[0].lower() == "image":
@@ -38618,7 +40923,7 @@ class CommandsProvidersMixin:
                         return await self._ui_answer(message, themed_img_txt)
                 image_provider = self._normalize_image_provider_name(parts[1])
                 if not image_provider:
-                    return await self._ui_answer(message, "⚠️ <b>Неизвестный image provider.</b>\nОткройте меню: <code>.gauth image</code>")
+                    return await self._ui_answer(message, "⚠️ <b>Неизвестный image provider.</b>\nОткройте меню: <code>.ggen auth image</code>")
                 self._set_image_provider(image_provider)
                 return await self._ui_answer(
                     message,
@@ -38630,7 +40935,7 @@ class CommandsProvidersMixin:
                 return await self._ui_answer(
                     message,
                     "⚠️ <b>Неизвестный провайдер.</b>\n"
-                    "Откройте меню: <code>.gauth</code>",
+                    "Откройте меню: <code>.ggen auth</code>",
                 )
             try:
                 restored = self._switch_provider(provider)
@@ -38780,7 +41085,7 @@ class CommandsProvidersMixin:
             f"🎨 <code>{utils.escape_html(self._image_provider_model_name(method))}</code>",
             reply_markup=None,
         )
-""")
+''')
     _bundle['gnx.commands.settings'] = (False, (
         '\n'
         'import asyncio\n'
@@ -38789,7 +41094,7 @@ class CommandsProvidersMixin:
         'from heroku.inline.types import InlineCall\n'
         'from herokutl.tl.types import Message\n'
         'from gnx.providers import orchestrator as gnx_orchestrator\n'
-        'from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, logger\n'
+        'from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, _scrub_secrets, logger\n'
         '\n'
         '\n'
         'class CommandsSettingsMixin:\n'
@@ -38899,19 +41204,9 @@ class CommandsProvidersMixin:
         '        parts = args.split(maxsplit=1)\n'
         '        sub = parts[0].lower()\n'
         '        rest = parts[1].strip() if len(parts) > 1 else ""\n'
-        '        if sub in {"profile", "think", "tools", "model", "perf", "preview", "log", "cmdlog", "window"}:\n'
-        '            command_map = {\n'
-        '                "profile": self.gprofile,\n'
-        '                "think": self.gthink,\n'
-        '                "tools": self.gtools,\n'
-        '                "model": self._gcfg_cmd_model,\n'
-        '                "perf": self.gperf,\n'
-        '                "preview": self.gpreview,\n'
-        '                "log": self.glog,\n'
-        '                "cmdlog": self.gcmdlog,\n'
-        '                "window": self.gwindow,\n'
-        '            }\n'
-        '            return await command_map[sub](message, rest)\n'
+        '        handler = self._resolve_subcommand("gcfg", sub)\n'
+        '        if handler is not None:\n'
+        '            return await handler(message, rest)\n'
         '\n'
         '        parts = args.split(maxsplit=3)\n'
         '        if parts[0].strip().lower() in {"image", "img"}:\n'
@@ -39058,12 +41353,13 @@ class CommandsProvidersMixin:
         '            )\n'
         '\n'
         '        raw_value = parts[2]\n'
-        '        if meta.get("type") == "model" and raw_value.strip().lower() in {"--s", "--list", "-s", "list"}:\n'
-        '            status_msg = await self._ui_answer(message, self.strings["processing"])\n'
+        '        raw_tokens = raw_value.strip().split(None, 1)\n'
+        '        if meta.get("type") == "model" and raw_tokens and raw_tokens[0].lower() in {"--s", "--list", "-s", "list"}:\n'
+        '            query = raw_tokens[1].strip()[:60] if len(raw_tokens) > 1 else ""\n'
         '            try:\n'
-        '                await self._show_provider_model_catalog(status_msg, provider)\n'
+        '                await self._show_provider_model_catalog(message, provider, query=query)\n'
         '            except Exception as e:\n'
-        '                await self._ui_answer(status_msg, self.strings["model_catalog_error"].format(utils.escape_html(str(e))))\n'
+        '                await self._ui_answer(message, self.strings["model_catalog_error"].format(utils.escape_html(_scrub_secrets(str(e))[:200])))\n'
         '            return\n'
         '        try:\n'
         '            self._gcfg_apply_field(scope, provider, field_alias, meta, raw_value)\n'
@@ -39189,7 +41485,7 @@ import io
 import time
 import json
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from typing import Any
@@ -39280,15 +41576,21 @@ class CommandsSkillsMixin:
             text = (
                 f"{self._ui_icon('skills', '🧩')} <b>Библиотека кастомных навыков ИИ</b>\n\n"
                 "<i>Пока пуста. Добавьте навык вручную или импортируйте из файла:</i>\n"
-                "• <code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
-                "• <code>.gskills import</code> <i>(ответом на .json / .md)</i>"
+                "• <code>.gcfg skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
+                "• <code>.gcfg skills import</code> <i>(ответом на .json / .md)</i>"
             )
             if notice:
                 text += f"\n\n{self._ui_icon('info', 'ℹ️')} {notice}"
-            btns = [[
-                {"text": "🔄 Обновить", "data": "gemini:gskills_page:1"},
-                {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
-            ], [{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}]]
+            btns = [
+                [
+                    {"text": "🔄 Обновить", "data": "gemini:gskills_page:1"},
+                    {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
+                ],
+                [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+                    {"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"},
+                ],
+            ]
             return self._apply_ui_theme_text(text, promote_leading=True), self._theme_buttons(btns)
 
         active_cnt = sum(1 for s in skills if s.get("enabled", True))
@@ -39326,7 +41628,7 @@ class CommandsSkillsMixin:
 
         if notice:
             lines.append(f"\nℹ️ {notice}")
-        lines.append("\n<i>Команды:</i> <code>.gskills add</code> · <code>.gskills edit</code> · <code>.gskills export [№|имя]</code> · <code>.gskills import</code>")
+        lines.append("\n<i>Команды:</i> <code>.gcfg skills add</code> · <code>.gcfg skills edit</code> · <code>.gcfg skills export [№|имя]</code> · <code>.gcfg skills import</code>")
 
         nav = []
         if page > 1:
@@ -39343,8 +41645,40 @@ class CommandsSkillsMixin:
             {"text": "🔄 Обновить", "data": f"gemini:gskills_page:{page}"},
             {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
         ])
-        btns.append([{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        btns.append([
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+            {"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"},
+        ])
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Навык</th><th>Описание</th></tr>']
+            for offset, s in enumerate(chunk):
+                idx = start + offset + 1
+                st = "✓" if s.get("enabled", True) else "⏸"
+                name = utils.escape_html(s.get("name", f"skill_{idx}"))
+                desc = utils.escape_html(str(s.get("description", "") or "")[:60])
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td align="center">{st}</td>'
+                    f'<td><code>{name}</code></td>'
+                    f'<td><i>{desc or "-"}</i></td></tr>'
+                )
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{self._ui_icon('skills', '🧩')} Навыки ИИ</h3>", promote_leading=False),
+                f"<p>Активно <b>{active_cnt}/{total}</b> · стр. <code>{page}/{total_pages}</code></p>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды</summary>\n\n"
+                "<p><code>.gcfg skills add</code> · <code>.gcfg skills edit</code> · "
+                "<code>.gcfg skills export [№|имя]</code> · <code>.gcfg skills import</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gskills_detail_view(self, idx: int, page: int = 1, notice: str = "") -> tuple:
         skills = self._get_ai_skills()
@@ -39435,7 +41769,7 @@ class CommandsSkillsMixin:
                 buf,
                 caption=(
                     f"📤 <b>Экспорт навыка:</b> <code>{utils.escape_html(skill.get('name', ''))}</code>\n"
-                    f"<i>Импорт у другого пользователя:</i> <code>.gskills import</code> <i>реплаем на файл.</i>"
+                    f"<i>Импорт у другого пользователя:</i> <code>.ggen skills import</code> <i>реплаем на файл.</i>"
                 ),
             )
             with contextlib.suppress(Exception):
@@ -39460,20 +41794,18 @@ class CommandsSkillsMixin:
                 buf,
                 caption=(
                     f"📦 <b>Экспорт всех кастомных навыков ({len(skills)})</b>\n"
-                    f"<i>Без перезаписи настроек моста. Импорт:</i> <code>.gskills import</code> <i>реплаем.</i>"
+                    f"<i>Без перезаписи настроек моста. Импорт:</i> <code>.ggen skills import</code> <i>реплаем.</i>"
                 ),
             )
             with contextlib.suppress(Exception):
                 await call.answer("📦 Файл отправлен")
             return
 
-    @loader.command()
-    async def gskills(self, message: Message):
-        """[list/show/add/edit/toggle/del/clear/export/import] [args] - модульная библиотека навыков ИИ."""
-        await self._gskills_handler(message)
+    async def gskills(self, message: Message, raw_args: str = None):
+        await self._gskills_handler(message, raw_args=raw_args)
 
-    async def _gskills_handler(self, message: Message, forced_action: str = None):
-        args_raw = utils.get_args_raw(message).strip()
+    async def _gskills_handler(self, message: Message, forced_action: str = None, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if forced_action:
             action = forced_action
             rest = args_raw
@@ -39511,7 +41843,7 @@ class CommandsSkillsMixin:
 
         elif action in ("show", "view", "get"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка: <code>.gskills show &lt;номер/имя&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка: <code>.ggen skills show &lt;номер/имя&gt;</code>")
             skill = self._get_ai_skill(rest)
             if not skill:
                 return await self._ui_answer(message, f"🚫 Навык <code>{utils.escape_html(rest)}</code> не найден.")
@@ -39527,7 +41859,7 @@ class CommandsSkillsMixin:
 
         elif action in ("toggle", "on", "off"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя: <code>.gskills toggle 1</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя: <code>.ggen skills toggle 1</code>")
             toggled = self._toggle_ai_skill(rest)
             if not toggled:
                 return await self._ui_answer(message, f"🚫 Навык <code>{utils.escape_html(rest)}</code> не найден.")
@@ -39542,10 +41874,10 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Формат редактирования навыка:\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; desc &lt;новое описание&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; content &lt;новая инструкция&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; name &lt;новое_имя&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>",
+                    "• <code>.ggen skills edit &lt;№|имя&gt; desc &lt;новое описание&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; content &lt;новая инструкция&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; name &lt;новое_имя&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>",
                 )
             p = rest.split(maxsplit=1)
             ident = p[0]
@@ -39575,7 +41907,7 @@ class CommandsSkillsMixin:
 
         elif action in ("del", "delete", "rm", "remove"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка для удаления: <code>.gskills del &lt;номер/имя&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка для удаления: <code>.ggen skills del &lt;номер/имя&gt;</code>")
             removed = self._delete_ai_skill(rest)
             if removed:
                 return await self._ui_answer(
@@ -39590,7 +41922,7 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Формат добавления навыка:\n"
-                    "<code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>"
+                    "<code>.ggen skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>"
                 )
             if "|" in rest:
                 header_part, content_part = rest.split("|", 1)
@@ -39636,7 +41968,7 @@ class CommandsSkillsMixin:
                 caption = (
                     f"📤 <b>Экспорт кастомного навыка:</b> <code>{utils.escape_html(skill.get('name', ''))}</code>\n"
                     f"• <b>Описание:</b> {utils.escape_html(skill.get('description') or 'нет')}\n\n"
-                    f"<i>Для импорта отправьте</i> <code>.gskills import</code> <i>в ответ на этот файл.</i>"
+                    f"<i>Для импорта отправьте</i> <code>.ggen skills import</code> <i>в ответ на этот файл.</i>"
                 )
                 return await self.client.send_file(chat_id, file_buf, caption=caption, reply_to=message.id)
 
@@ -39659,7 +41991,7 @@ class CommandsSkillsMixin:
             caption = (
                 f"📦 <b>Экспорт кастомных навыков ({len(skills)})</b>\n"
                 + (f"• Включены настройки моста (<code>--bridge</code>)\n" if with_bridge else "• Чистый пакет навыков (без чужих настроек моста)\n")
-                + "\n<i>Для импорта отправьте</i> <code>.gskills import</code> <i>реплаем на этот файл.</i>"
+                + "\n<i>Для импорта отправьте</i> <code>.ggen skills import</code> <i>реплаем на этот файл.</i>"
             )
             return await self.client.send_file(chat_id, file_buf, caption=caption, reply_to=message.id)
 
@@ -39686,8 +42018,8 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ <b>Как импортировать навыки:</b>\n"
-                    "1. Отправьте <code>.gskills import</code> в ответ на <code>.json</code> (1 навык или пакет) или <code>.md</code> файл.\n"
-                    "2. Или передайте JSON текстом: <code>.gskills import {...}</code>.\n"
+                    "1. Отправьте <code>.ggen skills import</code> в ответ на <code>.json</code> (1 навык или пакет) или <code>.md</code> файл.\n"
+                    "2. Или передайте JSON текстом: <code>.ggen skills import {...}</code>.\n"
                     "<i>Флаг</i> <code>--bridge</code> <i>добавляется только если нужно применить настройки моста из файла.</i>"
                 )
 
@@ -39751,14 +42083,14 @@ class CommandsSkillsMixin:
             return await self._ui_answer(
                 message,
                 "ℹ️ <b>Управление навыками ИИ:</b>\n"
-                "• <code>.gskills</code> - инлайн-панель навыков\n"
-                "• <code>.gskills show &lt;номер/имя&gt;</code> - просмотр и кнопки\n"
-                "• <code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
-                "• <code>.gskills edit &lt;№|имя&gt; &lt;desc|content|name&gt; &lt;значение&gt;</code>\n"
-                "• <code>.gskills toggle &lt;№|имя&gt;</code> - вкл/выкл\n"
-                "• <code>.gskills export [№|имя|all]</code> - выгрузить 1 навык или все\n"
-                "• <code>.gskills import [--bridge]</code> - импорт (ответом на .json / .md)\n"
-                "• <code>.gskills del &lt;№|имя&gt;</code> / <code>.gskills clear</code>"
+                "• <code>.ggen skills</code> - инлайн-панель навыков\n"
+                "• <code>.ggen skills show &lt;номер/имя&gt;</code> - просмотр и кнопки\n"
+                "• <code>.ggen skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
+                "• <code>.ggen skills edit &lt;№|имя&gt; &lt;desc|content|name&gt; &lt;значение&gt;</code>\n"
+                "• <code>.ggen skills toggle &lt;№|имя&gt;</code> - вкл/выкл\n"
+                "• <code>.ggen skills export [№|имя|all]</code> - выгрузить 1 навык или все\n"
+                "• <code>.ggen skills import [--bridge]</code> - импорт (ответом на .json / .md)\n"
+                "• <code>.ggen skills del &lt;№|имя&gt;</code> / <code>.ggen skills clear</code>"
             )
 ''')
     _bundle['gnx.commands.stop_answer'] = (False, r'''
@@ -40142,7 +42474,7 @@ class CommandsStopAnswerMixin:
             with contextlib.suppress(Exception):
                 await m.delete()
 
-    @loader.command(alias="гответ", aliases=["гответ"])
+    @loader.command()
     async def gans(self, message: Message):
         """[текст] (+ медиа или реплай) - ответить на вопрос модели: текст, премиум-эмодзи, фото, файлы, голосовые, видео."""
         html_text = ""
@@ -40205,9 +42537,9 @@ class CommandsStopAnswerMixin:
             await self._terminate_request_session(entry, chat_key, notify_bot_pm=False)
         return lines, len(reg)
 
-    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
+    @loader.command(alias="stop", aliases=["stop"])
     async def gstop(self, message: Message):
-        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
+        """[all] - остановить то, что выполняется в этом чате (запросы, .ggen research/img/music); all - везде."""
         args = utils.get_args_raw(message).strip().lower()
         stop_all = args in ("all", "все", "всё")
         chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}
@@ -40374,7 +42706,7 @@ class CommandsSubscriptionsMixin:
             out.append(f"{indent}<i>ост. квоты · обновлено {utils.escape_html(age)}</i>")
         return out + err_line
 
-    @loader.command(alias="гсабы", aliases=["гсабы", "gclilimits"])
+    @loader.command(alias="gclilimits", aliases=["gclilimits"])
     async def gsubs(self, message: Message, raw_args: str = None):
         """[agy|claude|codex] [sync|check [№]|auto [on|off]|use <№>|mode <failover|rr>|toggle <№>|add|del <№>|login|import|keys|purge] - подписки Antigravity / Claude Code / Codex."""
         args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
@@ -40690,16 +43022,14 @@ class CommandsSubscriptionsMixin:
 ''')
     _bundle['gnx.commands.themes'] = (False, r'''
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from ..base import _spawn, logger
 
 
 class CommandsThemesMixin:
-    @loader.command(alias="гтемы", aliases=["гтемы"])
     async def gthemes(self, message: Message, raw_args: str = None):
-        """[лист | cfg | reindex | download | delete | <номер_темы>] - якорная эпизодическая память тем (Hierarchical Topic Indexing)."""
         if not getattr(self, "themes_engine", None):
             return await self._ui_answer(message, "❌ Движок тем <code>nexus_themes_engine</code> не загружен.")
 
@@ -40769,7 +43099,7 @@ class CommandsThemesMixin:
             await self._open_fast_panel(message, text, btns)
             return
 
-        await self._ui_answer(message, "⚠️ Использование: <code>.gthemes</code>, <code>.gthemes <номер_темы></code>, <code>.gthemes cfg</code> или <code>.gthemes reindex</code>")
+        await self._ui_answer(message, "⚠️ Использование: <code>.gmem themes</code>, <code>.gmem themes <номер_темы></code>, <code>.gmem themes cfg</code> или <code>.gmem themes reindex</code>")
 
     def _gtheme_view(self, notice: str = "") -> tuple:
         curr = self._ui_theme_mode()
@@ -40793,7 +43123,7 @@ class CommandsThemesMixin:
         ]
         if notice:
             lines.append(f"\n· {notice}")
-        lines.append("\n<i>Быстрая смена:</i> <code>.gtheme minimal | premium | emoji | ascii | hybrid</code>")
+        lines.append("\n<i>Быстрая смена:</i> <code>.gcfg theme minimal | premium | emoji | ascii | hybrid</code>")
 
         def _btn(mode_id, text_lbl):
             mark = "✓ " if mode_id == curr else ""
@@ -40802,9 +43132,38 @@ class CommandsThemesMixin:
         btns = [
             [_btn("minimal", "Minimal"), _btn("premium", "Premium")],
             [_btn("emoji", "Emoji"), _btn("ascii", "ASCII"), _btn("hybrid", "Hybrid")],
-            [{"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gtheme_close"}],
+            [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:diag"},
+                {"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gtheme_close"},
+            ],
         ]
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            prem_state = "вкл" if bool(self.config.get("premium_emojis", True)) else "выкл"
+            meta_rows = [
+                '<tr><th>Параметр</th><th>Значение</th></tr>',
+                f"<tr><td>Режим</td><td><code>{utils.escape_html(labels.get(curr, curr))}</code></td></tr>",
+                f"<tr><td>Премиум-эмодзи</td><td>{prem_state}</td></tr>",
+            ]
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{self._ui_icon('paint', '🎨')} ThemeMod</h3>", promote_leading=False),
+                f'<table bordered compact>{"".join(meta_rows)}</table>',
+                self._apply_ui_theme_text(
+                    f"<h4>Превью шапки <code>{utils.escape_html(self._hint('g', html=False))}</code></h4>",
+                    promote_leading=False,
+                ),
+                f"<blockquote>{preview}</blockquote>",
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Быстрая смена</summary>\n\n"
+                "<p><code>.gcfg theme minimal | premium | emoji | ascii | hybrid</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gtheme_callback_dispatch(self, call: InlineCall, action: str, parts: list):
         if action == "gtheme_close":
@@ -40822,9 +43181,7 @@ class CommandsThemesMixin:
             with contextlib.suppress(Exception):
                 await call.answer(f"Тема: {target}")
 
-    @loader.command(alias="гтема", aliases=["гтема"])
     async def gtheme(self, message: Message, raw_args: str = None):
-        """[minimal|premium|emoji|ascii|hybrid | <номер_темы>] - переключатель стиля оформления ThemeMod."""
         args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
         sub = args.split()[0].lower() if args else ""
         if sub and (sub.isdigit() or sub in {"reindex", "index", "download", "delete", "list"}):
@@ -41017,6 +43374,20 @@ class MediaAudioVideoMixin:
         return await self._encode_light_video(src, dst, container=self._video_container(head),
                                               silent_track=silent_track)
 
+    @staticmethod
+    def _fd_content_digest(fd: int, size: int) -> str:
+        import hashlib
+        h = hashlib.sha256()
+        h.update(f"{size}:{VIDEO_LIGHT_TARGET}:{VIDEO_LIGHT_MAX}:".encode("ascii"))
+        pos = 0
+        while True:
+            chunk = os.pread(fd, 1024 * 1024, pos)
+            if not chunk:
+                break
+            h.update(chunk)
+            pos += len(chunk)
+        return h.hexdigest()[:12]
+
     async def _workspace_light_video(self, path: str, workspace: str) -> str:
         if not gnx_safe_fs:
             return ""
@@ -41030,20 +43401,34 @@ class MediaAudioVideoMixin:
         private = None
         try:
             fd = fh.fileno()
-            if os.fstat(fd).st_size <= VIDEO_LIGHT_OVER:
+            src_size = os.fstat(fd).st_size
+            if src_size <= VIDEO_LIGHT_OVER:
                 return ""
             head = os.pread(fd, 16, 0)
             if self._media_kind(head) != "video":
+                return ""
+            directory, name = os.path.split(os.path.abspath(path))
+            stem = os.path.splitext(name)[0][:130]
+            digest = await utils.run_sync(self._fd_content_digest, fd, src_size)
+            light = f"{stem}.{digest}.light.mp4"
+            light_path = os.path.join(directory, light)
+            existing_fh = await utils.run_sync(gnx_safe_fs.open_plain, light_path, workspace)
+            if existing_fh is not None:
+                try:
+                    ex_size = os.fstat(existing_fh.fileno()).st_size
+                    ex_head = os.pread(existing_fh.fileno(), 16, 0)
+                finally:
+                    existing_fh.close()
+                if 1000 < ex_size <= VIDEO_LIGHT_MAX and self._media_kind(ex_head) == "video":
+                    return light_path
                 return ""
             private = await utils.run_sync(tempfile.mkdtemp, prefix="gnx-light-")
             out = os.path.join(private, "light.mp4")
             if not await self._encode_light_video(f"/dev/fd/{fd}", out, container=self._video_container(head),
                                                   pass_fds=(fd,), max_size=VIDEO_LIGHT_MAX):
                 return ""
-            directory, name = os.path.split(os.path.abspath(path))
-            light = f"{os.path.splitext(name)[0][:150]}.light.mp4"
             await utils.run_sync(gnx_safe_fs.copy_new, out, directory, light, workspace)
-            return os.path.join(directory, light)
+            return light_path
         except Exception as exc:
             logger.info("Gemini: лёгкая копия видео не сохранилась: %s", str(exc)[:200])
             return ""
@@ -41191,12 +43576,13 @@ class MediaAudioVideoMixin:
             logger.debug("Whisper transcription failed: %s", exc)
             return ""
 
-    async def _process_audio_file(self, media, filename):
+    async def _process_audio_file(self, media, filename, *, media_client=None):
         input_path, output_path = None, None
         transcript = ""
+        dl_client = media_client or self.client
         try:
             with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as temp_in: input_path = temp_in.name
-            await self.client.download_media(media, input_path)
+            await dl_client.download_media(media, input_path)
             if os.path.getsize(input_path) > MAX_FFMPEG_SIZE:
                 return None, "", f"⚠️ Аудиофайл '{filename}' слишком большой."
             try:
@@ -41222,12 +43608,13 @@ class MediaAudioVideoMixin:
                 with contextlib.suppress(OSError):
                     os.remove(output_path)
 
-    async def _process_video_file(self, media, filename):
+    async def _process_video_file(self, media, filename, *, media_client=None):
         input_path, output_path, light_path = None, None, None
         transcript = ""
+        dl_client = media_client or self.client
         try:
             with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as temp_in: input_path=temp_in.name
-            await self.client.download_media(media, input_path)
+            await dl_client.download_media(media, input_path)
             source_size = os.path.getsize(input_path)
             if source_size > MAX_FFMPEG_SIZE:
                 return None, "", f"⚠️ Медиафайл '{filename}' слишком большой для конвертации (> {MAX_FFMPEG_SIZE // 1024 // 1024} МБ)."
@@ -41787,8 +44174,14 @@ class MediaPrepareMixin:
 
         processed_ids = set()
         for m_src in media_messages:
-            file_obj = getattr(m_src, "photo", None) or getattr(m_src, "document", None)
-            seen_key = (m_src.id, getattr(file_obj, "id", None))
+            doc_obj = getattr(m_src, "document", None)
+            photo_obj = getattr(m_src, "photo", None)
+            if getattr(doc_obj, "id", None) is not None:
+                seen_key = ("doc", doc_obj.id)
+            elif getattr(photo_obj, "id", None) is not None:
+                seen_key = ("photo", photo_obj.id)
+            else:
+                seen_key = ("msg", m_src.id)
             if seen_key in processed_ids:
                 continue
             processed_ids.add(seen_key)
@@ -41903,7 +44296,7 @@ class MediaPrepareMixin:
                     except Exception as e:
                         warnings.append(f"⚠️ Ошибка чтения ZIP '{filename}': {e}")
                 elif mime_type.startswith("audio/"):
-                    audio_data, transcript, err = await self._process_audio_file(media, filename)
+                    audio_data, transcript, err = await self._process_audio_file(media, filename, media_client=dl_client)
                     if err: warnings.append(err)
                     if transcript:
                         engine = _TRANSCRIPT_ENGINE.get()
@@ -41911,7 +44304,7 @@ class MediaPrepareMixin:
                         prompt_text_chunks.insert(0, f"[Транскрипция аудиофайла '{filename}'{src}]: \n«{transcript}»")
                     if audio_data: final_parts.append(types.Part(inline_data=types.Blob(mime_type="audio/mpeg", data=audio_data)))
                 elif mime_type.startswith("video/"):
-                    video_data, transcript, err = await self._process_video_file(media, filename)
+                    video_data, transcript, err = await self._process_video_file(media, filename, media_client=dl_client)
                     if err: warnings.append(err)
                     if transcript:
                         engine = _TRANSCRIPT_ENGINE.get()
@@ -42529,7 +44922,7 @@ class MemoryHistoryMixin:
             return False
         return any(
             isinstance(item, dict)
-            and item.get("cycle") != "cli"
+            and item.get("cycle") not in {"cli", "attachment"}
             and str(item.get("status") or "").lower() != "error"
             for item in tool_trace
         )
@@ -42873,6 +45266,7 @@ class MemoryHistoryMixin:
     _bundle['gnx.memory.notes_skills'] = (False, r'''
 import re
 import time
+import datetime
 import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
@@ -43033,13 +45427,13 @@ class MemoryNotesSkillsMixin:
             "   ```",
             "4. **Удаление навыка**: `{\"action\": \"session.skill.delete\", \"name\": \"имя_или_номер\"}`.\n",
             "## 2. Управление через Telegram",
-            "- `.gskills` - список всех сохранённых навыков с их номерами.",
-            "- `.gskills show <номер/имя>` - детальный просмотр инструкции навыка.",
-            "- `.gskills del <номер/имя>` - **удаление навыка по номеру** (например, `.gskills del 1`) или по имени.",
-            "- `.gskills add <имя> <описание> | <инструкция>` - ручное добавление навыка.",
-            "- `.gskills clear` - полная очистка библиотеки.",
-            "- `.gskills export` - экспорт всех навыков и настроек моста в файл `.json`.",
-            "- `.gskills import` - импорт из файла (ответом на сообщение).\n",
+            "- `.ggen skills` - список всех сохранённых навыков с их номерами.",
+            "- `.ggen skills show <номер/имя>` - детальный просмотр инструкции навыка.",
+            "- `.ggen skills del <номер/имя>` - **удаление навыка по номеру** (например, `.ggen skills del 1`) или по имени.",
+            "- `.ggen skills add <имя> <описание> | <инструкция>` - ручное добавление навыка.",
+            "- `.ggen skills clear` - полная очистка библиотеки.",
+            "- `.ggen skills export` - экспорт всех навыков и настроек моста в файл `.json`.",
+            "- `.ggen skills import` - импорт из файла (ответом на сообщение).\n",
             "---\n",
             "## 3. Реестр активных навыков\n",
         ]
@@ -43233,6 +45627,34 @@ class MemoryNotesSkillsMixin:
         text = text.replace(SECRETS_DIRECTIVE_RU, "").strip()
         return f"{text}\n\n{SECRETS_DIRECTIVE_RU}" if text else SECRETS_DIRECTIVE_RU
 
+    def _current_time_directive(self) -> str:
+        tz = None
+        if hasattr(self, "_get_user_tz"):
+            with contextlib.suppress(Exception):
+                tz = self._get_user_tz()
+        if tz is None:
+            tz = datetime.timezone.utc
+        now = datetime.datetime.now(tz)
+        raw_offset = now.strftime("%z")
+        if len(raw_offset) == 5 and raw_offset[0] in ("+", "-"):
+            offset_str = f"UTC{raw_offset[:3]}:{raw_offset[3:]}"
+        else:
+            offset_str = "UTC"
+        weekdays = (
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота",
+            "воскресенье",
+        )
+        weekday = weekdays[now.weekday()]
+        return (
+            f"[CURRENT_TIME]: {now.strftime('%Y-%m-%d %H:%M')} ({weekday}, {offset_str}). "
+            "Используй это локальное время пользователя, а не системное/UTC время среды."
+        )
+
     def _enrich_system_instruction(self, base_instruct: str, history_key: str, memory: bool = True) -> str:
         sys_instruct = (base_instruct.strip() if isinstance(base_instruct, str) else "") or ""
 
@@ -43254,7 +45676,7 @@ class MemoryNotesSkillsMixin:
 
         if memory and getattr(self, "themes_engine", None) and self.config.get("vector_memory", True):
             vec_guide = (
-                "\n\n[ARCHIVE_MEMORY]: Для поиска старых диалогов вне окна (.gthemes) вызывай "
+                "\n\n[ARCHIVE_MEMORY]: Для поиска старых диалогов вне окна (.gmem themes) вызывай "
                 "{\"action\": \"session.memory.search\", \"query\": \"...\", \"limit\": 5} "
                 "или чтение главы {\"action\": \"session.memory.search\", \"theme_id\": N}."
             )
@@ -43280,6 +45702,10 @@ class MemoryNotesSkillsMixin:
             )
             sys_instruct = (sys_instruct + rich_guide) if sys_instruct else rich_guide.strip()
 
+        if "[CURRENT_TIME]:" not in sys_instruct:
+            time_block = self._current_time_directive()
+            sys_instruct = (sys_instruct + f"\n\n{time_block}") if sys_instruct else time_block
+
         return self._with_secrets_directive(sys_instruct)
 
     def _gnotes_view(self, chat_key: str) -> tuple:
@@ -43293,7 +45719,7 @@ class MemoryNotesSkillsMixin:
                     "A I  •  N O T E S",
                     [[
                         f"{note_icon} <b>Личные заметки ИИ:</b> [0/{max_notes}]",
-                        "<i>Заметок пока нет. Добавьте вручную:</i> <code>.gnotes add текст</code>",
+                        "<i>Заметок пока нет. Добавьте вручную:</i> <code>.gmem notes add текст</code>",
                     ]],
                 )
             else:
@@ -43301,10 +45727,11 @@ class MemoryNotesSkillsMixin:
                     f"{note_icon} <b>Личные заметки ИИ (память вне окна):</b> [0/{max_notes}]\n\n"
                     f"<i>Заметок пока нет. ИИ может сохранять важные факты через тег <code>[NOTE: текст]</code>, "
                     f"или вы можете добавить заметку вручную:</i>\n"
-                    f"<code>.gnotes add текст заметки</code>"
+                    f"<code>.gmem notes add текст заметки</code>"
                 )
             btns = [
                 [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
                     {"text": "🔄 Обновить", "data": f"gemini:gnotes_refresh:{chat_key}"},
                     {"text": "❌ Закрыть", "data": "gemini:gnotes_close", "callback": self._gnotes_close_cb},
                 ]
@@ -43330,15 +45757,15 @@ class MemoryNotesSkillsMixin:
                     "A I  •  N O T E S",
                     [[f"{note_icon} <b>Заметки ИИ:</b> [{len(notes)}/{max_notes}]"], note_items],
                 )
-                + "\n\n<i>Удалить:</i> <code>.gnotes del &lt;номер&gt;</code> · <code>.gnotes clear</code>"
+                + "\n\n<i>Удалить:</i> <code>.gmem notes del &lt;номер&gt;</code> · <code>.gmem notes clear</code>"
             )
         else:
             lines = [
                 f"{note_icon} <b>Личные заметки ИИ (память вне окна):</b> [{len(notes)}/{max_notes}]",
                 "<i>Эти заметки сохраняются независимо от размера контекстного окна и передаются в каждый запрос.</i>\n",
                 *note_items,
-                "\n<i>Удалить заметку:</i> <code>.gnotes del <номер></code> <i>или кнопкой ниже.</i>",
-                "<i>Очистить все заметки:</i> <code>.gnotes clear</code>",
+                "\n<i>Удалить заметку:</i> <code>.gmem notes del <номер></code> <i>или кнопкой ниже.</i>",
+                "<i>Очистить все заметки:</i> <code>.gmem notes clear</code>",
             ]
             body = "\n".join(lines)
 
@@ -43346,10 +45773,44 @@ class MemoryNotesSkillsMixin:
         action_row = [
             {"text": "🗑 Очистить всё", "data": f"gemini:gnotes_clear:{chat_key}"},
             {"text": "🔄 Обновить", "data": f"gemini:gnotes_refresh:{chat_key}"},
+        ]
+        nav_row = [
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
             {"text": "❌ Закрыть", "data": "gemini:gnotes_close", "callback": self._gnotes_close_cb},
         ]
-        btns = chunked_del_btns + [action_row]
-        return self._apply_ui_theme_text(body, promote_leading=True), self._theme_buttons(btns)
+        btns = chunked_del_btns + [action_row, nav_row]
+        text = self._apply_ui_theme_text(body, promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th>Заметка</th><th align="center">Дата</th></tr>']
+            for idx, n in enumerate(notes, 1):
+                raw_txt = str(n.get("text", "") or "")
+                shown_txt = raw_txt if len(raw_txt) <= 220 else raw_txt[:219] + "…"
+                txt = utils.escape_html(shown_txt)
+                date_str = "-"
+                if n.get("ts"):
+                    with contextlib.suppress(Exception):
+                        dt = datetime.datetime.fromtimestamp(n["ts"], self._get_user_tz())
+                        date_str = dt.strftime("%d.%m %H:%M")
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td>{txt}</td>'
+                    f'<td align="center"><i>{date_str}</i></td></tr>'
+                )
+            table_html = f'<table bordered striped compact>{"".join(tbl_rows)}</table>'
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{note_icon} Заметки ИИ ({len(notes)}/{max_notes})</h3>", promote_leading=False),
+                table_html,
+                btns,
+                self._apply_ui_theme_text(
+                    "<details><summary>Команды</summary>\n\n"
+                    "<p><code>.gmem notes add &lt;текст&gt;</code> · "
+                    "<code>.gmem notes del &lt;номер&gt;</code> · "
+                    "<code>.gmem notes clear</code></p>\n\n</details>",
+                    promote_leading=False,
+                ),
+            ]
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gnotes_close_cb(self, call: InlineCall):
         with contextlib.suppress(Exception):
@@ -43735,6 +46196,7 @@ class MemoryThemePanelsMixin:
                     {"text": "⚙️ Настройки", "data": f"gemini:gthemes_cfg:{chat_key}:{page}"},
                 ],
                 [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
                     {"text": "✖️ Закрыть", "data": "gemini:gthemes_close", "callback": self._gthemes_close_cb},
                 ],
             ]
@@ -43753,7 +46215,7 @@ class MemoryThemePanelsMixin:
             lines.append(
                 "\n⚠️ - в помеченных темах вами была удалена пара. Чтобы восстановить цепочку, нажмите «⚡ Индексировать»."
             )
-        lines.append("\n<i>Нажмите «📖 Обзор» для выбора темы или укажите:</i> <code>.gthemes <номер></code>")
+        lines.append("\n<i>Нажмите «📖 Обзор» для выбора темы или укажите:</i> <code>.gmem themes <номер></code>")
 
         btns = []
         if total_pages > 1:
@@ -43772,9 +46234,46 @@ class MemoryThemePanelsMixin:
         btns.append([
             {"text": "⚡ Индексировать", "data": f"gemini:gthemes_reindex:{chat_key}:{page}"},
             {"text": "⚙️ Настройки", "data": f"gemini:gthemes_cfg:{chat_key}:{page}"},
+        ])
+        btns.append([
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
             {"text": "✖️ Закрыть", "data": "gemini:gthemes_close", "callback": self._gthemes_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Дата</th><th>Глава</th></tr>']
+            warn_icon = self._ui_icon("warn", "⚠️")
+            for t in themes:
+                sign = f"{warn_icon} " if t.stale else ""
+                when = utils.escape_html(str(self._theme_when(t, "%d.%m.%y")))
+                raw_title = str(t.title or "")
+                shown_title = raw_title if len(raw_title) <= 100 else raw_title[:99] + "…"
+                title_escaped = utils.escape_html(shown_title)
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{t.id}</code></td>'
+                    f'<td align="center"><i>{when}</i></td>'
+                    f'<td>{sign}<b>{title_escaped}</b></td></tr>'
+                )
+            table_html = f'<table bordered striped compact>{"".join(tbl_rows)}</table>'
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{ic_map} Главы памяти ({total})</h3>", promote_leading=False),
+                self._apply_ui_theme_text(
+                    f"<p>Лист <code>{page}/{total_pages}</code> · каждая глава объединяет 25 пар контекста</p>",
+                    promote_leading=False,
+                ),
+                table_html,
+            ]
+            if any(t.stale for t in themes):
+                rich_sections.append(
+                    self._apply_ui_theme_text(
+                        "<blockquote>⚠️ В помеченных темах удалена пара - нажмите «Индексировать».</blockquote>",
+                        promote_leading=False,
+                    )
+                )
+            rich_sections.append(btns)
+            if sum(len(s.encode("utf-8")) for s in rich_sections if isinstance(s, str)) <= 28000:
+                text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gthemes_pick_view(self, chat_key: str, page: int = 1) -> tuple:
         scope = None if chat_key == "global_context" else chat_key
@@ -44072,8 +46571,8 @@ class MemoryThemePanelsMixin:
                 "🔑 <b>Настройка API-ключа для векторных эмбеддингов</b>\n\n"
                 "По умолчанию используются ключи из основного конфига GeminiNexus (Google API / OpenAI / OpenRouter).\n"
                 "Если вы хотите задать отдельный ключ специально для эмбеддингов, выполните команду:\n\n"
-                "<code>.gthemes cfg apikey ВАШ_КЛЮЧ</code>\n\n"
-                "<i>Чтобы сбросить ключ обратно на дефолтный:</i> <code>.gthemes cfg apikey</code>"
+                "<code>.gmem themes cfg apikey ВАШ_КЛЮЧ</code>\n\n"
+                "<i>Чтобы сбросить ключ обратно на дефолтный:</i> <code>.gmem themes cfg apikey</code>"
             )
             btns = [
                 [
@@ -44445,9 +46944,20 @@ import json
 import contextlib
 from heroku import utils
 from gnx import paths as gnx_paths, timezone_utils as gnx_tz
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS
 from gnx.opencode_run import OpenCodeRun
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import WINDOWS_CLI_ENV, genai, logger
+from gnx.providers.http_clients import is_openai_reasoning_model
+from ..base import WINDOWS_CLI_ENV, _scrub_secrets, communicate_or_kill, genai, logger
+
+
+MODEL_THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.I)
+_THINKING_DEFAULT_ORDER = ("medium", "high", "low", "xhigh", "max")
+_GOOGLE_NO_THINKING_TOKENS = (
+    "imagen", "veo", "lyria", "-image", "-live", "gemini-2.0", "gemini-1.5", "embedding", "aqa",
+)
+_GOOGLE_THINKING_TOKENS = ("gemini-2.5", "gemini-3", "gemini-4", "thinking")
 
 
 class ProvidersCatalogMixin:
@@ -44550,13 +47060,28 @@ class ProvidersCatalogMixin:
                 raise RuntimeError("Не удалось определить версию OpenCode. Проверьте путь к CLI и команду opencode --version.")
         return known[key]
 
+    def _set_model_catalog_source(self, cache_key: str, is_live: bool) -> None:
+        sources = getattr(self, "_model_catalog_sources", None)
+        if not isinstance(sources, dict):
+            sources = self._model_catalog_sources = {}
+        sources[cache_key] = bool(is_live)
+
+    def _model_catalog_is_live(self, provider: str) -> bool:
+        provider = self._normalize_provider_name(provider)
+        cache_key = self._model_catalog_cache_key(provider)
+        sources = getattr(self, "_model_catalog_sources", None)
+        if isinstance(sources, dict) and cache_key in sources:
+            return bool(sources[cache_key])
+        return False
+
     def _opencode_run_args(self, major: int, *, model: str, effort: str, yolo: bool, files, workdir: str) -> list:
         args = ["run", "--format", "json"]
         effort = effort if effort in {"minimal", "low", "medium", "high", "max"} else ""
         if major >= 2:
             args.append("--standalone")
             if model:
-                args.extend(["-m", f"{model}#{effort}" if effort and "#" not in model else model])
+                base_m = model.split("#", 1)[0]
+                args.extend(["-m", f"{base_m}#{effort}" if effort else model])
         else:
             if model:
                 args.extend(["-m", model])
@@ -44615,43 +47140,62 @@ class ProvidersCatalogMixin:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=env,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            out, _ = await communicate_or_kill(proc, 20)
             data = json.loads(out.decode("utf-8", errors="replace") or "[]")
         except Exception as e:
             logger.debug("codex debug models failed: %s", e)
+            self._codex_model_efforts = {}
             return []
         items = data.get("models", []) if isinstance(data, dict) else data
         rows = []
+        efforts_map = {}
         for it in items if isinstance(items, list) else []:
             if not isinstance(it, dict) or not it.get("slug"):
                 continue
             if str(it.get("visibility") or "list") == "hide":
                 continue
-            rows.append((int(it.get("priority") or 999), str(it["slug"])))
+            slug = str(it["slug"])
+            rows.append((int(it.get("priority") or 999), slug))
+            raw_levels = it.get("supported_reasoning_levels")
+            if isinstance(raw_levels, list):
+                raw_efforts = {
+                    str(lvl.get("effort") if isinstance(lvl, dict) else lvl).strip().lower()
+                    for lvl in raw_levels
+                    if lvl
+                }
+                efforts_map[slug] = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in raw_efforts)
+        self._codex_model_efforts = efforts_map
         return [slug for _, slug in sorted(rows)]
 
     async def _fetch_provider_model_catalog(self, provider: str):
         provider = self._normalize_provider_name(provider)
+        cache_key = self._model_catalog_cache_key(provider)
         if provider == "opencode":
             live = await self._fetch_opencode_model_catalog()
             per = str(self.config.get("opencode_model") or "").strip()
             if live:
+                self._set_model_catalog_source(cache_key, True)
                 free = [m for m in live if m.startswith("opencode/")]
                 rest = [m for m in live if not m.startswith("opencode/")]
                 return list(dict.fromkeys(["default"] + ([per] if per else []) + free + rest))
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider == "codex":
             live = await self._fetch_codex_model_catalog()
             per = str(self.config.get("codex_model") or "").strip()
             if live:
+                self._set_model_catalog_source(cache_key, True)
                 return list(dict.fromkeys(["default"] + ([per] if per else []) + live))
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider == "google":
             models = set()
             try:
                 http_opts = self._google_http_options()
             except self.NetRouteError:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             for api_key in self._get_sorted_keys():
                 try:
@@ -44666,10 +47210,15 @@ class ProvidersCatalogMixin:
                             models.add(name.split("/")[-1])
                 except Exception:
                     continue
-            return sorted(models) if models else self._provider_curated_models(provider)
+            if models:
+                self._set_model_catalog_source(cache_key, True)
+                return sorted(models)
+            self._set_model_catalog_source(cache_key, False)
+            return self._provider_curated_models(provider)
         if provider == "openrouter":
             api_key = self._provider_api_key(provider)
             if not api_key:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             try:
                 async with self._aiohttp_session(self._net_proxy(self._net_route_for(provider))) as session:
@@ -44682,14 +47231,17 @@ class ProvidersCatalogMixin:
                             raise ValueError(f"HTTP {resp.status}")
                         data = await resp.json()
                 models = sorted({item.get("id") for item in data.get("data", []) if item.get("id")})
+                self._set_model_catalog_source(cache_key, bool(models))
                 return models or self._provider_curated_models(provider)
             except Exception:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
         if provider in {"openai", "deepseek", "huggingface", "qwen", "custom", "nvidia", "cohere", "groq", "xai", "perplexity"}:
             api_key = self._provider_api_key(provider)
             base_url = self._provider_base_url(provider)
             keyless_custom = provider == "custom" and bool(base_url)
             if not base_url or not (api_key or keyless_custom):
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             try:
                 async with self._aiohttp_session(self._net_proxy(self._net_route_for(provider))) as session:
@@ -44703,8 +47255,10 @@ class ProvidersCatalogMixin:
                         data = await resp.json()
                 raw_items = data.get("data", []) if isinstance(data, dict) else []
                 models = sorted({item.get("id") for item in raw_items if isinstance(item, dict) and item.get("id")})
+                self._set_model_catalog_source(cache_key, bool(models))
                 return models or self._provider_curated_models(provider)
             except Exception:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
         if provider == "anthropic":
             api_key = self._provider_api_key(provider)
@@ -44725,9 +47279,11 @@ class ProvidersCatalogMixin:
                             data = await resp.json()
                     models = sorted({item.get("id") for item in data.get("data", []) if item.get("id")})
                     if models:
+                        self._set_model_catalog_source(cache_key, True)
                         return models
                 except Exception:
                     pass
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider in {"agy", "antigravity"}:
             agy_bin = self.config.get("agy_path") or (gnx_paths.agy_bin_path() if gnx_paths else "agy")
@@ -44735,6 +47291,7 @@ class ProvidersCatalogMixin:
             try:
                 self._net_proxy_env(extra_env, await self._net_proxy_async("agy"), agy=True)
             except self.NetRouteError:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             if getattr(self, "agy_pool", None) and self._agy_uses_api_keys():
                 for key in self._get_sorted_keys()[:3]:
@@ -44747,9 +47304,11 @@ class ProvidersCatalogMixin:
                             timeout=20,
                         )
                         if models:
+                            self._set_model_catalog_source(cache_key, True)
                             return models
                     except Exception as e:
                         logger.debug("Live agy models fetch (API key) failed: %s", e)
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             if getattr(self, "agy_pool", None):
                 try:
@@ -44760,43 +47319,320 @@ class ProvidersCatalogMixin:
                         timeout=20,
                     )
                     if models:
+                        self._set_model_catalog_source(cache_key, True)
                         return models
                 except Exception as e:
                     logger.debug("Live agy models fetch via pool failed: %s", e)
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
+        self._set_model_catalog_source(cache_key, False)
         return self._provider_curated_models(provider)
 
-    async def _show_provider_model_catalog(self, entity, provider: str):
+    @staticmethod
+    def _split_model_effort_variant(provider: str, model_name: str) -> tuple[str, str]:
+        prov = str(provider or "").strip().lower()
+        name = str(model_name or "").strip()
+        if prov in {"agy", "antigravity"} and name:
+            m = _AGY_EFFORT_SUFFIX_RE.search(name)
+            if m:
+                base = name[:m.start()]
+                if base:
+                    return base, m.group(1).lower()
+        return name, ""
+
+    def _group_provider_models(self, provider: str, models: list) -> list[dict]:
         provider = self._normalize_provider_name(provider)
+        grouped: list[dict] = []
+        index_by_base: dict[str, dict] = {}
+        for raw in models or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            base, eff = self._split_model_effort_variant(provider, name)
+            entry = index_by_base.get(base)
+            if entry is None:
+                entry = {"base": base, "variants": {}}
+                index_by_base[base] = entry
+                grouped.append(entry)
+            if eff:
+                entry["variants"][eff] = name
+        return grouped
+
+    @staticmethod
+    def _pick_closest_thinking_level(preferred: str, supported: tuple[str, ...]) -> str:
+        if not supported:
+            return ""
+        pref = str(preferred or "").strip().lower()
+        if pref in supported:
+            return pref
+        if pref in MODEL_THINKING_LEVELS:
+            target_idx = MODEL_THINKING_LEVELS.index(pref)
+            return min(
+                supported,
+                key=lambda cand: (
+                    abs(MODEL_THINKING_LEVELS.index(cand) - target_idx),
+                    -MODEL_THINKING_LEVELS.index(cand),
+                ),
+            )
+        for cand in _THINKING_DEFAULT_ORDER:
+            if cand in supported:
+                return cand
+        return supported[0]
+
+    def _provider_picker_current_model(self, provider: str) -> str:
+        provider = self._normalize_provider_name(provider)
+        if provider == "orchestrator":
+            cfg = self._get_orchestrator_config() if hasattr(self, "_get_orchestrator_config") else {}
+            return str((cfg or {}).get("mode") or "council").strip().lower()
+        if provider in {"agy", "antigravity"}:
+            if provider == self._normalize_provider_name():
+                return str(self._resolve_effective_model("agy", self.config.get("model_name"), [], "") or "").strip()
+            cand = str(
+                self.config.get("agy_model")
+                or self._saved_provider_model("agy")
+                or self._provider_default_model("agy")
+                or ""
+            ).strip()
+            eff = str(self.config.get("agy_reasoning_effort") or "").strip()
+            return str(self._sanitize_agy_model(cand, eff) or "").strip()
+        return str(self._gcfg_current_value("provider", provider, "model", {"type": "model"}) or "").strip()
+
+    def _model_thinking_meta(
+        self,
+        provider: str,
+        base_model: str,
+        variants: dict | None = None,
+        *,
+        effective_model: str = "",
+    ) -> dict:
+        provider = self._normalize_provider_name(provider)
+        base = str(base_model or "").strip()
+        low = base.lower()
+        var_map = dict(variants or {})
+        config_key = ""
+        storage = "config"
+        supported: tuple[str, ...] = ()
+
+        if provider in {"agy", "antigravity"}:
+            config_key = "agy_reasoning_effort"
+            if var_map:
+                supported = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in var_map)
+            elif any(tok in low for tok in ("claude", "orchestrator")) or low.endswith("-thinking"):
+                supported = ()
+            else:
+                supported = MODEL_THINKING_LEVELS
+        elif provider == "codex":
+            config_key = "codex_reasoning_effort"
+            codex_map = getattr(self, "_codex_model_efforts", None)
+            if isinstance(codex_map, dict) and base in codex_map:
+                supported = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in codex_map[base])
+            else:
+                supported = tuple(
+                    lvl for lvl in self.CLI_EFFORT_CHOICES.get("codex", ()) if lvl in MODEL_THINKING_LEVELS
+                )
+        elif provider == "claude_code":
+            config_key = "claude_code_reasoning_effort"
+            supported = ("low", "medium", "high") if "haiku" in low else MODEL_THINKING_LEVELS
+        elif provider == "opencode":
+            config_key = "opencode_reasoning_effort"
+            supported = ("low", "medium", "high", "max")
+        elif provider == "google":
+            config_key = "thinking_effort"
+            if any(tok in low for tok in _GOOGLE_NO_THINKING_TOKENS):
+                supported = ()
+            elif any(tok in low for tok in _GOOGLE_THINKING_TOKENS):
+                supported = ("low", "medium", "high")
+        elif provider == "openai":
+            storage = "peffort"
+            config_key = "__openai_effort__"
+            if is_openai_reasoning_model(base):
+                supported = ("low", "medium", "high")
+
+        if storage != "peffort" and config_key and config_key not in self.config:
+            config_key = ""
+            supported = ()
+
+        current = ""
+        if storage == "peffort":
+            current = self._openai_reasoning_effort()
+        elif config_key:
+            raw_cur = str(self.config.get(config_key) or "default").strip().lower()
+            if provider in {"agy", "antigravity"} and effective_model:
+                eff_base, eff_sfx = self._split_model_effort_variant(provider, effective_model)
+                if eff_base == base and eff_sfx in supported:
+                    current = eff_sfx
+            if not current:
+                current = raw_cur
+
+        return {
+            "config_key": config_key,
+            "storage": storage,
+            "supported": supported,
+            "current": current,
+            "variants": var_map,
+        }
+
+    def _apply_provider_model_and_thinking(
+        self,
+        provider: str,
+        base_model: str,
+        *,
+        variants: dict | None = None,
+        effort: str | None = None,
+    ) -> tuple[str, str]:
+        provider = self._normalize_provider_name(provider)
+        base = str(base_model or "").strip()
+        meta = self._model_thinking_meta(provider, base, variants)
+        cfg_key = meta["config_key"]
+        storage = meta["storage"]
+        supported = meta["supported"]
+        var_map = meta["variants"]
+
+        if effort is not None:
+            level = str(effort or "").strip().lower()
+            if not cfg_key or level not in supported:
+                raise ValueError(f"Уровень thinking «{level}» недоступен для этой модели.")
+            if storage == "peffort":
+                self._set_provider_effort(provider, level)
+            else:
+                self.config[cfg_key] = level
+            if provider in {"agy", "antigravity"} and var_map and level in var_map:
+                saved = var_map[level]
+                self._set_provider_model_direct("agy", saved)
+                return saved, level
+            return self._provider_picker_current_model(provider) or base, level
+
+        if provider in {"agy", "antigravity"} and var_map and supported:
+            pref = str(self.config.get("agy_reasoning_effort") or "").strip().lower()
+            if pref not in MODEL_THINKING_LEVELS:
+                _, pref = self._split_model_effort_variant(provider, self._provider_picker_current_model(provider))
+            chosen = self._pick_closest_thinking_level(pref, supported)
+            if cfg_key and chosen:
+                self.config[cfg_key] = chosen
+            saved = var_map.get(chosen) or base
+            self._set_provider_model_direct("agy", saved)
+            return saved, chosen
+
+        self._set_provider_model_direct(provider, base)
+        if not supported or not cfg_key:
+            return base, ""
+        cur_eff = self._openai_reasoning_effort() if storage == "peffort" else str(self.config.get(cfg_key) or "default").strip().lower()
+        if (cur_eff in MODEL_THINKING_LEVELS or cur_eff == "minimal") and cur_eff not in supported:
+            chosen = "low" if (cur_eff == "minimal" and "low" in supported) else self._pick_closest_thinking_level(cur_eff, supported)
+            if storage == "peffort":
+                self._set_provider_effort(provider, chosen)
+            else:
+                self.config[cfg_key] = chosen
+            return base, chosen
+        return base, cur_eff
+
+    async def _show_provider_model_catalog(self, entity, provider: str, query: str = ""):
+        provider = self._normalize_provider_name(provider)
+        clean_query = str(query or "").strip()[:60]
+
+        inline = getattr(self, "inline", None)
+        if inline is not None and hasattr(inline, "form") and hasattr(self, "_gcfg_models_view"):
+            cache_key = self._model_catalog_cache_key(provider)
+            cache_entry = (getattr(self, "_model_catalog_cache", None) or {}).get(cache_key)
+            hot_models = None
+            if cache_entry:
+                ts, cached_models = cache_entry
+                if time.time() - ts < 3600 and cached_models:
+                    hot_models = list(cached_models)
+            try:
+                if hot_models is not None:
+                    text, btns = self._gcfg_models_view(provider, hot_models, 0, standalone=True, filt=clean_query)
+                    form = await self._panel_form(text=text, message=entity, reply_markup=btns)
+                    if form:
+                        if hasattr(self, "_gcfg_model_filter_set"):
+                            self._gcfg_model_filter_set(provider, clean_query, form)
+                        return
+                else:
+                    kwargs = {"text": "⌛", "message": entity, "silent": True}
+                    reply_to = self._rich_reply_to(entity) if hasattr(self, "_rich_reply_to") else None
+                    if reply_to:
+                        kwargs["reply_to"] = reply_to
+                    form = await asyncio.wait_for(inline.form(**kwargs), timeout=8.5)
+                    if form:
+                        try:
+                            models = list(await self._get_provider_model_catalog(provider) or [])
+                            if not models:
+                                raise ValueError(self.strings["model_catalog_empty"])
+                        except Exception as exc:
+                            safe_err = _scrub_secrets(str(exc))[:200]
+                            err_text = self._apply_ui_theme_text(
+                                self.strings["model_catalog_error"].format(utils.escape_html(safe_err)),
+                                promote_leading=True,
+                            )
+                            edited_err = False
+                            with contextlib.suppress(Exception):
+                                edited_err = bool(await form.edit(err_text))
+                            if not edited_err:
+                                with contextlib.suppress(Exception):
+                                    await form.delete()
+                                await self._ui_answer(entity, err_text)
+                            return
+                        if hasattr(self, "_gcfg_model_filter_set"):
+                            self._gcfg_model_filter_set(provider, clean_query, form)
+                        text, btns = self._gcfg_models_view(provider, models, 0, standalone=True, filt=clean_query)
+                        ok = await self._panel_edit(form, text, reply_markup=btns)
+                        if not ok:
+                            fallback_ok = False
+                            with contextlib.suppress(Exception):
+                                fallback_ok = bool(await form.edit(str(text), reply_markup=self._theme_buttons(btns)))
+                            if not fallback_ok:
+                                with contextlib.suppress(Exception):
+                                    await form.delete()
+                            else:
+                                return
+                        else:
+                            return
+            except Exception as exc:
+                logger.debug("model catalog panel fallback to text: %s", _scrub_secrets(str(exc))[:200])
+
         models = await self._get_provider_model_catalog(provider)
         if not models:
             raise ValueError(self.strings["model_catalog_empty"])
+        grouped = self._group_provider_models(provider, models)
+        if clean_query:
+            q_low = clean_query.lower()
+            grouped = [
+                entry for entry in grouped
+                if q_low in entry["base"].lower() or any(q_low in v.lower() for v in entry["variants"].values())
+            ]
         profiles = self._provider_profile_models(provider)
         profile_index = {}
         for profile_name, profile_model in profiles.items():
-            profile_index.setdefault(profile_model, []).append(profile_name)
-        title = f"📋 <b>{utils.escape_html(self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider))} Models</b>"
+            p_base, _ = self._split_model_effort_variant(provider, profile_model)
+            profile_index.setdefault(p_base, []).append(profile_name)
+        title = f"{self._ui_icon('list', '📋')} <b>{utils.escape_html(self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider))} Models</b>"
         docs_url = self._provider_spec(provider).get("docs_url") or ""
         lines = [
             title,
             f"🧭 <b>Профиль:</b> <code>{utils.escape_html(str(self.config.get('model_profile') or 'manual'))}</code> · <b>Auto:</b> <code>{'on' if self.config.get('auto_model', False) else 'off'}</code>",
         ]
         if docs_url:
-            lines.append(f"📚 <a href=\"{utils.escape_html(docs_url)}\">Официальная документация моделей</a>")
+            lines.append(f"{self._ui_icon('docs', '📚')} <a href=\"{utils.escape_html(docs_url)}\">Официальная документация моделей</a>")
         lines.append("")
         active_model = str(self.config.get("model_name") or "")
         if provider != "orchestrator":
             with contextlib.suppress(Exception):
                 active_model = self._resolve_effective_model(provider, self.config.get("model_name"), [], "")
-        if active_model and active_model not in models and active_model != "default":
-            lines.append(f"✓ <code>{utils.escape_html(active_model)}</code> <i>текущая</i>")
-        for model in models:
-            marker = "•"
-            if model == active_model:
-                marker = "✓"
-            tags = ", ".join(profile_index.get(model, []))
+        active_base, _ = self._split_model_effort_variant(provider, active_model)
+        known_bases = {entry["base"] for entry in grouped}
+        if active_base and active_base not in known_bases and active_base != "default" and not clean_query:
+            lines.append(f"✓ <code>{utils.escape_html(active_base)}</code> <i>текущая</i>")
+        for entry in grouped:
+            base = entry["base"]
+            marker = "✓" if base == active_base else "•"
+            var_suffix = ""
+            if entry["variants"]:
+                lvls = [lvl for lvl in MODEL_THINKING_LEVELS if lvl in entry["variants"]]
+                if lvls:
+                    var_suffix = f" <i>({utils.escape_html('/'.join(lvls))})</i>"
+            tags = ", ".join(dict.fromkeys(profile_index.get(base, [])))
             suffix = f" <i>{utils.escape_html(tags)}</i>" if tags else ""
-            lines.append(f"{marker} <code>{utils.escape_html(model)}</code>{suffix}")
+            lines.append(f"{marker} <code>{utils.escape_html(base)}</code>{var_suffix}{suffix}")
         text = "\n".join(lines)
         if len(text) <= 3800:
             await self._ui_answer(entity, text)
@@ -45026,6 +47862,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from gnx import timezone_utils as gnx_tz
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, communicate_or_kill
 
 logger = logging.getLogger("gnx.providers.cli_subs_pool")
 
@@ -46385,13 +49222,12 @@ class NexusCliSubsPool:
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
                 cwd=cwd,
+                **SUBPROCESS_GROUP_KWARGS,
             )
             try:
-                _out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                await communicate_or_kill(proc, timeout)
                 return proc.returncode
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 return None
 
         def _check_result() -> Optional[Tuple[bool, str]]:
@@ -46665,8 +49501,9 @@ class NexusCliSubsPool:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await communicate_or_kill(proc, timeout)
             raw_out = (stdout or stderr).decode("utf-8", errors="replace").strip()
             status_data = {}
             with contextlib.suppress(Exception):
@@ -46745,8 +49582,9 @@ class NexusCliSubsPool:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            **SUBPROCESS_GROUP_KWARGS,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await communicate_or_kill(proc, timeout)
         status_txt = _ANSIESC_RE.sub("", (stdout + stderr).decode("utf-8", errors="replace")).strip()
         logged_in = proc.returncode == 0
         info["logged_in"] = logged_in
@@ -46902,8 +49740,9 @@ class NexusCliSubsPool:
 import re
 import time
 import asyncio
+import contextlib
 from urllib.parse import urlparse
-from ..base import GOOGLE_AVAILABLE, _USAGE_SINK, genai, logger, types
+from ..base import GOOGLE_AVAILABLE, _THINKING_SINK, _USAGE_SINK, _scrub_secrets, genai, logger, types
 
 
 class ProvidersGoogleMixin:
@@ -47175,14 +50014,15 @@ class ProvidersGoogleMixin:
                 blocks.append("<b>URL Context:</b>\n" + "\n".join(f"• {u}" for u in urls))
         return "\n\n".join(blocks)
 
-    def _extract_google_response_text(self, response) -> str:
+    def _split_google_parts(self, response) -> tuple[list[str], list[str], list[str]]:
         candidates = self._node_get(response, "candidates") or []
         candidate = candidates[0] if candidates else None
         content = self._node_get(candidate, "content") if candidate else None
         parts = self._node_get(content, "parts") or []
-        answer_parts = []
-        thought_parts = []
-        tool_parts = []
+        answer_parts: list[str] = []
+        thought_parts: list[str] = []
+        tool_parts: list[str] = []
+        show_summaries = bool(self.config.get("show_thought_summaries", False))
         for part in parts:
             text = self._node_get(part, "text")
             if text:
@@ -47194,16 +50034,30 @@ class ProvidersGoogleMixin:
             if executable:
                 code = self._node_get(executable, "code")
                 language = self._node_get(executable, "language") or "python"
-                if code and self.config.get("show_thought_summaries", False):
+                if code and show_summaries:
                     tool_parts.append(f"<b>Code Execution ({language}):</b>\n```python\n{code}\n```")
             code_result = self._node_get(part, "code_execution_result", "codeExecutionResult")
             if code_result:
                 output = self._node_get(code_result, "output")
-                if output and self.config.get("show_thought_summaries", False):
+                if output and show_summaries:
                     tool_parts.append(f"<b>Code Result:</b>\n```\n{output}\n```")
+        return answer_parts, thought_parts, tool_parts
+
+    def _extract_google_thought_texts(self, response) -> list[str]:
+        return self._split_google_parts(response)[1]
+
+    def _extract_google_response_text(self, response, *, record_thoughts: bool = True) -> str:
+        answer_parts, thought_parts, tool_parts = self._split_google_parts(response)
         result_text = "".join(answer_parts)
         if not result_text:
             result_text = str(getattr(response, "text", "") or "")
+        if record_thoughts and thought_parts:
+            sink = _THINKING_SINK.get()
+            if isinstance(sink, list):
+                for t_txt in thought_parts:
+                    t_clean = _scrub_secrets(str(t_txt or "").strip())[:60000]
+                    if t_clean:
+                        sink.append({"step": len(sink) + 1, "title": "анализ", "text": t_clean})
         if thought_parts and self.config.get("show_thought_summaries", False):
             result_text = "<b>Thought summary:</b>\n" + "\n\n".join(thought_parts) + ("\n\n" + result_text if result_text else "")
         if tool_parts and self.config.get("show_thought_summaries", False):
@@ -47242,6 +50096,17 @@ class ProvidersGoogleMixin:
                 stream = False
             else:
                 aggregated_text_parts: list = []
+                raw_thought_buf = ""
+                raw_prior = (
+                    list(on_chunk.state.get("thinking_steps") or [])
+                    if isinstance(getattr(on_chunk, "state", None), dict)
+                    else []
+                )
+                if not raw_prior:
+                    cur_sink = _THINKING_SINK.get()
+                    if isinstance(cur_sink, list):
+                        raw_prior = list(cur_sink)
+                prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
                 tokens_in_last = 0
                 tokens_out_last = 0
                 started_at = time.time()
@@ -47256,7 +50121,23 @@ class ProvidersGoogleMixin:
                             on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), int(tokens_in_last))
                         if tokens_out_last:
                             on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), int(tokens_out_last))
-                    chunk_text = self._extract_google_response_text(chunk)
+                    chunk_thoughts = self._extract_google_thought_texts(chunk)
+                    if chunk_thoughts and len(raw_thought_buf) < 240000:
+                        raw_thought_buf = (raw_thought_buf + "".join(chunk_thoughts))[:240000]
+                        scrubbed_th = _scrub_secrets(raw_thought_buf)[:60000].strip()
+                        if scrubbed_th:
+                            merged_th = [dict(s) for s in prior_thinking]
+                            merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_th})
+                            t_sink = _THINKING_SINK.get()
+                            if isinstance(t_sink, list):
+                                t_sink[:] = list(merged_th)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                on_chunk.state["thinking_steps"] = merged_th
+                                _runner = on_chunk.state.get("_runner")
+                                if callable(_runner):
+                                    with contextlib.suppress(Exception):
+                                        await _runner()
+                    chunk_text = self._extract_google_response_text(chunk, record_thoughts=False)
                     if chunk_text:
                         aggregated_text_parts.append(chunk_text)
                         if callable(on_chunk):
@@ -47270,7 +50151,7 @@ class ProvidersGoogleMixin:
                                 pass
                 full_text = "".join(aggregated_text_parts).strip()
                 if not full_text and final_response is not None:
-                    full_text = self._extract_google_response_text(final_response)
+                    full_text = self._extract_google_response_text(final_response, record_thoughts=not raw_thought_buf)
                 if not full_text:
                     raise ValueError("Empty response")
                 full_text = self._clean_model_output_prefixes(full_text)
@@ -47765,7 +50646,43 @@ OPENAI_PROVIDER_SPECS: Dict[str, Dict[str, Any]] = {
     "custom": {"key_cfg": "Custom_api_key", "url_suffix": "/chat/completions"},
 }
 
-_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o\d|gpt-5)")
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o\d|gpt-5|gpt-6)", re.I)
+
+
+def is_openai_reasoning_model(model: str) -> bool:
+    return bool(_OPENAI_REASONING_MODEL_RE.match(str(model or "").strip().lower()))
+
+
+def safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if value == value and value not in (float("inf"), float("-inf")) else 0
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return 0
+        try:
+            return max(0, int(s))
+        except ValueError:
+            return 0
+    return 0
+
+
+def hidden_reasoning_step(provider: str, reasoning_tokens: int) -> Optional[Dict[str, Any]]:
+    r_tok = safe_nonneg_int(reasoning_tokens)
+    if str(provider or "").strip().lower() != "openai" or r_tok <= 0:
+        return None
+    return {
+        "step": 1,
+        "title": "скрыто API",
+        "text": (
+            f"Модель использовала {r_tok} токенов размышления - "
+            "OpenAI Chat Completions API не возвращает текст размышлений."
+        ),
+    }
 
 _QUOTA_EXHAUSTED_MARKERS = ("insufficient_quota", "exceeded your current quota", "billing", "credit balance")
 
@@ -47878,7 +50795,8 @@ def prepare_openai_payload(
         "model": model,
         "messages": msgs,
     }
-    if not (provider == "openai" and re.match(r"^(gpt-5|o\d)", model_low)):
+    is_reasoning_model = is_openai_reasoning_model(model_low)
+    if not (provider == "openai" and is_reasoning_model):
         payload["temperature"] = min(float(temperature), 2.0)
     if provider == "openai":
         payload["store"] = False
@@ -47890,7 +50808,6 @@ def prepare_openai_payload(
             if msg.get("role") == "system":
                 msg["role"] = "user"
                 msg["content"] = f"[System]: {msg['content']}"
-    is_reasoning_model = bool(_OPENAI_REASONING_MODEL_RE.match(model_low))
     if provider in {"openai", "openrouter"} and is_reasoning_model:
         for msg in payload["messages"]:
             if msg.get("role") == "system":
@@ -47976,6 +50893,17 @@ async def send_anthropic_messages(
     endpoint = f"{base_url.rstrip('/')}/v1/messages"
     timeout_cfg = aiohttp_module.ClientTimeout(total=timeout_seconds)
 
+    from ..base import _THINKING_SINK
+    raw_prior = (
+        list(on_chunk.state.get("thinking_steps") or [])
+        if isinstance(getattr(on_chunk, "state", None), dict)
+        else []
+    )
+    if not raw_prior:
+        cur_sink = _THINKING_SINK.get()
+        if isinstance(cur_sink, list):
+            raw_prior = list(cur_sink)
+    prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
     async with session_factory() as session:
         for api_key in keys:
             cd_key = f"anthropic:{api_key}"
@@ -47990,7 +50918,16 @@ async def send_anthropic_messages(
             try:
                 if stream:
                     accumulated = ""
+                    raw_thinking_buf = ""
                     started = time.time()
+                    if isinstance(getattr(on_chunk, "state", None), dict):
+                        if prior_thinking:
+                            on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                        else:
+                            on_chunk.state.pop("thinking_steps", None)
+                    t_sink_init = _THINKING_SINK.get()
+                    if isinstance(t_sink_init, list):
+                        t_sink_init[:] = [dict(s) for s in prior_thinking]
                     async with session.post(
                         endpoint, headers=headers, json=payload, timeout=timeout_cfg
                     ) as resp:
@@ -48021,15 +50958,33 @@ async def send_anthropic_messages(
                                         on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
                             elif etype == "content_block_delta":
                                 delta_obj = evt.get("delta") or {}
-                                if delta_obj.get("type") == "input_json_delta":
+                                if delta_obj.get("type") == "thinking_delta":
+                                    th_delta = delta_obj.get("thinking") or ""
+                                    if th_delta and len(raw_thinking_buf) < 240000:
+                                        raw_thinking_buf = (raw_thinking_buf + str(th_delta))[:240000]
+                                        scrubbed_th = scrub_fn(raw_thinking_buf)[:60000].strip()
+                                        if scrubbed_th:
+                                            merged_th = [dict(s) for s in prior_thinking]
+                                            merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_th})
+                                            t_sink = _THINKING_SINK.get()
+                                            if isinstance(t_sink, list):
+                                                t_sink[:] = list(merged_th)
+                                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                                on_chunk.state["thinking_steps"] = merged_th
+                                                _runner = on_chunk.state.get("_runner")
+                                                if callable(_runner):
+                                                    with contextlib.suppress(Exception):
+                                                        await _runner()
+                                elif delta_obj.get("type") == "input_json_delta":
                                     accumulated += delta_obj.get("partial_json") or ""
+                                    if delta_obj.get("partial_json") and on_chunk:
+                                        with contextlib.suppress(Exception):
+                                            await on_chunk(accumulated, time.time() - started)
                                 else:
                                     accumulated += delta_obj.get("text") or ""
-                                if (
-                                    delta_obj.get("text") or delta_obj.get("partial_json")
-                                ) and on_chunk:
-                                    with contextlib.suppress(Exception):
-                                        await on_chunk(accumulated, time.time() - started)
+                                    if delta_obj.get("text") and on_chunk:
+                                        with contextlib.suppress(Exception):
+                                            await on_chunk(accumulated, time.time() - started)
                             elif etype == "message_delta":
                                 usage = evt.get("usage") or {}
                                 if usage:
@@ -48073,6 +51028,19 @@ async def send_anthropic_messages(
                             )
                         raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
                     remember_usage_fn("anthropic", model, result.get("usage") or {})
+                    t_sink = _THINKING_SINK.get()
+                    for block in result.get("content", []) or []:
+                        if isinstance(block, dict) and block.get("type") == "thinking":
+                            th_txt = str(block.get("thinking") or "").strip()
+                            if th_txt:
+                                entry = {"step": 1, "title": "анализ", "text": scrub_fn(th_txt)[:60000]}
+                                if isinstance(t_sink, list):
+                                    entry["step"] = len(t_sink) + 1
+                                    t_sink.append(entry)
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    cur_th = list(on_chunk.state.get("thinking_steps") or [])
+                                    cur_th.append({**entry, "step": len(cur_th) + 1})
+                                    on_chunk.state["thinking_steps"] = cur_th
                     if tools:
                         return result
                     parts = [
@@ -48137,6 +51105,17 @@ async def send_openai_compatible(
     )
     timeout_cfg = aiohttp_module.ClientTimeout(total=timeout_seconds)
 
+    from ..base import _THINKING_SINK
+    raw_prior = (
+        list(on_chunk.state.get("thinking_steps") or [])
+        if isinstance(getattr(on_chunk, "state", None), dict)
+        else []
+    )
+    if not raw_prior:
+        cur_sink = _THINKING_SINK.get()
+        if isinstance(cur_sink, list):
+            raw_prior = list(cur_sink)
+    prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
     async with session_factory() as session:
         for api_key in keys:
             cd_key = f"{provider}:{api_key}"
@@ -48150,8 +51129,18 @@ async def send_openai_compatible(
             try:
                 if stream:
                     accumulated = ""
+                    raw_reasoning_buf = ""
                     started = time.time()
                     usage_dict: Dict[str, Any] = {}
+                    if isinstance(getattr(on_chunk, "state", None), dict):
+                        if prior_thinking:
+                            on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                        else:
+                            on_chunk.state.pop("thinking_steps", None)
+                        on_chunk.state.pop("_reasoning_buf", None)
+                    t_sink_init = _THINKING_SINK.get()
+                    if isinstance(t_sink_init, list):
+                        t_sink_init[:] = [dict(s) for s in prior_thinking]
                     async with session.post(
                         url, headers=headers, json=payload, timeout=timeout_cfg
                     ) as resp:
@@ -48170,7 +51159,24 @@ async def send_openai_compatible(
                             continue
                         async for chunk in iter_sse_json_events(resp):
                             for ch in chunk.get("choices") or []:
-                                delta_text = (ch.get("delta") or {}).get("content") or ""
+                                delta_obj = ch.get("delta") or {}
+                                delta_reas = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
+                                if delta_reas and (isinstance(getattr(on_chunk, "state", None), dict) or isinstance(_THINKING_SINK.get(), list)):
+                                    if len(raw_reasoning_buf) < 240000:
+                                        raw_reasoning_buf = (raw_reasoning_buf + str(delta_reas))[:240000]
+                                        scrubbed_buf = scrub_fn(raw_reasoning_buf)[:60000]
+                                        merged_th = [dict(s) for s in prior_thinking]
+                                        merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_buf})
+                                        t_sink = _THINKING_SINK.get()
+                                        if isinstance(t_sink, list):
+                                            t_sink[:] = list(merged_th)
+                                        if isinstance(getattr(on_chunk, "state", None), dict):
+                                            on_chunk.state["thinking_steps"] = merged_th
+                                            _runner = on_chunk.state.get("_runner")
+                                            if callable(_runner):
+                                                with contextlib.suppress(Exception):
+                                                    await _runner()
+                                delta_text = delta_obj.get("content") or ""
                                 if delta_text:
                                     accumulated += delta_text
                                     if on_chunk:
@@ -48180,13 +51186,37 @@ async def send_openai_compatible(
                                             )
                             if chunk.get("usage"):
                                 usage_dict = chunk["usage"]
-                                if isinstance(getattr(on_chunk, "state", None), dict) and isinstance(usage_dict, dict):
-                                    p_tok = int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens") or 0)
-                                    c_tok = int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens") or 0)
-                                    if p_tok:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), p_tok)
-                                    if c_tok:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), c_tok)
+                                if isinstance(usage_dict, dict):
+                                    comp_details = usage_dict.get("completion_tokens_details")
+                                    comp_details = comp_details if isinstance(comp_details, dict) else {}
+                                    r_tok = safe_nonneg_int(comp_details.get("reasoning_tokens"))
+                                    if r_tok > 0:
+                                        usage_dict["reasoning_tokens"] = r_tok
+                                    state_dict = on_chunk.state if isinstance(getattr(on_chunk, "state", None), dict) else None
+                                    if state_dict is not None:
+                                        p_tok = safe_nonneg_int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens"))
+                                        c_tok = safe_nonneg_int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens"))
+                                        if p_tok:
+                                            state_dict["input_tokens"] = max(safe_nonneg_int(state_dict.get("input_tokens")), p_tok)
+                                        if c_tok:
+                                            state_dict["output_tokens"] = max(safe_nonneg_int(state_dict.get("output_tokens")), c_tok)
+                                    hidden = hidden_reasoning_step(provider, r_tok)
+                                    if hidden:
+                                        t_sink = _THINKING_SINK.get()
+                                        cur_steps = (
+                                            state_dict.get("thinking_steps") or []
+                                            if state_dict is not None
+                                            else (t_sink if isinstance(t_sink, list) else [])
+                                        )
+                                        if len(cur_steps) == len(prior_thinking):
+                                            merged_th = [dict(s) for s in prior_thinking]
+                                            hidden_entry = dict(hidden)
+                                            hidden_entry["step"] = len(merged_th) + 1
+                                            merged_th.append(hidden_entry)
+                                            if state_dict is not None:
+                                                state_dict["thinking_steps"] = merged_th
+                                            if isinstance(t_sink, list):
+                                                t_sink[:] = list(merged_th)
                         if usage_dict:
                             remember_usage_fn(provider, model, usage_dict)
                     if accumulated:
@@ -48232,13 +51262,37 @@ async def send_openai_compatible(
                                     f"{provider} Error: {scrub_fn(str(result['error']))[:300]}"
                                 )
                             raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
+                        msg_obj = ((result.get("choices") or [{}])[0] or {}).get("message") or {}
+                        reas_txt = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
+                        usage_obj = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+                        comp_details = usage_obj.get("completion_tokens_details")
+                        comp_details = comp_details if isinstance(comp_details, dict) else {}
+                        r_tok = safe_nonneg_int(comp_details.get("reasoning_tokens"))
+                        if r_tok > 0:
+                            usage_obj["reasoning_tokens"] = r_tok
+                        t_sink = _THINKING_SINK.get()
+                        if reas_txt:
+                            entry = {"step": 1, "title": "анализ", "text": scrub_fn(reas_txt)[:60000]}
+                            if isinstance(t_sink, list):
+                                entry["step"] = len(t_sink) + 1
+                                t_sink.append(entry)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                cur_th = list(on_chunk.state.get("thinking_steps") or [])
+                                cur_th.append({**entry, "step": len(cur_th) + 1})
+                                on_chunk.state["thinking_steps"] = cur_th
+                        else:
+                            hidden = hidden_reasoning_step(provider, r_tok)
+                            if hidden:
+                                if isinstance(t_sink, list) and not t_sink:
+                                    t_sink.append(dict(hidden))
+                                if isinstance(getattr(on_chunk, "state", None), dict) and not on_chunk.state.get("thinking_steps"):
+                                    on_chunk.state["thinking_steps"] = [dict(hidden)]
+                        remember_usage_fn(provider, model, usage_obj)
                         if tools:
-                            remember_usage_fn(provider, model, result.get("usage") or {})
                             return result
                         reply_text = extract_text_fn(result)
                         if not reply_text:
                             raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
-                        remember_usage_fn(provider, model, result.get("usage") or {})
                         return reply_text
                 if last_error:
                     continue
@@ -49410,9 +52464,10 @@ import random
 import asyncio
 import aiohttp
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx import net_egress as gnx_net_egress
+from gnx.ui import theme_engine as gnx_theme_engine
 from ..base import (
     CHECK_MODEL,
     DB_GSKEY_INVALID_KEY,
@@ -49607,81 +52662,319 @@ class ProvidersKeyScanMixin:
         masked = gnx_net_egress.mask_proxy(proxy) if gnx_net_egress else "•••"
         return f"<code>{utils.escape_html(masked)}</code>"
 
-    def _gskey_stats_text(self) -> str:
-        api_key_str = self.config["api_key"]
+    def _gskey_scan_in_progress(self) -> bool:
+        lock = getattr(self, "_gskey_scan_lock", None)
+        return bool(lock is not None and lock.locked())
+
+    def _get_gskey_scan_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_gskey_scan_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._gskey_scan_lock = lock
+        return lock
+    def _gskey_counts(self) -> dict:
+        api_key_str = str(self.config.get("api_key", "") or "")
         self.api_keys = [k.strip() for k in api_key_str.split(",") if k.strip()] if api_key_str else []
-        current_map = list(self.key_model_map.keys())
-        for k in current_map:
+        for k in list(self.key_model_map.keys()):
             if k not in self.api_keys:
                 del self.key_model_map[k]
         invalid_set = set(self.gskey_invalid_keys or [])
-        premium = sum(1 for k, v in self.key_model_map.items() if v == 1 and k in self.api_keys and k not in invalid_set)
-        free = sum(1 for k, v in self.key_model_map.items() if v == 0 and k in self.api_keys and k not in invalid_set)
+        active = sum(1 for k in self.api_keys if self.key_model_map.get(k) == 1 and k not in invalid_set)
+        limited = sum(1 for k in self.api_keys if self.key_model_map.get(k) == 0 and k not in invalid_set)
         unknown = sum(1 for k in self.api_keys if k not in self.key_model_map and k not in invalid_set)
-        report = (
-            f"{self.strings['gskey_status_cache']}\n"
-            f"{self.strings['gskey_premium'].format(premium)}\n"
-            f"{self.strings['gskey_free'].format(free)}\n"
-            f"❔ <b>Unknown:</b> {unknown}\n"
-            f"🗑 <b>Invalid cache:</b> {len(invalid_set)}\n"
-            f"{self.strings['gskey_total_active'].format(len(self.api_keys))}\n"
-            f"🌐 <b>Check proxy:</b> {self._masked_proxy_text()}"
-        )
-        provider_lines = []
+        dead = sum(1 for k in self.api_keys if k in invalid_set)
+        external = []
         for provider, keys in self._provider_scan_key_map().items():
             if provider == "google":
                 continue
-            cached = self.gskey_provider_status.get(provider, {})
+            cached = (self.gskey_provider_status or {}).get(provider) or {}
+            key_set = set(keys)
+            if cached and any(k in cached for k in ("active_keys", "limited_keys", "dead_keys")):
+                norm_cached = {
+                    "active": sum(1 for k in cached.get("active_keys", []) if k in key_set),
+                    "limited": sum(1 for k in cached.get("limited_keys", []) if k in key_set),
+                    "dead": sum(1 for k in cached.get("dead_keys", []) if k in key_set),
+                }
+            elif cached:
+                norm_cached = {
+                    "active": min(int(cached.get("active", 0) or 0), len(keys)),
+                    "limited": min(int(cached.get("limited", 0) or 0), len(keys)),
+                    "dead": min(int(cached.get("dead", 0) or 0), len(keys)),
+                }
+            else:
+                norm_cached = {}
+            external.append((provider, self._provider_label(provider), len(keys), norm_cached))
+        return {
+            "total": len(self.api_keys),
+            "active": active,
+            "limited": limited,
+            "unknown": unknown,
+            "dead": dead,
+            "invalid_total": len(invalid_set),
+            "proxy": self._masked_proxy_text(),
+            "external": external,
+        }
+
+    _GSKEY_PROVIDER_FALLBACK_EMOJIS = {
+        "google": "✨",
+        "openai": "🧠",
+        "openrouter": "🌐",
+        "deepseek": "🔷",
+        "anthropic": "🔮",
+        "huggingface": "⭐",
+        "qwen": "🌊",
+        "perplexity": "🔍",
+        "groq": "⚡",
+        "xai": "🚀",
+    }
+
+    def _gskey_provider_icon(self, provider: str) -> str:
+        key = str(provider or "").strip().lower()
+        fallback = self._GSKEY_PROVIDER_FALLBACK_EMOJIS.get(key, "🔑")
+        mode = self._ui_theme_mode()
+        is_prem = self._user_is_premium()
+        if mode == "minimal" and not is_prem:
+            return "·"
+        icon_mode = "premium" if (mode == "minimal" and is_prem) else mode
+        return gnx_theme_engine.resolve_provider_icon(key, fallback, icon_mode, is_premium=is_prem)
+
+    def _gskey_rich_providers_table(self, counts: dict, *, limit: int | None = None) -> tuple:
+        ic_ok = self._ui_icon("ok", "✅")
+        ic_wait = self._ui_icon("wait", "⏳")
+        ic_dead = self._ui_icon("trash", "🗑️")
+        rows = [
+            f'<tr><th>Провайдер</th><th align="center">Всего</th>'
+            f'<th align="center">{ic_ok}</th><th align="center">{ic_wait}</th>'
+            f'<th align="center">{ic_dead}</th></tr>'
+        ]
+        g_icon = self._gskey_provider_icon("google")
+        if counts["total"] == 0 and counts["dead"] == 0:
+            rows.append(
+                f'<tr><td>{g_icon} <b>Google</b></td><td align="center"><code>0</code></td>'
+                f'<td align="center" colspan="3"><i>нет ключей</i></td></tr>'
+            )
+        else:
+            rows.append(
+                f'<tr><td>{g_icon} <b>Google</b></td><td align="center"><code>{counts["total"]}</code></td>'
+                f'<td align="center"><b>{counts["active"]}</b></td>'
+                f'<td align="center">{counts["limited"]}</td>'
+                f'<td align="center">{counts["dead"]}</td></tr>'
+            )
+        ext = counts["external"]
+        shown = ext if limit is None else ext[:limit]
+        hidden = max(0, len(ext) - len(shown))
+        for prov, label, total, cached in shown:
+            p_icon = self._gskey_provider_icon(prov)
+            safe_label = utils.escape_html(label)
             if cached:
-                provider_lines.append(
-                    f"• <b>{self._provider_label(provider)}:</b> "
-                    f"✅ <code>{cached.get('active', 0)}</code> · "
-                    f"⏳ <code>{cached.get('limited', 0)}</code> · "
-                    f"🗑 <code>{cached.get('dead', 0)}</code> / <code>{len(keys)}</code>"
+                rows.append(
+                    f'<tr><td>{p_icon} <b>{safe_label}</b></td><td align="center"><code>{total}</code></td>'
+                    f'<td align="center"><b>{cached.get("active", 0)}</b></td>'
+                    f'<td align="center">{cached.get("limited", 0)}</td>'
+                    f'<td align="center">{cached.get("dead", 0)}</td></tr>'
                 )
             else:
-                provider_lines.append(f"• <b>{self._provider_label(provider)}:</b> <code>{len(keys)}</code> · not scanned")
-        if provider_lines:
-            report += "\n\n🌐 <b>Другие провайдеры:</b>\n" + "\n".join(provider_lines)
-        return report
+                rows.append(
+                    f'<tr><td>{p_icon} <b>{safe_label}</b></td><td align="center"><code>{total}</code></td>'
+                    f'<td align="center" colspan="3"><i>не проверен</i></td></tr>'
+                )
+        return f'<table bordered striped compact>{"".join(rows)}</table>', hidden
 
-    def _gskey_help_text(self) -> str:
-        return "\n\n".join(
-            [
-                self._help_block(
-                    "Как пользоваться gskey",
-                    "<code>.gskey</code> - полный скан Gemini-ключей.",
-                    "<code>.gskey -h</code> - статистика и панель управления.",
-                    "<code>.gskey check all</code> - быстрая проверка по провайдерам.",
-                    "<code>.gskey check openrouter</code> - проверить только один провайдер.",
-                ),
-                self._help_block(
-                    "Доп. действия",
-                    "<code>.gskey -add</code> - импорт ключей из reply-файла.",
-                    "<code>.gskey export</code> - выгрузить валидные ключи из кеша.",
-                    "<code>.gskey delinvalid</code> - удалить невалидные ключи из конфига.",
-                    "<code>.gproxy ...</code> - отдельная настройка proxy для key-check.",
-                ),
-                self._help_block(
-                    "Важно",
-                    "<i>Панель работает с кешем последнего скана. Сами ключи не удаляются, пока вы явно не жмете удаление.</i>",
-                ),
-            ]
-        )
+    def _gskey_format_ext_line(self, prov: str, label: str, total: int, cached: dict) -> str:
+        safe_label = utils.escape_html(label)
+        p_icon = self._gskey_provider_icon(prov)
+        if cached:
+            ic_ok = self._ui_icon("ok", "✅")
+            ic_wait = self._ui_icon("wait", "⏳")
+            ic_dead = self._ui_icon("trash", "🗑️")
+            return (
+                f"• {p_icon} <b>{safe_label}:</b> "
+                f"{ic_ok} <code>{cached.get('active', 0)}</code> · "
+                f"{ic_wait} <code>{cached.get('limited', 0)}</code> · "
+                f"{ic_dead} <code>{cached.get('dead', 0)}</code> / <code>{total}</code>"
+            )
+        return f"• {p_icon} <b>{safe_label}:</b> <code>{total}</code> · не проверялись"
 
-    def _gskey_panel_text(self, extra: str = "") -> str:
-        text = self._gskey_stats_text() + "\n\n" + self._gskey_help_text()
-        if extra:
-            text += "\n\n" + extra
-        return self._apply_ui_theme_text(text, promote_leading=True)
-
-    def _gskey_control_buttons(self) -> list:
+    def _gskey_buttons(self, tab: str = "overview") -> list:
+        active_tab = tab if tab in {"overview", "providers", "help"} else "overview"
         invalid_count = len(self.gskey_invalid_keys or [])
-        return self._theme_buttons([
-            [{"text": "🔄 Скан", "data": "gemini:gskey_scan"}, {"text": "📤 Валидные", "data": "gemini:gskey_export_valid"}],
-            [{"text": f"🗑 Удалить невалид ({invalid_count})", "data": "gemini:gskey_delete_invalid"}],
-            [{"text": "✖️ Закрыть", "data": "gemini:gskey_close"}],
-        ])
+        del_btn = {"text": f"🗑 Удалить невалид ({invalid_count})", "data": "gemini:gskey_delete_invalid"}
+        if invalid_count:
+            del_btn["style"] = "danger"
+
+        def _tab_btn(tab_id: str, label: str) -> dict:
+            mark = "✓ " if tab_id == active_tab else ""
+            return {"text": f"{mark}{label}", "data": f"gemini:gskey_tab:{tab_id}"}
+
+        return [
+            [
+                {"text": "🔄 Скан", "data": "gemini:gskey_scan", "style": "primary"},
+                {"text": "📤 Валидные", "data": "gemini:gskey_export_valid"},
+            ],
+            [del_btn],
+            [
+                _tab_btn("overview", "📊 Обзор"),
+                _tab_btn("providers", "🌐 Провайдеры"),
+                _tab_btn("help", "❓ Команды"),
+            ],
+            [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+                {"text": "✖️ Закрыть", "data": "gemini:gskey_close"},
+            ],
+        ]
+
+    def _gskey_view(self, tab: str = "overview", notice: str = "", scan_summary: str = "") -> tuple:
+        active_tab = tab if tab in {"overview", "providers", "help"} else "overview"
+        counts = self._gskey_counts()
+        ext = counts["external"]
+        raw_btns = self._gskey_buttons(active_tab)
+        rich_on = self._rich_enabled()
+        rich_blocks = []
+
+        ic_ok = self._ui_icon("ok", "✅")
+        ic_wait = self._ui_icon("wait", "⏳")
+        ic_dead = self._ui_icon("trash", "🗑️")
+        ic_globe = self._ui_icon("globe", "🌐")
+        ic_question = self._ui_icon("question", "?")
+        ic_stats = self._ui_icon("stats", "📊")
+
+        google_summary = (
+            f"• {self._gskey_provider_icon('google')} <b>Google (Gemini):</b> не добавлены"
+            if counts["total"] == 0
+            else (
+                f"• {self._gskey_provider_icon('google')} <b>Google (Gemini):</b> <code>{counts['total']}</code> шт. · "
+                f"{ic_ok} <code>{counts['active']}</code> · "
+                f"{ic_wait} <code>{counts['limited']}</code> · "
+                f"{ic_question} <code>{counts['unknown']}</code>"
+            )
+        )
+        proxy_line = f"• {ic_globe} <b>Прокси проверки:</b> {counts['proxy']}"
+
+        if active_tab == "providers":
+            title_icon = ic_globe
+            title_plain = "Ключи по провайдерам"
+            items = [google_summary]
+            if counts["dead"] or counts["invalid_total"]:
+                items.append(f"• {ic_dead} <b>Невалид в кеше:</b> <code>{counts['invalid_total']}</code>")
+            if ext:
+                for prov, label, total, cached in ext:
+                    items.append(self._gskey_format_ext_line(prov, label, total, cached))
+            else:
+                items.append("<i>Другие провайдеры не добавлены. Импорт: <code>.gcfg</code> или <code>.ggen skey -add</code> реплаем на файл.</i>")
+            items.append(proxy_line)
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(items)]
+            if rich_on:
+                full_table, _ = self._gskey_rich_providers_table(counts, limit=None)
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    full_table,
+                ]
+                if not ext:
+                    rich_blocks.append("<p><i>Другие провайдеры не добавлены. Импорт: <code>.gcfg</code> или <code>.ggen skey -add</code> реплаем на файл.</i></p>")
+                rich_blocks.append(f"<p>{ic_globe} <b>Прокси проверки:</b> {counts['proxy']}</p>")
+            ascii_sections = [items]
+        elif active_tab == "help":
+            title_icon = self._ui_icon("info", "❓")
+            title_plain = "Команды skey"
+            cmd_pairs = [
+                ("<code>.ggen skey</code>", "полный скан всех ключей (или <code>.gcfg keys</code>)"),
+                ("<code>.ggen skey -h</code>", "открыть панель без скана"),
+                ("<code>.ggen skey check all</code>", "точечная проверка по провайдерам"),
+                ("<code>.ggen skey check openrouter</code>", "проверить один провайдер"),
+                ("<code>.ggen skey -add</code>", "импорт ключей из reply-файла"),
+                ("<code>.ggen skey export</code>", "выгрузить валидные ключи в Избранное"),
+                ("<code>.ggen skey delinvalid</code>", "удалить невалидные ключи из конфига"),
+                ("<code>.ggen proxy &lt;url|off&gt;</code>", "отдельный прокси для проверки"),
+            ]
+            cmd_lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            note_line = "<i>Панель показывает кеш последнего скана. Ключи не удаляются сами - только по кнопке или команде.</i>"
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(cmd_lines), "", note_line]
+            if rich_on:
+                cmd_rows = ['<tr><th>Команда</th><th>Действие</th></tr>'] + [
+                    f"<tr><td>{cmd}</td><td>{desc}</td></tr>" for cmd, desc in cmd_pairs
+                ]
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    f'<table bordered striped compact>{"".join(cmd_rows)}</table>',
+                    f"<blockquote>{note_line}</blockquote>",
+                ]
+            ascii_sections = [cmd_lines, [note_line]]
+        else:
+            title_icon = self._ui_icon("keys", "🔑")
+            title_plain = "Ключи API"
+            summary_lines = [google_summary]
+            if counts["dead"] or counts["invalid_total"]:
+                summary_lines.append(f"• {ic_dead} <b>Невалид в кеше:</b> <code>{counts['invalid_total']}</code>")
+            if ext:
+                if len(ext) <= 3:
+                    for prov, label, total, cached in ext:
+                        summary_lines.append(self._gskey_format_ext_line(prov, label, total, cached))
+                else:
+                    ext_keys = sum(total for _prov, _label, total, _cached in ext)
+                    summary_lines.append(
+                        f"• <b>Другие провайдеры:</b> <code>{len(ext)}</code> · "
+                        f"ключей <code>{ext_keys}</code> (подробнее во вкладке «Провайдеры»)"
+                    )
+            summary_lines.append(proxy_line)
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(summary_lines)]
+            if rich_on:
+                preview_table, hidden = self._gskey_rich_providers_table(counts, limit=4)
+                meta_rows = [
+                    f"<tr><td>{ic_globe} Прокси</td><td>{counts['proxy']}</td></tr>",
+                    f"<tr><td>{ic_dead} Невалид в кеше</td><td><code>{counts['invalid_total']}</code></td></tr>",
+                ]
+                if counts["unknown"] > 0:
+                    meta_rows.append(
+                        f"<tr><td>{ic_question} Не проверено (Google)</td><td><code>{counts['unknown']}</code></td></tr>"
+                    )
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    preview_table,
+                ]
+                if hidden > 0:
+                    rich_blocks.append(f"<p><i>И ещё {hidden} провайдеров во вкладке «Провайдеры».</i></p>")
+                rich_blocks.append(f'<table bordered compact>{"".join(meta_rows)}</table>')
+            ascii_sections = [summary_lines]
+
+        if scan_summary:
+            clean_scan = str(scan_summary).strip()
+            plain_blocks.extend(["", clean_scan])
+            if rich_on:
+                rich_blocks.append(f"<h4>{ic_stats} Результат скана</h4>")
+                rich_blocks.append(f"<blockquote>{clean_scan.replace(chr(10), '<br>')}</blockquote>")
+            ascii_sections.append(clean_scan.splitlines())
+        if notice:
+            clean_notice = str(notice).strip()
+            plain_blocks.extend(["", clean_notice])
+            if rich_on:
+                rich_blocks.append(f"<blockquote>{clean_notice.replace(chr(10), '<br>')}</blockquote>")
+            ascii_sections.append([clean_notice])
+
+        if self._is_ascii_layout():
+            body = self._ui_ascii_panel("A P I  •  K E Y S", ascii_sections)
+        else:
+            body = "\n".join(plain_blocks)
+
+        text = self._apply_ui_theme_text(body, promote_leading=True)
+        if rich_on:
+            themed_rich_blocks = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections = themed_rich_blocks + [
+                [raw_btns[0], raw_btns[1]],
+                [raw_btns[2]],
+                [raw_btns[3]],
+            ]
+            if active_tab == "overview":
+                quick_cmds = (
+                    "<details><summary>Быстрые команды</summary>\n\n"
+                    "<p><code>.ggen skey</code> · <code>.ggen skey -h</code> · "
+                    "<code>.ggen skey check all</code> · <code>.ggen skey -add</code> · "
+                    "<code>.ggen proxy ...</code></p>\n\n</details>"
+                )
+                rich_sections.append(self._apply_ui_theme_text(quick_cmds, promote_leading=False))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(raw_btns)
 
     def _collect_gskey_valid_export(self) -> tuple:
         api_key_str = self.config["api_key"]
@@ -49698,8 +52991,8 @@ class ProvidersKeyScanMixin:
         if not sections:
             return "", 0
         lines = [
-            "# Senko Gemini valid keys export",
-            "# Только active/валидные по последнему .gskey скану.",
+            "# GeminiNexus valid keys export",
+            "# Только active/валидные по последнему .ggen skey скану.",
             "",
         ]
         total = 0
@@ -49713,7 +53006,7 @@ class ProvidersKeyScanMixin:
     async def _send_gskey_valid_export(self, entity):
         text, total = self._collect_gskey_valid_export()
         if not total:
-            notice = "ℹ️ <b>В кеше нет active/валидных ключей.</b>\nЗапусти <code>.gskey</code>, потом выгружай."
+            notice = "ℹ️ <b>В кеше нет active/валидных ключей.</b>\nЗапусти <code>.ggen skey</code>, потом выгружай."
             if hasattr(entity, "answer"):
                 try:
                     return await entity.answer("Нет active/валидных ключей в кеше.", show_alert=True)
@@ -49722,27 +53015,27 @@ class ProvidersKeyScanMixin:
             return await self._ui_answer(entity, notice)
         file = io.BytesIO(text.encode("utf-8"))
         file.name = "gemini_valid_keys.txt"
-        target = getattr(entity, "chat_id", None) or "me"
-        await self.client.send_file(target, file, caption=f"📤 <b>Валидные ключи:</b> <code>{total}</code>")
+        await self.client.send_file("me", file, caption=f"📤 <b>Валидные ключи:</b> <code>{total}</code>")
         if hasattr(entity, "answer"):
             with contextlib.suppress(Exception):
-                await entity.answer(f"Выгружено валидных ключей: {total}")
+                await entity.answer(f"Валидные ключи ({total}) отправлены в Избранное.")
+        else:
+            await self._ui_answer(entity, f"📤 <b>Валидные ключи ({total}) отправлены в Избранное.</b>")
 
     def _remove_gskey_invalid_keys(self) -> int:
         doomed = set(self.gskey_invalid_keys or [])
         if not doomed:
             return 0
         removed = 0
-        cfg_names = (
-            "api_key",
-            "Openrouter_api_key",
-            "Openai_api_key",
-            "Deepseek_api_key",
-            "Huggingface_api_key",
-            "Anthropic_api_key",
-            "Chatgpt_api_key",
-            "Qwen_api_key",
+        providers = (
+            "google", "openai", "deepseek", "openrouter", "huggingface",
+            "anthropic", "qwen", "perplexity", "groq", "xai",
         )
+        cfg_names = list(dict.fromkeys(
+            cfg_name
+            for provider in providers
+            for cfg_name in self._provider_key_candidates(provider)
+        ))
         for cfg_name in cfg_names:
             current = [k.strip() for k in str(self.config.get(cfg_name, "") or "").split(",") if k.strip()]
             if not current:
@@ -49755,8 +53048,9 @@ class ProvidersKeyScanMixin:
         for key in doomed:
             self.key_model_map.pop(key, None)
             self.key_cooldowns.pop(key, None)
-            for provider in ("openai", "deepseek", "openrouter", "huggingface", "anthropic", "qwen"):
-                self.key_cooldowns.pop(f"{provider}:{key}", None)
+            for provider in providers:
+                if provider != "google":
+                    self.key_cooldowns.pop(f"{provider}:{key}", None)
         for data in (self.gskey_provider_status or {}).values():
             for state in ("active", "limited", "dead"):
                 key_name = f"{state}_keys"
@@ -49771,19 +53065,18 @@ class ProvidersKeyScanMixin:
         return removed
 
     async def _show_gskey_stats_inline(self, message):
+        text, btns = self._gskey_view("overview")
         try:
             await self._panel_form(
-                text=self._gskey_panel_text(),
+                text=text,
                 message=message,
-                reply_markup=self._gskey_control_buttons(),
+                reply_markup=btns,
             )
         except Exception:
-            await self._ui_answer(message, self._gskey_panel_text())
+            await self._ui_answer(message, str(text))
 
-    @loader.command()
-    async def gskey(self, message: Message):
-        """[-h/-add/check] - сканировать, проверить или добавить API ключи."""
-        args = utils.get_args_raw(message).strip()
+    async def gskey(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         args_lower = args.lower()
         if args_lower in {"help", "--help", "-help"}:
             return await self._show_gskey_stats_inline(message)
@@ -49793,7 +53086,7 @@ class ProvidersKeyScanMixin:
         if args.startswith("-add"):
             reply = await self._rich_file_reply(await message.get_reply_message())
             if not reply or not reply.file:
-                return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.gskey -add</code></b>")
+                return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.ggen skey -add</code></b>")
             if reply.file.size > 2 * 1024 * 1024:
                 return await self._ui_answer(message, "❗️ <b>Файл слишком большой</b>")
             try:
@@ -49857,10 +53150,18 @@ class ProvidersKeyScanMixin:
             return await self._ui_answer(message, f"🗑 <b>Удалено невалидных ключей:</b> <code>{removed}</code>")
         api_key_str = self.config["api_key"]
         self.api_keys = [k.strip() for k in api_key_str.split(",") if k.strip()] if api_key_str else []
-        if args in ["-h", "--having", "having"]:
+        if args_lower in {"-h", "--having", "having", "panel", "menu", "status"}:
             return await self._show_gskey_stats_inline(message)
+        if self._gskey_scan_in_progress():
+            return await self._ui_answer(message, "⏳ <b>Скан ключей уже выполняется, подождите.</b>")
         await self._ui_answer(message, '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>\n<i>Это может занять время.</i>')
-        report, invalid_keys = await self._scan_keys(force=True)
+        async with self._get_gskey_scan_lock():
+            try:
+                report, invalid_keys = await self._scan_keys(force=True)
+            except Exception as exc:
+                logger.warning("gskey scan failed: %s", type(exc).__name__)
+                text, btns = self._gskey_view("overview", notice=f"⚠️ <b>Ошибка скана:</b> <code>{type(exc).__name__}</code>")
+                return await self._open_fast_panel(message, text, btns)
         if invalid_keys:
             txt_keys = "\n".join(invalid_keys)
             try:
@@ -49868,7 +53169,8 @@ class ProvidersKeyScanMixin:
                 report += "\n\n⚠️ <b>Невалидные ключи отправлены в Избранное!</b>"
             except Exception:
                 report += "\n\n⚠️ <b>Найдены невалидные ключи.</b>"
-        await self._open_fast_panel(message, report, self._gskey_control_buttons())
+        text, btns = self._gskey_view("overview", scan_summary=report)
+        await self._open_fast_panel(message, text, btns)
 
     async def _scan_keys(self, force=False):
         if not GOOGLE_AVAILABLE: return "Library 'google-genai' missing", []
@@ -49989,6 +53291,34 @@ from ..base import DB_PROVIDER_MODELS_KEY, MODEL_PROFILE_CHOICES
 
 
 class ProvidersModelSettingsMixin:
+    _PROVIDER_EFFORTS_DB_KEY = "gemini_provider_efforts"
+    _ALLOWED_OPENAI_EFFORTS = frozenset({"default", "none", "minimal", "low", "medium", "high"})
+
+    def _provider_effort_overrides(self) -> dict:
+        data = self.db.get(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, {}) if getattr(self, "db", None) else {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _openai_reasoning_effort(self) -> str:
+        val = str(self._provider_effort_overrides().get("openai") or "").strip().lower()
+        if val in self._ALLOWED_OPENAI_EFFORTS:
+            return val
+        legacy = str(self.config.get("reasoning_effort") or "").strip().lower()
+        return legacy if legacy in self._ALLOWED_OPENAI_EFFORTS else "default"
+
+    def _set_provider_effort(self, provider: str, value: str | None) -> str:
+        provider = self._normalize_provider_name(provider)
+        data = self._provider_effort_overrides()
+        if value is None or str(value).strip().lower() in {"", "default", "reset", "auto"}:
+            data.pop(provider, None)
+            self.db.set(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, data)
+            return "default"
+        eff = str(value).strip().lower()
+        if eff not in self._ALLOWED_OPENAI_EFFORTS:
+            raise ValueError("effort")
+        data[provider] = eff
+        self.db.set(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, data)
+        return eff
+
     def _provider_default_model(self, provider: str = None) -> str:
         norm = self._normalize_provider_name(provider)
         if norm in self.CLI_MODEL_KEYS and norm not in {"agy", "antigravity"}:
@@ -52089,6 +55419,7 @@ from ..base import (
     _BRIDGE_PRIVATE,
     _CLI_UNTRUSTED,
     _REQUEST_EMOJI_IMAGES,
+    _THINKING_SINK,
     _scrub_secrets,
     genai,
     logger,
@@ -52353,100 +55684,122 @@ class ProvidersRequestMixin:
             if _init_runner:
                 shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
-        for ladder_idx, win_step in enumerate(ladder):
-            is_degraded = (ladder_idx > 0)
-            model_hist = self._slice_history_by_turns(raw_hist, win_step)
-            contents = self._build_google_contents(model_hist, current_turn_parts, user_tz)
+        google_thinking = []
+        _g_th_tok = _THINKING_SINK.set(google_thinking)
+        try:
+            for ladder_idx, win_step in enumerate(ladder):
+                is_degraded = (ladder_idx > 0)
+                model_hist = self._slice_history_by_turns(raw_hist, win_step)
+                if is_degraded and isinstance(shared_live_state, dict):
+                    shared_live_state.pop("input_tokens", None)
+                    shared_live_state.pop("output_tokens", None)
+                if hasattr(self, "_seed_live_context_metrics"):
+                    self._seed_live_context_metrics(
+                        shared_live_state,
+                        chat_key=str(history_key),
+                        provider="google",
+                        model_hist=model_hist,
+                        sys_instruct=sys_instruct,
+                        prompt_text=request_text_for_display,
+                        persistent_session=False,
+                    )
+                contents = self._build_google_contents(model_hist, current_turn_parts, user_tz)
 
-            if is_degraded:
-                logger.warning(f"Google API auto-sliding: retrying with window={win_step} pairs (step {ladder_idx + 1}/{len(ladder)})...")
-
-            for i in range(max_retries):
-                api_key = api_keys_to_use[i]
-                try:
-                    http_opts = self._google_http_options(proxy_config)
-                    gclient = genai.Client(api_key=api_key, http_options=http_opts)
-                    if bridge_route == "google":
-                        result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
-                            gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
-                        )
-                        tool_trace.extend(bridge_trace)
-                    else:
-                        result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
-                            gclient,
-                            target_model,
-                            contents,
-                            gen_config,
-                            stream=stream_mode,
-                            on_chunk=_stream_cb if stream_mode else None,
-                        )
-                    if self._is_safety_refusal(result_text):
-                        if ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace):
-                            logger.warning(f"Google API returned safety refusal on window {win_step}, retrying with auto-window...")
-                            last_error = RuntimeError("Google API safety refusal")
-                            break
-                    was_successful = True
-                    if tools:
-                        search_icon = self._google_tool_badge(tool_labels)
-                    break
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if tools and self._is_google_search_quota_error(err_str):
-                        tools = []
-                        gen_config = self._google_generate_config(
-                            temperature=self._temperature_for("google"),
-                            system_instruction=sys_instruct,
-                            tools=None,
-                            thinking_config=thinking_config,
-                        )
-                        search_icon = " ⚠️🌐"
-                        with contextlib.suppress(Exception):
-                            if bridge_route == "google":
-                                result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
-                                    gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
-                                )
-                                tool_trace.extend(bridge_trace)
-                            else:
-                                result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
-                                    gclient, target_model, contents, gen_config
-                                )
-                            result_text = self._sanitize_raw_action_leak(result_text)
-                            if not self._is_safety_refusal(result_text):
-                                was_successful = True
-                                break
-                        continue
-                    err_kind = gnx_provider_routing.classify_google_api_error(err_str)
-                    if err_kind == "quota":
-                        self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))
-                        if i == max_retries - 1: last_error = RuntimeError(f"All keys exhausted (429). Last: {e}")
-                        continue
-                    elif err_kind == "invalid_key":
-                        self._set_key_cooldown(api_key, 86400 * 365)
-                        if i == max_retries - 1: last_error = RuntimeError(f"All keys blocked/invalid. Last: {e}")
-                        continue
-                    elif err_kind == "transient":
-                        if i == max_retries - 1: last_error = RuntimeError(f"Google API is currently unstable. Last: {e}")
-                        continue
-                    else:
-                        last_error = e
-                        break
-
-            if was_successful and not self._is_safety_refusal(result_text):
                 if is_degraded:
-                    effective_auto_win = win_step
-                break
-            elif ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and self._is_auto_window_retryable_error(last_error))):
-                continue
-            else:
-                if not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and gnx_provider_routing.is_safety_error_text(last_error))):
-                    result_text = gnx_provider_routing.STOP_WORD_NOTICE
-                    was_successful = True
-                    last_error = None
+                    logger.warning(f"Google API auto-sliding: retrying with window={win_step} pairs (step {ladder_idx + 1}/{len(ladder)})...")
+
+                for i in range(max_retries):
+                    api_key = api_keys_to_use[i]
+                    try:
+                        http_opts = self._google_http_options(proxy_config)
+                        gclient = genai.Client(api_key=api_key, http_options=http_opts)
+                        if bridge_route == "google":
+                            result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
+                                gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
+                            )
+                            tool_trace.extend(bridge_trace)
+                        else:
+                            result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
+                                gclient,
+                                target_model,
+                                contents,
+                                gen_config,
+                                stream=stream_mode,
+                                on_chunk=_stream_cb if stream_mode else None,
+                            )
+                        if self._is_safety_refusal(result_text):
+                            if ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace):
+                                logger.warning(f"Google API returned safety refusal on window {win_step}, retrying with auto-window...")
+                                last_error = RuntimeError("Google API safety refusal")
+                                break
+                        was_successful = True
+                        if tools:
+                            search_icon = self._google_tool_badge(tool_labels)
+                        break
+                    except Exception as e:
+                        err_str = str(e).lower()
+                        if tools and self._is_google_search_quota_error(err_str):
+                            tools = []
+                            gen_config = self._google_generate_config(
+                                temperature=self._temperature_for("google"),
+                                system_instruction=sys_instruct,
+                                tools=None,
+                                thinking_config=thinking_config,
+                            )
+                            search_icon = " ⚠️🌐"
+                            with contextlib.suppress(Exception):
+                                if bridge_route == "google":
+                                    result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
+                                        gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
+                                    )
+                                    tool_trace.extend(bridge_trace)
+                                else:
+                                    result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
+                                        gclient, target_model, contents, gen_config
+                                    )
+                                result_text = self._sanitize_raw_action_leak(result_text)
+                                if not self._is_safety_refusal(result_text):
+                                    was_successful = True
+                                    break
+                            continue
+                        err_kind = gnx_provider_routing.classify_google_api_error(err_str)
+                        if err_kind == "quota":
+                            self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))
+                            if i == max_retries - 1: last_error = RuntimeError(f"All keys exhausted (429). Last: {e}")
+                            continue
+                        elif err_kind == "invalid_key":
+                            self._set_key_cooldown(api_key, 86400 * 365)
+                            if i == max_retries - 1: last_error = RuntimeError(f"All keys blocked/invalid. Last: {e}")
+                            continue
+                        elif err_kind == "transient":
+                            if i == max_retries - 1: last_error = RuntimeError(f"Google API is currently unstable. Last: {e}")
+                            continue
+                        else:
+                            last_error = e
+                            break
+
+                if was_successful and not self._is_safety_refusal(result_text):
                     if is_degraded:
                         effective_auto_win = win_step
-                break
+                    break
+                elif ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and self._is_auto_window_retryable_error(last_error))):
+                    continue
+                else:
+                    if not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and gnx_provider_routing.is_safety_error_text(last_error))):
+                        result_text = gnx_provider_routing.STOP_WORD_NOTICE
+                        was_successful = True
+                        last_error = None
+                        if is_degraded:
+                            effective_auto_win = win_step
+                    break
+        finally:
+            _THINKING_SINK.reset(_g_th_tok)
+            if google_thinking:
+                shared_live_state["thinking_steps"] = list(google_thinking)
         _elapsed = round(time.time() - _t_start, 1)
         if was_successful and not impersonation_mode:
+            if _tokens_in > 0 and hasattr(self, "_remember_chat_context_tokens"):
+                self._remember_chat_context_tokens(str(history_key), "google", int(_tokens_in) + int(_tokens_out or 0))
             self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
         try:
             if not was_successful: raise last_error or RuntimeError("Unknown generation error")
@@ -52485,6 +55838,8 @@ class ProvidersRequestMixin:
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
                 rich_attachments=shared_live_state.get("rich_attachments"),
                 bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
+                usage_meta=shared_live_state.get("usage_meta"),
+                thinking_steps=shared_live_state.get("thinking_steps"),
             )
         except Exception as e:
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
@@ -52658,6 +56013,8 @@ class ProvidersRequestMixin:
             result_text = None
             last_generation_error = None
 
+            ng_thinking = []
+            _ng_th_tok = _THINKING_SINK.set(ng_thinking)
             try:
                 for ladder_idx, win_step in enumerate(ladder):
                     is_degraded = (ladder_idx > 0)
@@ -52677,7 +56034,28 @@ class ProvidersRequestMixin:
                             shared_live_state["text"] = ""
                             shared_live_state["busy"] = False
                             shared_live_state["last_body"] = ""
+                            shared_live_state["thinking_steps"] = []
+                            shared_live_state.pop("usage_meta", None)
+                            shared_live_state.pop("input_tokens", None)
+                            shared_live_state.pop("output_tokens", None)
+                            shared_live_state.pop("_reasoning_buf", None)
+                        ng_thinking.clear()
                         tool_trace = []
+                    if hasattr(self, "_seed_live_context_metrics"):
+                        persistent_sess = bool(
+                            provider in {"agy", "antigravity"}
+                            and not skip_conv_flag
+                            and getattr(self, "_agy_conversations", {}).get(history_key)
+                        )
+                        self._seed_live_context_metrics(
+                            shared_live_state,
+                            chat_key=str(history_key),
+                            provider=provider,
+                            model_hist=model_hist,
+                            sys_instruct=sys_instruct,
+                            prompt_text=(prompt_text or request_text_for_display),
+                            persistent_session=persistent_sess,
+                        )
 
                     try:
                         openai_messages = self._convert_google_history_to_openai(model_hist, sys_instruct)
@@ -52687,15 +56065,32 @@ class ProvidersRequestMixin:
                             if bridge_route == "text":
                                 cli_sys = self._bridge_system_prompt(chat_id, "text", sys_instruct or self._per_cli_system_prompt(provider), provider=provider)
                                 accumulated_prose = []
+                                live_bridge_trace = []
+
+                                async def _cli_on_step(cur):
+                                    if _live_trace_cb:
+                                        await _live_trace_cb([*(cur or ()), *live_bridge_trace])
+
+                                async def _bridge_on_step(cur):
+                                    live_bridge_trace[:] = list(cur or ())
+                                    if _live_trace_cb:
+                                        await _live_trace_cb([*tool_trace, *live_bridge_trace])
+
+                                _cli_step_cb = _cli_on_step if _live_trace_cb else None
+                                _bridge_step_cb = _bridge_on_step if _live_trace_cb else None
 
                                 async def ask_cli(followups):
-                                    nonlocal accumulated_prose
+                                    if followups and isinstance(shared_live_state, dict):
+                                        shared_live_state["text"] = ""
+                                        shared_live_state["had_text"] = False
 
                                     async def stream_wrapper(chunk_text, el):
                                         if _stream_cb:
                                             c_str = str(chunk_text or "")
                                             await _stream_cb(c_str, el)
 
+                                    if _stream_cb is not None and hasattr(_stream_cb, "state"):
+                                        stream_wrapper.state = _stream_cb.state
                                     cb_to_pass = stream_wrapper if _stream_cb else None
 
                                     if provider == "agy":
@@ -52712,7 +56107,7 @@ class ProvidersRequestMixin:
                                             files_for_step = cli_media_files or None
                                         return await self._cli_gen(
                                             provider, step, sys_p=cli_sys, file_paths=files_for_step, model_name=target_model, chat_id=chat_id, history=model_hist,
-                                            on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
+                                            on_chunk=cb_to_pass, on_step=_cli_step_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                         )
                                     sections = [] if provider in {"claude_code", "codex"} else [cli_sys]
                                     sections.append(prompt_text)
@@ -52721,13 +56116,13 @@ class ProvidersRequestMixin:
                                         for item in followups
                                     )
                                     return await self._cli_gen(
-                                        provider, "\n\n".join(sections), sys_p=cli_sys, file_paths=(cli_media_files or None), model_name=target_model, chat_id=chat_id, history=model_hist,
-                                        on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
+                                        provider, "\n\n".join(sections), sys_p=cli_sys, file_paths=(None if followups else (cli_media_files or None)), model_name=target_model, chat_id=chat_id, history=model_hist,
+                                        on_chunk=cb_to_pass, on_step=_cli_step_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                     )
 
                                 _priv_tok = _BRIDGE_PRIVATE.set(provider in PRIVACY_CLI_PROVIDERS)
                                 try:
-                                    res_text, bridge_trace = await self._bridge_text_loop(chat_id, request_text_for_display, ask_cli, on_step=_live_trace_cb, prose_sink=accumulated_prose)
+                                    res_text, bridge_trace = await self._bridge_text_loop(chat_id, request_text_for_display, ask_cli, on_step=_bridge_step_cb, prose_sink=accumulated_prose)
                                 finally:
                                     _BRIDGE_PRIVATE.reset(_priv_tok)
                                 tool_trace.extend(bridge_trace)
@@ -52825,6 +56220,9 @@ class ProvidersRequestMixin:
                     else:
                         raise last_generation_error or RuntimeError("Generation failed after auto-sliding retries")
             finally:
+                _THINKING_SINK.reset(_ng_th_tok)
+                if ng_thinking and not shared_live_state.get("thinking_steps"):
+                    shared_live_state["thinking_steps"] = ng_thinking
                 if provider in gnx_provider_routing.CLI_PROVIDERS:
                     for mf in cli_media_files:
                         with contextlib.suppress(Exception):
@@ -52836,11 +56234,21 @@ class ProvidersRequestMixin:
             _tokens_out = int(_usage.get("output_tokens") or 0)
             if provider in {"agy", "antigravity"} and (_tokens_in == 0 and _tokens_out == 0):
                 _agy_target_cid = getattr(self, "_agy_conversations", {}).get(history_key)
-                _ext_u = self._extract_agy_tokens(_agy_target_cid)
+                _turn_data = await asyncio.to_thread(self._extract_agy_turn_data, _agy_target_cid)
+                _ext_u = _turn_data.get("usage") or {}
                 if _ext_u:
+                    _usage = _ext_u
                     _tokens_in = int(_ext_u.get("input_tokens") or 0)
                     _tokens_out = int(_ext_u.get("output_tokens") or 0)
+                if _turn_data.get("thinking_steps") and not shared_live_state.get("thinking_steps"):
+                    shared_live_state["thinking_steps"] = _turn_data["thinking_steps"]
             if not impersonation_mode:
+                if _tokens_in > 0 and hasattr(self, "_remember_chat_context_tokens"):
+                    self._remember_chat_context_tokens(
+                        str(history_key),
+                        provider,
+                        int(_usage.get("context_tokens") or _tokens_in) + int(_tokens_out or 0),
+                    )
                 self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
             result_text, _ = self._extract_and_apply_ai_notes(
                 history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
@@ -52875,6 +56283,8 @@ class ProvidersRequestMixin:
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
                 rich_attachments=shared_live_state.get("rich_attachments"),
                 bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
+                usage_meta=_usage or shared_live_state.get("usage_meta"),
+                thinking_steps=shared_live_state.get("thinking_steps"),
             )
             return ""
         except Exception as e:
@@ -52955,7 +56365,7 @@ class ProvidersRequestMixin:
             json_mode=(str(response_mime_type or "").lower() == "application/json"),
             shared_max_tokens=shared_max_tokens,
             model_profile=str(self.config.get("model_profile") or ""),
-            reasoning_effort=str(self.config.get("reasoning_effort") or "medium"),
+            reasoning_effort=self._openai_reasoning_effort(),
             stream=stream,
             on_chunk=on_chunk,
             tools=tools,
@@ -53142,6 +56552,7 @@ import re
 import tempfile
 from typing import Any, Callable, List, Optional, Tuple
 
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, communicate_or_kill
 from gnx.media import ffinput as gnx_ffinput
 
 OPENAI_COMPAT_OR_CLI_PROVIDERS = frozenset(
@@ -53378,7 +56789,7 @@ def _optimize_and_write_cli_temp_sync(
     ) as tmp_f:
         tmp_f.write(data)
         tmp_path = tmp_f.name
-    os.chmod(tmp_path, 0o644)
+    os.chmod(tmp_path, 0o600)
     return tmp_path
 
 
@@ -53401,6 +56812,7 @@ async def prepare_cli_media_and_prompt(
     )
     media_labels: List[str] = []
     cli_media_files: List[str] = []
+    seen_media_hashes = set()
 
     for part in current_turn_parts or ():
         if isinstance(part, str) or not getattr(part, "inline_data", None):
@@ -53410,6 +56822,13 @@ async def prepare_cli_media_and_prompt(
         if not data:
             media_labels.append(_media_fallback_label(mime))
             continue
+        import hashlib
+        blob_key = await asyncio.to_thread(
+            lambda m=mime.lower(), d=data: (m, hashlib.sha256(bytes(d)).hexdigest())
+        )
+        if blob_key in seen_media_hashes:
+            continue
+        seen_media_hashes.add(blob_key)
         ext = _media_extension_for_mime(mime)
         try:
             tmp_path = await asyncio.to_thread(
@@ -53423,69 +56842,76 @@ async def prepare_cli_media_and_prompt(
             first_new = len(cli_media_files)
             cli_media_files.append(tmp_path)
             if tmp_path.endswith(".mp4"):
-                with contextlib.suppress(Exception):
-                    audio_fd, audio_name = tempfile.mkstemp(
-                        suffix=".mp3", prefix="gemini_cli_audio_", dir="/tmp"
-                    )
-                    os.close(audio_fd)
-                    proc_ea = None
-                    try:
-                        only = await asyncio.to_thread(gnx_ffinput.input_args, tmp_path)
-                        if only is None:
-                            raise ValueError("not a media format")
-                        proc_ea = await asyncio.create_subprocess_exec(
-                            "ffmpeg",
-                            "-y",
-                            "-v",
-                            "error",
-                            *only,
-                            "-i",
-                            tmp_path,
-                            "-vn",
-                            "-c:a",
-                            "libmp3lame",
-                            "-q:a",
-                            "4",
-                            audio_name,
-                            stdout=asyncio.subprocess.DEVNULL,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        await asyncio.wait_for(proc_ea.communicate(), timeout=8)
-                        if (
-                            proc_ea.returncode == 0
-                            and await asyncio.to_thread(os.path.exists, audio_name)
-                            and await asyncio.to_thread(os.path.getsize, audio_name) > 1000
-                        ):
-                            await asyncio.to_thread(os.chmod, audio_name, 0o644)
-                            cli_media_files.append(audio_name)
-                    finally:
-                        if proc_ea is not None and proc_ea.returncode is None:
-                            with contextlib.suppress(Exception):
-                                proc_ea.kill()
-                                await proc_ea.wait()
-                        if audio_name not in cli_media_files:
-                            with contextlib.suppress(OSError):
-                                os.remove(audio_name)
-                frames_needed = (
-                    video_frames_only
-                    or not frames_only_over
-                    or await asyncio.to_thread(os.path.getsize, tmp_path) > frames_only_over
+                oversized = bool(
+                    frames_only_over
+                    and await asyncio.to_thread(os.path.getsize, tmp_path) > frames_only_over
                 )
+                drop_mp4 = bool(video_frames_only or oversized)
+                frames_needed = bool(drop_mp4 or not frames_only_over)
+                got_audio = False
+                got_frames = 0
+                if frames_needed:
+                    with contextlib.suppress(Exception):
+                        audio_fd, audio_name = tempfile.mkstemp(
+                            suffix=".mp3", prefix="gemini_cli_audio_", dir="/tmp"
+                        )
+                        os.close(audio_fd)
+                        try:
+                            only = await asyncio.to_thread(gnx_ffinput.input_args, tmp_path)
+                            if only is None:
+                                raise ValueError("not a media format")
+                            proc_ea = await asyncio.create_subprocess_exec(
+                                "ffmpeg",
+                                "-y",
+                                "-v",
+                                "error",
+                                *only,
+                                "-i",
+                                tmp_path,
+                                "-vn",
+                                "-c:a",
+                                "libmp3lame",
+                                "-q:a",
+                                "4",
+                                audio_name,
+                                stdout=asyncio.subprocess.DEVNULL,
+                                stderr=asyncio.subprocess.DEVNULL,
+                                **SUBPROCESS_GROUP_KWARGS,
+                            )
+                            await communicate_or_kill(proc_ea, 8)
+                            if (
+                                proc_ea.returncode == 0
+                                and await asyncio.to_thread(os.path.exists, audio_name)
+                                and await asyncio.to_thread(os.path.getsize, audio_name) > 1000
+                            ):
+                                await asyncio.to_thread(os.chmod, audio_name, 0o600)
+                                cli_media_files.append(audio_name)
+                                got_audio = True
+                        finally:
+                            if audio_name not in cli_media_files:
+                                with contextlib.suppress(OSError):
+                                    os.remove(audio_name)
                 if extract_video_keyframes_fn is not None and frames_needed:
                     with contextlib.suppress(Exception):
                         kfs = await extract_video_keyframes_fn(tmp_path, count=4)
                         if kfs:
                             cli_media_files.extend(kfs)
-                if video_frames_only:
+                            got_frames = len(kfs)
+                if drop_mp4:
                     for path in [p for p in cli_media_files[first_new:] if p == tmp_path]:
                         cli_media_files.remove(path)
                         with contextlib.suppress(Exception):
                             await asyncio.to_thread(os.remove, path)
-                    kept = len(cli_media_files) - first_new
-                    media_labels.append(
-                        f"[Видео: переданы кадры и звуковая дорожка ({kept} файл.) - режим памяти «лёгкий»]"
-                        if kept else "[Видео не передано: режим памяти «лёгкий», кадры извлечь не удалось]"
-                    )
+                    parts_desc = []
+                    if got_frames:
+                        parts_desc.append(f"кадры ({got_frames})")
+                    if got_audio:
+                        parts_desc.append("аудиодорожка")
+                    prefix = "режим памяти «лёгкий»" if video_frames_only else "видео слишком большое"
+                    if parts_desc:
+                        media_labels.append(f"[Видео ({prefix}): переданы {' и '.join(parts_desc)}]")
+                    else:
+                        media_labels.append(f"[Видео не передано ({prefix}): кадры и аудио извлечь не удалось]")
         except Exception as exc:
             if logger is not None:
                 logger.warning("Failed to save CLI media temp file: %s", exc)
@@ -53695,28 +57121,54 @@ from ..base import DB_SESSION_STATS_KEY, _USAGE_SINK, _reported, logger
 class ProvidersUsageMixin:
     @staticmethod
     def _safe_int(value) -> int:
+        if isinstance(value, bool):
+            return 0
         try:
             return int(value or 0)
         except Exception:
             return 0
 
     def _normalize_usage(self, usage: dict) -> dict:
-        usage = usage or {}
-        prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
-        completion_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+        usage = usage if isinstance(usage, dict) else {}
+        prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+        prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
+        completion_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+        completion_details = completion_details if isinstance(completion_details, dict) else {}
         input_tokens = self._safe_int(usage.get("input_tokens") or usage.get("prompt_tokens"))
         output_tokens = self._safe_int(usage.get("output_tokens") or usage.get("completion_tokens"))
         cached_tokens = self._safe_int(
             prompt_details.get("cached_tokens")
+            or usage.get("cached_tokens")
             or usage.get("cached_input_tokens")
+            or usage.get("cache_read_tokens")
+            or usage.get("cache_read_input_tokens")
             or usage.get("prompt_cache_hit_tokens")
         )
-        reasoning_tokens = self._safe_int(completion_details.get("reasoning_tokens") or usage.get("reasoning_tokens"))
+        context_tokens = self._safe_int(usage.get("context_tokens")) or input_tokens
+        if "prior_context_tokens" in usage and usage.get("prior_context_tokens") is not None:
+            prior_context_tokens = min(context_tokens, max(0, self._safe_int(usage.get("prior_context_tokens"))))
+        elif cached_tokens > 0 and cached_tokens <= input_tokens:
+            prior_context_tokens = cached_tokens
+        else:
+            prior_context_tokens = 0
+        if "fresh_input_tokens" in usage and usage.get("fresh_input_tokens") is not None:
+            fresh_input_tokens = max(0, self._safe_int(usage.get("fresh_input_tokens")))
+        else:
+            fresh_input_tokens = max(0, context_tokens - prior_context_tokens)
+        reasoning_tokens = self._safe_int(
+            completion_details.get("reasoning_tokens")
+            or usage.get("reasoning_tokens")
+            or usage.get("thinking_tokens")
+            or usage.get("reasoningOutputTokens")
+        )
         total_tokens = self._safe_int(usage.get("total_tokens")) or (input_tokens + output_tokens)
         return {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cached_tokens": cached_tokens,
+            "context_tokens": context_tokens,
+            "prior_context_tokens": prior_context_tokens,
+            "fresh_input_tokens": fresh_input_tokens,
             "reasoning_tokens": reasoning_tokens,
             "total_tokens": total_tokens,
         }
@@ -53745,37 +57197,101 @@ class ProvidersUsageMixin:
             "ts": time.time(),
         }
 
-    def _extract_agy_tokens(self, cid: str = None) -> dict:
-        try:
-            candidates = []
-            if cid:
-                if gnx_paths:
-                    candidates.append(gnx_paths.antigravity_transcript_file(str(cid)))
-                candidates.append(
-                    Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(cid) / ".system_generated" / "logs" / "transcript.jsonl"
-                )
-            t_path = None
-            for p in candidates:
-                if p.is_file():
-                    t_path = p
+    @staticmethod
+    def _cap_thinking_steps(raw_steps, *, max_steps: int, max_chars: int, max_total: int) -> list[dict]:
+        from ..base import _scrub_secrets
+        out = []
+        used = 0
+        for idx, item in enumerate(raw_steps or (), 1):
+            if len(out) >= max_steps or used >= max_total:
+                break
+            if isinstance(item, dict):
+                title = str(item.get("title") or "").strip()
+                text = str(item.get("text") or "").strip()
+                step_num = int(item.get("step") or idx)
+            else:
+                title = ""
+                text = str(item or "").strip()
+                step_num = idx
+            if not text:
+                continue
+            text = _scrub_secrets(text)
+            title = _scrub_secrets(title)[:80]
+            remaining = max_total - used
+            limit = min(max_chars, remaining)
+            if len(text) > limit:
+                if limit <= 1:
                     break
+                text = text[:limit - 1].rstrip() + "…"
+            used += len(text)
+            out.append({"step": step_num, "title": title or "анализ", "text": text})
+        return out
+
+    @classmethod
+    def _clean_thinking_steps(cls, raw_steps, *, max_steps: int = 8, max_chars: int = 600, max_total: int = 3000) -> list[dict]:
+        return cls._cap_thinking_steps(raw_steps, max_steps=max_steps, max_chars=max_chars, max_total=max_total)
+
+    @classmethod
+    def _sanitize_full_thinking_steps(cls, raw_steps, *, max_steps: int = 32, max_total: int = 60000) -> list[dict]:
+        return cls._cap_thinking_steps(raw_steps, max_steps=max_steps, max_chars=max_total, max_total=max_total)
+
+    @classmethod
+    def _thinking_was_truncated(cls, raw_steps) -> bool:
+        if not raw_steps:
+            return False
+        full_steps = cls._sanitize_full_thinking_steps(raw_steps)
+        if not full_steps:
+            return False
+        preview_steps = cls._clean_thinking_steps(raw_steps)
+        if len(full_steps) > len(preview_steps):
+            return True
+        return any(
+            len(f_item["text"]) > len(p_item["text"])
+            for f_item, p_item in zip(full_steps, preview_steps)
+        )
+
+    @staticmethod
+    def _read_jsonl_tail_lines(path: Path, max_bytes: int = 512 * 1024) -> list[str]:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            if size <= max_bytes:
+                f.seek(0)
+                data = f.read()
+                return data.decode("utf-8", errors="replace").splitlines()
+            f.seek(size - max_bytes)
+            data = f.read()
+        nl = data.find(b"\n")
+        if nl != -1:
+            data = data[nl + 1:]
+        return data.decode("utf-8", errors="replace").splitlines()
+
+    def _extract_agy_turn_data(self, cid: str = None, *, home_dir: str = None) -> dict:
+        try:
+            if not cid:
+                return {"usage": {}, "thinking_steps": [], "response_text": ""}
+            cid_s = str(cid).strip()
+            if not cid_s or "/" in cid_s or "\\" in cid_s or ".." in cid_s:
+                return {"usage": {}, "thinking_steps": [], "response_text": ""}
+            candidates = []
+            if home_dir:
+                candidates.append(
+                    Path(str(home_dir)) / ".gemini" / "antigravity-cli" / "brain" / cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+                )
+            if gnx_paths:
+                candidates.append(gnx_paths.antigravity_transcript_file(cid_s))
+            candidates.append(
+                Path.home() / ".gemini" / "antigravity-cli" / "brain" / cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            t_path = next((p for p in candidates if p.is_file()), None)
             if not t_path:
-                brain_dirs = [gnx_paths.antigravity_brain_dir()] if gnx_paths else []
-                brain_dirs.append(Path.home() / ".gemini" / "antigravity-cli" / "brain")
-                all_transcripts = []
-                for bdir in brain_dirs:
-                    if bdir.is_dir():
-                        all_transcripts.extend(bdir.glob("*/.system_generated/logs/transcript.jsonl"))
-                if all_transcripts:
-                    t_path = max(all_transcripts, key=lambda p: p.stat().st_mtime)
-            if not t_path or not t_path.is_file():
-                return {}
+                return {"usage": {}, "thinking_steps": [], "response_text": ""}
 
-            with open(t_path, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
+            lines = self._read_jsonl_tail_lines(t_path)
 
-            total_in = 0
-            total_out = 0
+            turn_steps = []
+            prev_step = None
+            saw_user_input = False
             for line in reversed(lines):
                 line = line.strip()
                 if not line:
@@ -53785,24 +57301,134 @@ class ProvidersUsageMixin:
                 except Exception:
                     continue
                 stype = step.get("type")
-                if stype == "USER_INPUT":
-                    break
-                if stype == "PLANNER_RESPONSE":
-                    sin = int(step.get("input_tokens") or 0)
-                    scache = int(step.get("cache_read_tokens") or 0)
-                    sout = int(step.get("output_tokens") or 0)
-                    total_in += (sin + scache)
-                    total_out += sout
+                if not saw_user_input:
+                    if stype == "USER_INPUT":
+                        saw_user_input = True
+                        continue
+                    if stype == "PLANNER_RESPONSE":
+                        turn_steps.append(step)
+                else:
+                    if stype == "PLANNER_RESPONSE":
+                        prev_step = step
+                        break
 
-            if total_in > 0 or total_out > 0:
-                return {
-                    "input_tokens": total_in,
+            turn_steps.reverse()
+            if not turn_steps:
+                return {"usage": {}, "thinking_steps": [], "response_text": ""}
+
+            last_step = turn_steps[-1]
+            first_step = turn_steps[0]
+            trunc = last_step.get("truncated_fields") or []
+            if not (isinstance(trunc, list) and "content" in trunc):
+                response_text = str(last_step.get("content") or "")
+            else:
+                response_text = ""
+                full_path = t_path.with_name("transcript_full.jsonl")
+                if full_path.is_file():
+                    target_idx = last_step.get("step_index")
+                    for fline in reversed(self._read_jsonl_tail_lines(full_path)):
+                        fline = fline.strip()
+                        if not fline:
+                            continue
+                        try:
+                            fstep = json.loads(fline, strict=False)
+                        except Exception:
+                            continue
+                        if fstep.get("type") == "PLANNER_RESPONSE" and fstep.get("step_index") == target_idx:
+                            response_text = str(fstep.get("content") or "")
+                            break
+            last_in = self._safe_int(last_step.get("input_tokens"))
+            last_cache = self._safe_int(last_step.get("cache_read_tokens"))
+            context_tokens = last_in + last_cache
+
+            if prev_step is not None:
+                prev_ctx = (
+                    self._safe_int(prev_step.get("input_tokens"))
+                    + self._safe_int(prev_step.get("cache_read_tokens"))
+                    + self._safe_int(prev_step.get("output_tokens"))
+                )
+            else:
+                prev_ctx = self._safe_int(first_step.get("cache_read_tokens"))
+
+            prior_context_tokens = min(context_tokens, max(0, prev_ctx))
+            fresh_input_tokens = max(0, context_tokens - prior_context_tokens)
+            total_out = sum(self._safe_int(s.get("output_tokens")) for s in turn_steps)
+            total_think = sum(self._safe_int(s.get("thinking_tokens")) for s in turn_steps)
+
+            truncated_think_indices = {
+                s.get("step_index")
+                for s in turn_steps
+                if isinstance(s.get("truncated_fields"), list) and "thinking" in s["truncated_fields"]
+            }
+            full_thinking_by_idx = {}
+            if truncated_think_indices:
+                full_path = t_path.with_name("transcript_full.jsonl")
+                if full_path.is_file():
+                    for fline in reversed(self._read_jsonl_tail_lines(full_path)):
+                        fline = fline.strip()
+                        if not fline:
+                            continue
+                        try:
+                            fstep = json.loads(fline, strict=False)
+                        except Exception:
+                            continue
+                        s_idx = fstep.get("step_index")
+                        if fstep.get("type") == "PLANNER_RESPONSE" and s_idx in truncated_think_indices:
+                            full_thinking_by_idx[s_idx] = str(fstep.get("thinking") or "").strip()
+                            if len(full_thinking_by_idx) >= len(truncated_think_indices):
+                                break
+
+            thinking_raw = []
+            for idx, step in enumerate(turn_steps, 1):
+                s_idx = step.get("step_index")
+                th_text = full_thinking_by_idx.get(s_idx) or str(step.get("thinking") or "").strip()
+                if not th_text:
+                    continue
+                t_calls = step.get("tool_calls") or []
+                t_names = []
+                if isinstance(t_calls, list):
+                    for tc in t_calls[:3]:
+                        if isinstance(tc, dict):
+                            nm = str(tc.get("name") or (tc.get("function") or {}).get("name") or "").strip()
+                            if nm in ("call_mcp_tool", "mcp_tool", "call_tool"):
+                                tc_args = tc.get("args") or tc.get("arguments") or (tc.get("function") or {}).get("arguments") or {}
+                                if isinstance(tc_args, str):
+                                    try:
+                                        tc_args = json.loads(tc_args, strict=False)
+                                    except (ValueError, TypeError):
+                                        tc_args = {}
+                                if isinstance(tc_args, dict):
+                                    real_nm = tc_args.get("ToolName") or tc_args.get("name") or tc_args.get("tool")
+                                    if real_nm:
+                                        nm = str(real_nm).strip()
+                            if nm:
+                                t_names.append(nm)
+                title = ", ".join(t_names) if t_names else ("ответ" if idx == len(turn_steps) else "анализ")
+                thinking_raw.append({"step": len(thinking_raw) + 1, "title": title, "text": th_text})
+
+            usage = {}
+            if context_tokens > 0 or total_out > 0:
+                usage = {
+                    "input_tokens": context_tokens,
                     "output_tokens": total_out,
-                    "total_tokens": total_in + total_out,
+                    "cached_tokens": last_cache,
+                    "context_tokens": context_tokens,
+                    "prior_context_tokens": prior_context_tokens,
+                    "fresh_input_tokens": fresh_input_tokens,
+                    "reasoning_tokens": total_think,
+                    "total_tokens": context_tokens + total_out,
                 }
+            return {
+                "usage": usage,
+                "thinking_steps": self._sanitize_full_thinking_steps(thinking_raw),
+                "response_text": response_text,
+            }
         except Exception as exc:
-            logger.debug("Failed to extract agy tokens: %s", exc)
-        return {}
+            logger.debug("Failed to extract agy turn data: %s", exc)
+        return {"usage": {}, "thinking_steps": [], "response_text": ""}
+
+    def _extract_agy_tokens(self, cid: str = None, *, home_dir: str = None) -> dict:
+        return self._extract_agy_turn_data(cid, home_dir=home_dir).get("usage") or {}
 
     def _get_last_provider_usage(self, provider: str, model: str) -> dict:
         data = getattr(self, "_last_provider_usage", {}) or {}
@@ -54403,6 +58029,7 @@ _ADV_TITLES = {
 _ADV_VALUES = {
     "bridge_mode": {
         "lookup": "только читать", "send": "читать и писать", "manage": "и управлять чатами", "full": "всё",
+        "eval": "только Heroku eval (без моста)",
     },
     "bridge_confirm_threshold": {
         "low": "почти всегда", "medium": "на заметные действия", "high": "только на опасные", "never": "никогда",
@@ -54433,6 +58060,7 @@ _ADV_RISKS = {
     ("bridge_mode", "send"): "Модель сможет писать от твоего имени.",
     ("bridge_mode", "manage"): "Модель сможет писать от твоего имени и управлять чатами.",
     ("bridge_mode", "full"): "Модель получит всё, что умеет мост: сообщения, чаты, контакты, твой профиль.",
+    ("bridge_mode", "eval"): "Включает песочный Heroku eval (без 100+ инструментов моста; нужен включённый bridge_eval).",
     ("bridge_eval", True): "Модель сможет выполнять Python (в отдельном процессе; изменения в Telegram - по твоей кнопке).",
     ("bridge_confirm_threshold", "never"): "Действия в Telegram будут выполняться без кнопки подтверждения.",
     ("bridge_confirm_threshold", "off"): "Действия в Telegram будут выполняться без кнопки подтверждения.",
@@ -54607,7 +58235,7 @@ class AdvancedSettingsMixin:
                 "handler": self._adv_input, "kwargs": {"name": name},
             }])
         if name == "system_instruction":
-            lines.append(f"Длинный текст удобнее командой <code>{utils.escape_html(self._hint('gprompt', html=False))}"
+            lines.append(f"Длинный текст удобнее командой <code>{utils.escape_html(self._hint('gmem prompt', html=False))}"
                          " текст</code>.")
         if name not in _ADV_NETWORK_PAGE:
             rows.append([button("🔄 По умолчанию", option.default)])
@@ -54649,6 +58277,8 @@ class AdvancedSettingsMixin:
         self.config[name] = value
         if name == "api_key":
             self._sync_google_keys_cache()
+        if name == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         if name == "sliding_window" and value:
             self._forget_agy_sessions()
         if name == "premium_emojis":
@@ -54737,12 +58367,143 @@ class AdvancedSettingsMixin:
 ''')
     _bundle['gnx.ui.callbacks'] = (False, r'''
 import re
+import uuid
 import contextlib
 from heroku import loader, utils
 from heroku.inline.types import InlineCall
 
 
 class UiCallbacksMixin:
+    def _thinking_store(
+        self,
+        thinking_steps,
+        *,
+        chat_id=None,
+        final_html: str = "",
+        final_rich: str = "",
+        markup=None,
+        pager_uid: str = "",
+        attachments=None,
+        noautolink: bool | None = None,
+    ) -> str:
+        steps = (
+            self._sanitize_full_thinking_steps(thinking_steps)
+            if hasattr(self, "_sanitize_full_thinking_steps")
+            else []
+        )
+        if not steps:
+            return ""
+        cache = self.__dict__.setdefault("_thinking_cache", {})
+        uid = uuid.uuid4().hex[:10]
+        cache[uid] = {
+            "steps": steps,
+            "chat_id": chat_id,
+            "final_html": final_html,
+            "final_rich": final_rich,
+            "markup": markup,
+            "pager_uid": pager_uid,
+            "attachments": list(attachments) if attachments else None,
+            "noautolink": noautolink,
+        }
+        while len(cache) > 40:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+        return uid
+
+    def _thinking_format_full_pages(self, steps: list[dict], *, max_page_chars: int = 3300) -> list[str]:
+        blocks = []
+        for item in steps or ():
+            s_num = item.get("step", 1)
+            s_title = utils.escape_html(str(item.get("title") or "анализ"))
+            raw_text = str(item.get("text") or "")
+            header_html = f"<b>{s_num}. {s_title}</b>"
+            esc_full = utils.escape_html(raw_text)
+            if len(header_html) + 1 + len(esc_full) <= max_page_chars:
+                blocks.append(f"{header_html}\n{esc_full}")
+                continue
+            pos = 0
+            first_part = True
+            while pos < len(raw_text):
+                prefix = f"{header_html}\n" if first_part else f"<b>{s_num}. {s_title} (продолжение)</b>\n"
+                budget = max(400, max_page_chars - len(prefix))
+                end = min(len(raw_text), pos + budget)
+                if end < len(raw_text):
+                    nl = raw_text.rfind("\n", pos + budget // 2, end)
+                    sp = raw_text.rfind(" ", pos + budget // 2, end)
+                    cut = max(nl, sp)
+                    if cut > pos:
+                        end = cut + (1 if raw_text[cut] in ("\n", " ") else 0)
+                while end > pos and len(prefix) + len(utils.escape_html(raw_text[pos:end])) > max_page_chars:
+                    end = pos + max(1, (end - pos) * 3 // 4)
+                chunk_raw = raw_text[pos:end]
+                if not chunk_raw:
+                    break
+                blocks.append(f"{prefix}{utils.escape_html(chunk_raw)}")
+                pos = end
+                first_part = False
+
+        pages = []
+        cur = []
+        cur_len = 0
+        for blk in blocks:
+            add_len = len(blk) + (2 if cur else 0)
+            if cur and cur_len + add_len > max_page_chars:
+                pages.append("\n\n".join(cur))
+                cur = [blk]
+                cur_len = len(blk)
+            else:
+                cur.append(blk)
+                cur_len += add_len
+        if cur:
+            pages.append("\n\n".join(cur))
+        return pages or [""]
+
+    async def _thinking_show_page(self, call: InlineCall, uid: str, page: int = 0, src_page: int = 0):
+        cache = getattr(self, "_thinking_cache", None) or {}
+        entry = cache.get(uid)
+        steps = (entry or {}).get("steps") or []
+        if not entry or not steps:
+            return await call.answer("Размышление устарело.", show_alert=True)
+        pages = self._thinking_format_full_pages(steps)
+        idx = max(0, min(len(pages) - 1, int(page)))
+        n = len(steps)
+        word = self._steps_word_ru(n) if hasattr(self, "_steps_word_ru") else "шагов"
+        page_note = f" · лист {idx + 1}/{len(pages)}" if len(pages) > 1 else ""
+        icon = self._ui_icon("brain", "🧠") if hasattr(self, "_ui_icon") else "🧠"
+        text = f"{icon} <b>Полное размышление · {n} {word}</b>{page_note}\n\n{pages[idx]}"
+        sfx = f":{int(src_page)}" if src_page else ""
+        nav_row = []
+        if idx > 0:
+            nav_row.append({"text": "◀️", "data": f"gemini:think:{uid}:{idx - 1}{sfx}"})
+        if len(pages) > 1:
+            nav_row.append({"text": f"{idx + 1}/{len(pages)}", "data": "gemini:noop"})
+        if idx < len(pages) - 1:
+            nav_row.append({"text": "▶️", "data": f"gemini:think:{uid}:{idx + 1}{sfx}"})
+        btns = [nav_row] if nav_row else []
+        btns.append([{"text": "⬅️ Назад к ответу", "data": f"gemini:think_back:{uid}{sfx}"}])
+        await self._panel_edit(call, text, btns)
+
+    async def _thinking_restore_final(self, call: InlineCall, uid: str, src_page: int = 0):
+        cache = getattr(self, "_thinking_cache", None) or {}
+        entry = cache.get(uid)
+        pager_uid = (entry or {}).get("pager_uid")
+        if pager_uid and pager_uid in (getattr(self, "pager_cache", None) or {}):
+            return await self._render_page(pager_uid, max(0, int(src_page or 0)), call)
+        if not entry or not (entry.get("final_html") or entry.get("final_rich")):
+            return await call.answer("Исходный ответ уже не в кэше.", show_alert=True)
+        if entry.get("final_rich") and self._rich_enabled():
+            send_kw = {}
+            if entry.get("attachments"):
+                send_kw["attachments"] = entry["attachments"]
+            if entry.get("noautolink") is not None:
+                send_kw["noautolink"] = entry["noautolink"]
+            if await self._send_rich_final(call, entry["final_rich"], **send_kw):
+                self._rich_register_unit_buttons(call, entry.get("markup"))
+                return
+        if entry.get("final_html"):
+            await call.edit(entry["final_html"], reply_markup=entry.get("markup"))
+            return
+        await call.answer("Исходный ответ уже не в кэше.", show_alert=True)
     async def _regenerate_from_button(self, call, chat_id: int, msg_id: int, attempt: int = 1, window_cap: int = None):
         pressed = self.__dict__.setdefault("_regen_pressed", set())
         mark = (chat_id, msg_id)
@@ -54837,6 +58598,17 @@ class UiCallbacksMixin:
             page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
             await self._orch_show_worker_full(call, uid, num, page)
             return
+        if action == "think":
+            uid = parts[2] if len(parts) > 2 else ""
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            src_page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            await self._thinking_show_page(call, uid, page, src_page)
+            return
+        if action == "think_back":
+            uid = parts[2] if len(parts) > 2 else ""
+            src_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            await self._thinking_restore_final(call, uid, src_page)
+            return
         if action == "subsw":
             retry_parts = await self._sub_switch_from_error(call, parts)
             if not retry_parts:
@@ -54929,21 +58701,54 @@ class UiCallbacksMixin:
         if action == "gskey_export_valid":
             await self._send_gskey_valid_export(call)
             return
+        if action == "gskey_tab":
+            tab = parts[2] if len(parts) > 2 else "overview"
+            text, btns = self._gskey_view(tab)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer()
+            return
+        if action == "ggen_open":
+            sec = parts[2] if len(parts) > 2 else "home"
+            text, btns = self._ggen_view(sec)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer()
+            return
         if action == "gskey_delete_invalid":
             removed = self._remove_gskey_invalid_keys()
-            await self._ui_edit(call, 
-                self._gskey_stats_text() + f"\n\n🗑 <b>Удалено из конфига:</b> <code>{removed}</code>",
-                reply_markup=self._gskey_control_buttons(),
+            text, btns = self._gskey_view(
+                "overview",
+                notice=f"🗑 <b>Удалено из конфига:</b> <code>{removed}</code>",
             )
+            await self._panel_edit(call, text, btns)
             with contextlib.suppress(Exception):
                 await call.answer(f"Удалено: {removed}")
             return
         if action == "gskey_scan":
-            await self._ui_edit(call, '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>', reply_markup=None)
-            report, invalid_keys = await self._scan_keys(force=True)
-            if invalid_keys:
-                report += f"\n\n⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>"
-            await self._ui_edit(call, report, reply_markup=self._gskey_control_buttons())
+            if self._gskey_scan_in_progress():
+                with contextlib.suppress(Exception):
+                    await call.answer("Скан уже идёт, подождите...", show_alert=True)
+                return
+            lock = self._get_gskey_scan_lock()
+            async with lock:
+                progress = self._apply_ui_theme_text(
+                    '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>',
+                    promote_leading=True,
+                )
+                await self._panel_edit(call, progress, reply_markup=None)
+                try:
+                    report, invalid_keys = await self._scan_keys(force=True)
+                except Exception as exc:
+                    text, btns = self._gskey_view(
+                        "overview",
+                        notice=f"⚠️ <b>Ошибка скана:</b> <code>{type(exc).__name__}</code>",
+                    )
+                    await self._panel_edit(call, text, btns)
+                    return
+                notice = f"⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>" if invalid_keys else ""
+                text, btns = self._gskey_view("overview", notice=notice, scan_summary=report)
+                await self._panel_edit(call, text, btns)
             return
         if action == "gskey_close":
             await self._close_fast_panel_call(call, "\u2716\ufe0f <b>Панель gskey закрыта.</b>")
@@ -55221,6 +59026,8 @@ class UiDispatchMixin:
         window_fixed: bool = False,
         rich_attachments: list = None,
         bot_pm_draft: bool = False,
+        usage_meta: dict | None = None,
+        thinking_steps=None,
     ):
         await self._refresh_dynamic_placeholders()
         text_to_send = self._compose_response_html(
@@ -55235,13 +59042,26 @@ class UiDispatchMixin:
             attempt=attempt,
             search_icon=search_icon,
             tool_trace=tool_trace,
+            usage_meta=usage_meta,
+            thinking_steps=thinking_steps,
         )
+        think_uid = ""
+        if (
+            thinking_steps
+            and self.config.get("thinking_preview", True)
+            and self.config.get("interactive_buttons", True)
+            and hasattr(self, "_thinking_was_truncated")
+            and self._thinking_was_truncated(thinking_steps)
+            and hasattr(self, "_thinking_store")
+        ):
+            think_uid = self._thinking_store(thinking_steps, chat_id=chat_id)
         buttons = (
             self._get_inline_buttons(
                 chat_id,
                 base_message_id,
                 orch_trace_uid=orch_trace_uid,
                 orch_contrib_count=orch_contrib_count,
+                think_uid=think_uid or None,
             )
             if self.config.get("interactive_buttons", True)
             else None
@@ -55254,6 +59074,9 @@ class UiDispatchMixin:
         if orch_trace_uid and hasattr(self, "_orch_trace_cache") and orch_trace_uid in self._orch_trace_cache:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
+        if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+            self._thinking_cache[think_uid]["final_html"] = text_to_send
+            self._thinking_cache[think_uid]["markup"] = buttons
         target = status_msg or call
         staged_attachments = []
         seen_att_ids = set()
@@ -55292,6 +59115,8 @@ class UiDispatchMixin:
                     inline_buttons=inline,
                     inline_place=place,
                     attachments=staged_attachments or None,
+                    usage_meta=usage_meta,
+                    thinking_steps=thinking_steps,
                 )
 
             refused = self.__dict__.setdefault("_rich_refused_places", set())
@@ -55326,10 +59151,16 @@ class UiDispatchMixin:
             if sent and failed:
                 refused.update(p for p in failed if p != "end")
             if sent:
+                final_registered_btns = list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons
                 if target is not None:
-                    self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
+                    self._rich_register_unit_buttons(target, final_registered_btns)
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
+                if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                    self._thinking_cache[think_uid]["final_rich"] = rich_md
+                    self._thinking_cache[think_uid]["markup"] = final_registered_btns
+                    self._thinking_cache[think_uid]["attachments"] = list(staged_attachments) if staged_attachments else None
+                    self._thinking_cache[think_uid]["noautolink"] = rich_noautolink
                 return
         if staged_attachments:
             ids_pat = "|".join(re.escape(str(a["id"])) for a in staged_attachments)
@@ -55360,6 +59191,8 @@ class UiDispatchMixin:
                     attempt=attempt,
                     search_icon=search_icon,
                     tool_trace=tool_trace,
+                    usage_meta=usage_meta,
+                    thinking_steps=thinking_steps,
                 )
                 if low_line:
                     text_to_send += f"\n\n{low_line}"
@@ -55464,6 +59297,8 @@ class UiDispatchMixin:
         if html_buttons is not None and inline_rows:
             themed_extra = self._theme_buttons(inline_rows) or inline_rows
             html_buttons.extend(list(r) for r in themed_extra if r)
+        if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}) and rendered_total <= 4000:
+            self._thinking_cache[think_uid]["markup"] = html_buttons
         if rendered_total <= 4000:
             if self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft) and target is None:
                 await self._send_bot_pm_html_fallback(text_to_send, reply_markup=html_buttons)
@@ -55475,6 +59310,29 @@ class UiDispatchMixin:
                 if staged_attachments:
                     await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
                 return
+
+        if (
+            not think_uid
+            and thinking_steps
+            and self.config.get("thinking_preview", True)
+            and self.config.get("interactive_buttons", True)
+            and hasattr(self, "_thinking_store")
+        ):
+            think_uid = self._thinking_store(thinking_steps, chat_id=chat_id)
+            if think_uid:
+                rebuilt = self._get_inline_buttons(
+                    chat_id,
+                    base_message_id,
+                    orch_trace_uid=orch_trace_uid,
+                    orch_contrib_count=orch_contrib_count,
+                    think_uid=think_uid,
+                )
+                if low_line and rebuilt is not None and low_rows:
+                    rebuilt = self._theme_buttons(low_rows) + rebuilt
+                html_buttons = [list(r) for r in rebuilt] if rebuilt is not None else None
+                if html_buttons is not None and inline_rows:
+                    themed_extra = self._theme_buttons(inline_rows) or inline_rows
+                    html_buttons.extend(list(r) for r in themed_extra if r)
 
         is_min = self._is_minimal_layout()
         mem_clean_hint = re.sub(r'<[^>]+>', '', str(mem_indicator or '')).strip()
@@ -55542,6 +59400,7 @@ class UiDispatchMixin:
                     "pin_tool": bool(pin_tool_log),
                     "orch_uid": orch_trace_uid or "",
                     "orch_count": int(orch_contrib_count or 0),
+                    "think_uid": think_uid or "",
                     "private": bool(private),
                     "window_used": window_used,
                     "window_fixed": bool(window_fixed),
@@ -55549,6 +59408,8 @@ class UiDispatchMixin:
             )
             if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                 self._orch_trace_cache[orch_trace_uid]["pager_uid"] = uid
+            if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                self._thinking_cache[think_uid]["pager_uid"] = uid
             await self._render_page(uid, 0, target)
             if staged_attachments:
                 await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
@@ -55560,6 +59421,9 @@ class UiDispatchMixin:
             if len(chunks) == 1 and tool_html and self._rendered_len(part0_text) + self._rendered_len(tool_html) + 2 <= 4000:
                 part0_text += f"\n\n{tool_html}"
             part0_text = self._clamp_rendered_html(part0_text, 4000)
+            if len(chunks) == 1 and think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                self._thinking_cache[think_uid]["final_html"] = part0_text
+                self._thinking_cache[think_uid]["markup"] = html_buttons
 
             await _safe_send_with_fallbacks(part0_text, markup=html_buttons if len(chunks) == 1 else None)
 
@@ -55572,6 +59436,9 @@ class UiDispatchMixin:
                     chunk_text += f"\n\n{tool_html}"
                 chunk_text = self._clamp_rendered_html(chunk_text, 4000)
                 btn = html_buttons if is_last else None
+                if is_last and think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                    self._thinking_cache[think_uid]["final_html"] = chunk_text
+                    self._thinking_cache[think_uid]["markup"] = html_buttons
                 try:
                     target_peer = chat_id or (getattr(status_msg, "chat_id", None) if status_msg else None)
                     if target_peer:
@@ -55712,6 +59579,7 @@ from ..base import (
     MODEL_PROFILE_CHOICES,
     PRIVACY_CLI_PROVIDERS,
     _parse_switch,
+    _scrub_secrets,
 )
 
 
@@ -55790,8 +59658,14 @@ class GcfgPanelsMixin:
                 "max_tokens": {"label": "Макс. токенов", "type": "int", "config_key": "max_tokens", "section": "gen"},
                 "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming", "section": "gen"},
                 "sys_instruction": {"label": "Системная инструкция", "type": "str", "config_key": "system_instruction", "section": "gen"},
-                "reasoning": {"label": "Глубина рассуждений", "type": "choice", "config_key": "reasoning_effort", "choices": ["none", "minimal", "low", "medium", "high"], "section": "gen"},
             })
+            if provider == "openai":
+                fields["reasoning"] = {
+                    "label": "Глубина рассуждений (только OpenAI)",
+                    "type": "peffort",
+                    "choices": ["default", "none", "minimal", "low", "medium", "high"],
+                    "section": "gen",
+                }
         if provider == "anthropic":
             fields.update({
                 "temperature": {"label": "Температура (только этот провайдер)", "type": "ptemp", "section": "gen"},
@@ -55845,7 +59719,7 @@ class GcfgPanelsMixin:
             "agent_log": {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log"},
             "cmdlog": {"label": "Команды агента", "type": "bool", "config_key": "show_agent_commands"},
             "memory": {"label": "Общая память", "type": "bool", "config_key": "global_memory"},
-            "vector": {"label": f"Векторная память ({self._hint('gthemes', html=False)})", "type": "bool", "config_key": "vector_memory"},
+            "vector": {"label": f"Векторная память ({self._hint('gmem themes', html=False)})", "type": "bool", "config_key": "vector_memory"},
             "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming"},
             "rich": {"label": "Rich-ответы", "type": "bool", "config_key": "rich_messages"},
             "botpm": {"label": f"Чат в ЛС бота (бета, без {self._hint('g', html=False)})", "type": "bool", "config_key": "bot_pm_chat"},
@@ -55945,6 +59819,8 @@ class GcfgPanelsMixin:
         if field_type == "ptemp":
             val = self._provider_temperature_overrides().get(self._normalize_provider_name(provider))
             return "" if val is None else val
+        if field_type == "peffort":
+            return self._openai_reasoning_effort()
         if field_type == "model":
             cli_key = self.CLI_MODEL_KEYS.get(provider)
             if cli_key and provider != "agy":
@@ -55974,6 +59850,8 @@ class GcfgPanelsMixin:
         if value is None or value == "":
             if field_type == "ptemp":
                 return f"<i>общая ({utils.escape_html(str(self.config.get('temperature')))})</i>"
+            if field_type == "peffort":
+                return "<i>default</i>"
             if field_type == "model":
                 return "<i>не задана</i>"
             if cfg_key.endswith("_base_url"):
@@ -56003,6 +59881,8 @@ class GcfgPanelsMixin:
                 raise ValueError("temperature")
             self._set_provider_temperature(provider, value)
             return value
+        if field_type == "peffort":
+            return self._set_provider_effort(provider, raw_value)
         if field_type == "bool":
             value = self._gcfg_parse_bool(raw_value)
         elif field_type == "float":
@@ -56054,6 +59934,8 @@ class GcfgPanelsMixin:
             self._cached_is_premium = None
         if cfg_key == "api_key":
             self._sync_google_keys_cache()
+        if cfg_key == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         return value
 
     def _gcfg_help_text(self) -> str:
@@ -56080,10 +59962,12 @@ class GcfgPanelsMixin:
                     "<i>\u0415\u0441\u043b\u0438 \u0443\u043a\u0430\u0437\u0430\u0442\u044c \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e\u043b\u0435 \u0431\u0435\u0437 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f, \u043c\u043e\u0434\u0443\u043b\u044c \u043f\u043e\u043a\u0430\u0436\u0435\u0442 \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0438 \u0434\u0430\u0441\u0442 \u043f\u0440\u0438\u043c\u0435\u0440.</i>",
                 ),
                 self._help_block(
-                    "3. \u0412\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u0435 \u0440\u0430\u0437\u0434\u0435\u043b\u044b",
-                    "<code>.gcfg profile</code> / <code>think</code> / <code>tools</code>",
-                    "<code>.gcfg model</code> / <code>perf</code>",
-                    "<code>.gcfg preview</code> / <code>log</code> / <code>cmdlog</code>",
+                    "3. Встроенные разделы",
+                    "<code>.gcfg profile</code> / <code>think</code> / <code>tools</code> / <code>model</code> / <code>perf</code>",
+                    "<code>.gcfg preview</code> / <code>log</code> / <code>cmdlog</code> / <code>window</code>",
+                    "<code>.gcfg auth</code> / <code>keys</code> / <code>proxy</code> / <code>theme</code> / <code>tgp</code>",
+                    "<code>.gcfg auto</code> / <code>mcp</code> / <code>skills</code> / <code>doctor</code> / <code>stat</code> / <code>info</code> / <code>map</code>",
+                    "<code>.ggen</code> - все расширенные команды и меню по разделам.",
                     "<code>.config Gemini telegram_bridge</code> - TG-мост: только команды владельца, рискованное - по кнопке",
                 ),
                 self._help_block(
@@ -56137,16 +60021,17 @@ class GcfgPanelsMixin:
             {"text": "🌐 Сеть", "callback": self._gcfg_net_home_cb},
         ]
         close_btn = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
+        ext_btn = {"text": "📦 Доп. команды", "callback": self._ggen_cb, "args": ("home",)}
         adv_btn = {"text": "🛠 Расширенные настройки", "callback": self._adv_home_cb}
         btns.append(section_btns)
         setup_row = self._setup_entry_row()
         btns.append(setup_row)
-        btns.append([adv_btn])
+        btns.append([ext_btn, adv_btn])
         btns.append([close_btn])
         text = self._apply_ui_theme_text(body, promote_leading=True)
         if self._rich_enabled():
             text = self._rich_panel_text(text, self._gcfg_home_rich_sections(
-                current_provider, txt_label, img_label, provider_btns, [*section_btns, adv_btn], close_btn, setup_row))
+                current_provider, txt_label, img_label, provider_btns, [*section_btns, ext_btn, adv_btn], close_btn, setup_row))
         return text, self._theme_buttons(btns)
 
     @staticmethod
@@ -56209,7 +60094,7 @@ class GcfgPanelsMixin:
             [setup_row, [close_btn]],
         ]
 
-    def _gcfg_image_home_view(self):
+    def _gcfg_image_home_view(self, back_section: str = ""):
         current = self._current_image_provider()
         lines = [
             f"{self._ui_icon('paint', '🎨')} <b>Генерация картинок</b>",
@@ -56232,7 +60117,12 @@ class GcfgPanelsMixin:
                 row = []
         if row:
             btns.append(row)
-        btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_home_cb}])
+        back_btn = (
+            {"text": "⬅️ Назад", "callback": self._ggen_cb, "args": (back_section,)}
+            if back_section
+            else {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        )
+        btns.append([back_btn])
         return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
 
     def _gcfg_eval_when_asked(self) -> str:
@@ -56357,7 +60247,7 @@ class GcfgPanelsMixin:
         lines.extend([
             "",
             "<b>Команды</b>",
-            f"<code>.gauth {provider}</code>",
+            f"<code>.gcfg auth {provider}</code>",
             f"<code>.gcfg {provider} model ...</code>",
         ])
         top_row = []
@@ -56464,7 +60354,7 @@ class GcfgPanelsMixin:
             out.append(groups["other"])
         out.append(
             "<details><summary>Команды</summary>\n\n"
-            f"<p><code>.gauth {esc(provider)}</code><br><code>.gcfg {esc(provider)} model ...</code></p>\n\n</details>"
+            f"<p><code>.gcfg auth {esc(provider)}</code><br><code>.gcfg {esc(provider)} model ...</code></p>\n\n</details>"
         )
         out.append(groups.get("nav") or [])
         return out
@@ -56488,7 +60378,7 @@ class GcfgPanelsMixin:
         lines.extend([
             "",
             "<b>Команды</b>",
-            f"<code>.gauth image {provider}</code>",
+            f"<code>.gcfg auth image {provider}</code>",
             f"<code>.gcfg image {provider} model ...</code>",
         ])
         top_row = []
@@ -56518,10 +60408,20 @@ class GcfgPanelsMixin:
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_close_cb(self, call: InlineCall):
+        unit_id = str(getattr(call, "unit_id", "") or "")
+        inline = getattr(self, "inline", None)
+        if unit_id and inline is not None:
+            unit = (getattr(inline, "_units", None) or {}).get(unit_id)
+            if unit is not None and hasattr(self, "_release_stale_unit_callbacks"):
+                self._release_stale_unit_callbacks(unit, None)
+            filters = getattr(self, "_gcfg_model_filters", None)
+            if isinstance(filters, dict):
+                for key in [k for k in filters if isinstance(k, tuple) and len(k) == 2 and k[1] == unit_id]:
+                    filters.pop(key, None)
         await call.delete()
 
-    async def _gcfg_image_home_cb(self, call: InlineCall):
-        text, btns = self._gcfg_image_home_view()
+    async def _gcfg_image_home_cb(self, call: InlineCall, back_section: str = ""):
+        text, btns = self._gcfg_image_home_view(back_section=back_section)
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_open_cb(self, call: InlineCall, provider: str):
@@ -56584,7 +60484,7 @@ class GcfgPanelsMixin:
         sec_main.extend([
             f"• Скользящее окно: <code>{'вкл' if win_on else 'выкл'}</code> (размер: <code>{win_size}</code> пар, авто: <code>{'вкл' if auto_win_on else 'выкл'}</code>)",
             f"• Заметки ИИ: <code>{'вкл' if notes_on else 'выкл'}</code> (макс: <code>{notes_max}</code>) · Подмешивать: <code>{'вкл' if inject_notes_on else 'выкл'}</code>",
-            f"• Векторная память: <code>{'вкл' if vec_on else 'выкл'}</code> (движок и модель - <code>.gthemes cfg</code>)",
+            f"• Векторная память: <code>{'вкл' if vec_on else 'выкл'}</code> (движок и модель - <code>.gmem themes cfg</code>)",
         ])
         sec_ui = [
             f"• Тема (UI): <code>{theme_mode}</code> · Шапка ({self._hint('g')}): {tpl_display}",
@@ -56813,6 +60713,12 @@ class GcfgPanelsMixin:
         fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "gen"}
         if cli_provider not in PRIVACY_CLI_PROVIDERS:
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "gen"}
+            fields["eval_standalone"] = {
+                "label": "eval без моста (все)",
+                "type": "bool",
+                "section": "gen",
+                "virtual": True,
+            }
         fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "gen"}
         if cli_provider in self.CLI_EFFORT_CHOICES:
             fields["reasoning"] = {"label": "🧠 Рассуждения", "type": "choice", "config_key": f"{cli_provider}_reasoning_effort", "choices": list(self.CLI_EFFORT_CHOICES[cli_provider]), "section": "gen"}
@@ -57039,10 +60945,16 @@ class GcfgPanelsMixin:
         else:
             lines.append(f"🔒 {iso_status}")
         if "bridge_eval" in fields:
+            works_eval = (
+                "<b>eval без моста:</b> вкл - автономный Heroku eval (полный мост отключён); "
+                + self._gcfg_eval_when_asked() + "."
+                if self._is_heroku_eval_only_mode()
+                else "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
+                + self._gcfg_eval_when_asked() + "."
+            )
             lines.append("🐍 " + self._gcfg_eval_note(
                 cli_provider,
-                "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
-                + self._gcfg_eval_when_asked() + ".",
+                works_eval,
                 "<b>eval в мосте:</b> <b>выключен</b> (переключатель ниже общий для всех провайдеров)."))
         if "bridge_script" in fields:
             lines.append("📜 " + self._gcfg_script_note(cli_provider))
@@ -57060,9 +60972,12 @@ class GcfgPanelsMixin:
             if not items:
                 continue
             for alias, meta in items:
-                value = self.config.get(meta.get("config_key", ""), "")
                 if meta.get("type") == "bool":
-                    toggles.append((alias, meta["label"], bool(value)))
+                    if alias == "eval_standalone":
+                        enabled = self._is_heroku_eval_only_mode()
+                    else:
+                        enabled = bool(self.config.get(meta.get("config_key", ""), ""))
+                    toggles.append((alias, meta["label"], enabled))
         if is_active:
             top_row = [{"text": "✓ Активен", "callback": self._gcfg_cli_open_cb, "args": (cli_provider,)}]
         else:
@@ -57222,7 +61137,7 @@ class GcfgPanelsMixin:
         else:
             notice = (
                 f"⚠️ {self._CLI_PLATFORM_NAMES[platform]} - не удалось установить или найти CLI. "
-                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('gdoctor')}</code>."
+                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('ggen doctor')}</code>."
             )
         text, btns = self._gcfg_cli_provider_view(provider)
         await self._ui_edit(call, text + f"\n\n{notice}", reply_markup=btns)
@@ -57328,6 +61243,35 @@ class GcfgPanelsMixin:
         meta = fields.get(field_alias)
         if not meta or meta.get("type") != "bool":
             return await call.answer("Toggle unavailable")
+        if field_alias == "eval_standalone":
+            if sys.platform in ("win32", "cygwin"):
+                return await call.answer(
+                    "На чистой Windows eval не работает (нужен Linux/WSL).",
+                    show_alert=True,
+                )
+            if self._is_heroku_eval_only_mode():
+                self.config["bridge_eval"] = False
+                prev = getattr(self, "_eval_standalone_prev", None)
+                if isinstance(prev, tuple) and len(prev) == 2 and prev[1] != "eval":
+                    self.config["bridge_enabled"] = bool(prev[0])
+                    self.config["bridge_mode"] = str(prev[1])
+                else:
+                    self.config["bridge_mode"] = "lookup"
+                self._eval_standalone_prev = None
+                notice = "eval без моста выключен"
+            else:
+                cur_mode = self._get_codex_tg_bridge_mode()
+                if cur_mode != "eval":
+                    self._eval_standalone_prev = (bool(self.config.get("bridge_enabled", False)), cur_mode)
+                self.config["bridge_enabled"] = False
+                self.config["bridge_mode"] = "eval"
+                self.config["bridge_eval"] = True
+                notice = "🐍 eval без моста включён (bridge_mode=eval)"
+            text, btns = self._gcfg_cli_provider_view(provider)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer(notice)
+            return
         cfg_key = meta.get("config_key")
         if not cfg_key:
             return await call.answer("No config key")
@@ -57459,6 +61403,8 @@ class GcfgPanelsMixin:
         if not cfg_key:
             raise ValueError("field")
         self.config[cfg_key] = value
+        if cfg_key == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         return value
 
     async def _gcfg_cmd_model(self, message: Message, raw_args: str = None):
@@ -57466,11 +61412,11 @@ class GcfgPanelsMixin:
         args = args_raw.lower()
         provider = self._normalize_provider_name()
         if args == '--s' or args.startswith('--s '):
-            status_msg = await self._ui_answer(message, self.strings["processing"])
+            query = args_raw[3:].strip()[:60] if args.startswith('--s ') else ""
             try:
-                await self._show_provider_model_catalog(status_msg, provider)
+                await self._show_provider_model_catalog(message, provider, query=query)
             except Exception as e:
-                await self._ui_answer(status_msg, self.strings["model_catalog_error"].format(utils.escape_html(str(e))))
+                await self._ui_answer(message, self.strings["model_catalog_error"].format(utils.escape_html(_scrub_secrets(str(e))[:200])))
             return
         args_raw = self._clean_model_name(args_raw)
         if not args_raw:
@@ -57511,11 +61457,9 @@ class GcfgPanelsMixin:
                 f"\n\n⚠️ <b>Возможно несовместимость!</b>\n"
                 f"Модель <code>{utils.escape_html(args_raw)}</code> может не поддерживаться провайдером <b>{self._provider_label(provider)}</b>.\n"
                 "Если не работает, смените провайдера командой:\n"
-                "<code>.gauth</code>"
+                "<code>.gcfg auth</code>"
             )
         await self._ui_answer(message, f"✅ Модель установлена: <code>{utils.escape_html(args_raw)}</code>\n🧭 Авто-подбор переключен в <code>manual</code>. Вернуть: <code>.gcfg profile auto</code>{warning}")
-
-    _GCFG_MODELS_PAGE = 10
 
     async def _gcfg_key_input(self, call: InlineCall, query: str = None, *args, provider: str = None, **kwargs):
         provider = self._normalize_provider_name(provider or kwargs.get("provider") or "")
@@ -57565,99 +61509,6 @@ class GcfgPanelsMixin:
         text, btns = self._gcfg_provider_view(provider)
         await self._ui_edit(call, text + "\n\n🗑 Ключи удалены.", reply_markup=btns)
 
-    def _forget_model_catalog(self, provider: str) -> None:
-        cache = getattr(self, "_model_catalog_cache", None)
-        if isinstance(cache, dict):
-            for k in [k for k in cache if str(k).split("@", 1)[0] == provider]:
-                cache.pop(k, None)
-
-    async def _gcfg_models_cb(self, call: InlineCall, provider: str, page: int = 0):
-        provider = self._normalize_provider_name(provider)
-        with contextlib.suppress(Exception):
-            await call.answer("Загружаю список моделей…")
-        try:
-            models = list(await self._get_provider_model_catalog(provider) or [])
-        except Exception as e:
-            text, btns = self._gcfg_provider_view(provider)
-            return await self._ui_edit(call, text + f"\n\n⚠️ Список моделей не загрузился: <code>{utils.escape_html(str(e)[:150])}</code>", reply_markup=btns)
-        text, btns = self._gcfg_models_view(provider, models, page)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    def _gcfg_models_view(self, provider: str, models: list, page: int = 0):
-        filt = str((getattr(self, "_gcfg_model_filters", None) or {}).get(provider, "") or "")
-        shown = [m for m in models if filt.lower() in str(m).lower()] if filt else list(models)
-        per = self._GCFG_MODELS_PAGE
-        pages = max(1, (len(shown) + per - 1) // per)
-        page = max(0, min(int(page or 0), pages - 1))
-        current = str(self._gcfg_current_value("provider", provider, "model", {"type": "model"}) or "")
-        live = bool(models) and list(models) != list(self._provider_curated_models(provider))
-        lines = [
-            f"📋 <b>Модели · {utils.escape_html(self._provider_label(provider))}</b>",
-            f"Сейчас: <code>{utils.escape_html(current)}</code>" if current else "Сейчас: <i>не задана</i>",
-            ("Список с сервера провайдера" if live else "Встроенный список (сервер не ответил или ключ не задан)")
-            + f" · всего <code>{len(models)}</code>"
-            + (f" · по «{utils.escape_html(filt)}»: <code>{len(shown)}</code>" if filt else ""),
-        ]
-        if not shown:
-            lines.append("<i>Ничего не найдено - измените поиск или введите модель вручную (✏️ Модель).</i>")
-        btns = [
-            [{
-                "text": ("✓ " if m == current else "") + (str(m) if len(str(m)) <= 48 else str(m)[:47] + "…"),
-                "callback": self._gcfg_model_pick_cb,
-                "args": (provider, str(m)),
-            }]
-            for m in shown[page * per:(page + 1) * per]
-        ]
-        if pages > 1:
-            nav = []
-            if page > 0:
-                nav.append({"text": "◀️", "callback": self._gcfg_models_page_cb, "args": (provider, page - 1)})
-            nav.append({"text": f"{page + 1}/{pages}", "callback": self._gcfg_models_page_cb, "args": (provider, page)})
-            if page < pages - 1:
-                nav.append({"text": "▶️", "callback": self._gcfg_models_page_cb, "args": (provider, page + 1)})
-            btns.append(nav)
-        tools = [{
-            "text": "🔍 Поиск",
-            "input": "Часть названия модели",
-            "handler": self._gcfg_models_search_input,
-            "kwargs": {"provider": provider},
-        }]
-        if filt:
-            tools.append({"text": "✖️ Сбросить поиск", "callback": self._gcfg_models_search_reset_cb, "args": (provider,)})
-        btns.append(tools)
-        btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_open_cb, "args": (provider,)}])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
-
-    async def _gcfg_models_page_cb(self, call: InlineCall, provider: str, page: int):
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, page)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_models_search_input(self, call: InlineCall, query: str = None, *args, provider: str = None, **kwargs):
-        provider = self._normalize_provider_name(provider or kwargs.get("provider") or "")
-        filters = getattr(self, "_gcfg_model_filters", None)
-        if filters is None:
-            filters = self._gcfg_model_filters = {}
-        filters[provider] = str(query or kwargs.get("query") or "").strip()[:60]
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, 0)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_models_search_reset_cb(self, call: InlineCall, provider: str):
-        (getattr(self, "_gcfg_model_filters", None) or {}).pop(provider, None)
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, 0)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_model_pick_cb(self, call: InlineCall, provider: str, model: str):
-        provider = self._normalize_provider_name(provider)
-        try:
-            self._set_provider_model_direct(provider, model)
-        except Exception as e:
-            return await call.answer(str(e)[:150], show_alert=True)
-        text, btns = self._gcfg_provider_view(provider)
-        await self._ui_edit(call, text + f"\n\n✅ Модель: <code>{utils.escape_html(model)}</code>", reply_markup=btns)
-
     _NET_ROUTE_LABELS = {"auto": "авто", "direct": "напрямую", "unlocker": "анлокер", "own": "свой"}
     _NET_ROUTE_TITLES = {"agy": "agy", "api": "API (Gemini, OpenRouter…)",
                          "accounts": "Аккаунты (Claude, Codex, Copilot, Anthropic, OpenAI)"}
@@ -57686,7 +61537,7 @@ class GcfgPanelsMixin:
             eff = "напрямую"
         return f"авто → {eff}"
 
-    def _gcfg_net_view(self, notice: str = "") -> tuple:
+    def _gcfg_net_view(self, notice: str = "", back_section: str = "") -> tuple:
         from gnx import net_egress as eg
         try:
             from gnx import ag_unlocker as ul, xray_link as xl
@@ -57785,7 +61636,11 @@ class GcfgPanelsMixin:
         b["guard"] = {"text": f"🛡 Защита страны: {'вкл' if guard_on else 'выкл'}", "callback": self._gcfg_net_guard_cb}
         b["check"] = {"text": "🧪 Проверить", "callback": self._gcfg_net_check_cb}
         b["xray"] = {"text": "📦 Скачать xray", "callback": self._gcfg_net_xray_cb}
-        b["back"] = {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        b["back"] = (
+            {"text": "⬅️ Назад", "callback": self._ggen_cb, "args": (back_section,)}
+            if back_section
+            else {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        )
         b["close"] = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
         rows = []
         if st.get("installed"):
@@ -57822,8 +61677,8 @@ class GcfgPanelsMixin:
             text = self._rich_panel_text(text, [s for s in sections if s != []])
         return text, self._theme_buttons(rows)
 
-    async def _gcfg_net_home_cb(self, call: InlineCall, notice: str = ""):
-        text, btns = self._gcfg_net_view(notice)
+    async def _gcfg_net_home_cb(self, call: InlineCall, notice: str = "", back_section: str = ""):
+        text, btns = self._gcfg_net_view(notice, back_section=back_section)
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_net_unit_cb(self, call: InlineCall, which: str):
@@ -58089,7 +61944,44 @@ class GorchPanelsMixin:
             {"text": f"⬅️ Назад в {self._hint('gcfg', html=False)}", "callback": self._gcfg_home_cb},
             {"text": "❌ Закрыть", "callback": self._gorch_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            esc = utils.escape_html
+            rich_status = f"✓ <b>Активен</b>" if is_primary else "Разовый (<code>.gorch</code>)"
+            meta_rows = [
+                f"<tr><td>Статус в <code>{esc(self._hint('g', html=False))}</code></td><td>{rich_status}</td></tr>",
+                f"<tr><td>Режим</td><td>{mode_meta.get('emoji', '🎭')} <b>{esc(mode_meta.get('label', mode_id))}</b></td></tr>",
+                f"<tr><td>Арбитр</td><td>{m_badge}<code>{esc(m_prov)}</code> / <code>{esc(m_mod)}</code></td></tr>",
+            ]
+            rich_blocks = [
+                f"<h3>{ic_brain} Оркестратор моделей</h3>",
+                f'<table bordered compact>{"".join(meta_rows)}</table>',
+            ]
+            detail = str(mode_meta.get("detail") or "").strip()
+            if detail:
+                rich_blocks.append(f"<p><i>{esc(detail)}</i></p>")
+            rich_blocks.append(f"<h4>{ic_team} Слоты команды ({enabled_cnt}/{len(workers)})</h4>")
+            if workers:
+                slot_tbl = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Роль</th><th>Модель</th></tr>']
+                for idx, slot in enumerate(workers, start=1):
+                    rmeta = gnx_orchestrator.get_role_meta(slot.get("role", "analyst"), slot.get("role_custom", ""))
+                    st = "✓" if slot.get("enabled", True) else "✕"
+                    r_badge = self._gorch_provider_ready_icon(slot.get("provider", ""), html=True)
+                    slot_tbl.append(
+                        f'<tr><td align="center"><code>{idx}</code></td>'
+                        f'<td align="center">{st}</td>'
+                        f'<td>{rmeta["emoji"]} <b>{esc(rmeta["label"])}</b></td>'
+                        f'<td>{r_badge}<code>{esc(slot["provider"])}/{esc(slot["model"])}</code></td></tr>'
+                    )
+                rich_blocks.append(f'<table bordered striped compact>{"".join(slot_tbl)}</table>')
+            else:
+                rich_blocks.append("<p><i>Слотов пока нет - добавьте хотя бы один или используйте пресет.</i></p>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gorch_master_view(self):
         cfg = self._get_orchestrator_config()
@@ -59685,14 +63577,14 @@ _GUIDE_PAGES = {
         "<code>.gask вопрос</code> - спросить без записи в память.",
         "<code>.gans ответ</code> - ответить, если модель сама задала вопрос и ждёт.",
         "<code>.gstop</code> - остановить то, что выполняется.",
-        "<code>.gsh</code> - карта всех команд.",
+        "<code>.gcfg map</code> - карта всех команд.",
     )),
     "model": ("🔑 Модель и ключ", (
         "Проще всего - бесплатный ключ Gemini: aistudio.google.com/apikey → Create API key.",
         "<code>.gcfg</code> - настройки: открой Gemini и вставь ключ кнопкой.",
         "Без ключа и подписки можно начать с бесплатного CLI-агента OpenCode - см. раздел «🖥 CLI-агенты».",
         "<code>.gsubs</code> - если есть подписка Antigravity, Claude или Codex.",
-        "<code>.gauth</code> - быстро сменить провайдера.",
+        "<code>.gcfg auth</code> - быстро сменить провайдера.",
         "CLI-агенты берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
     )),
     "cli": ("🖥 CLI-агенты", (
@@ -59713,7 +63605,7 @@ _GUIDE_PAGES = {
         f"<code>{_OC_TERMINAL_INSTALL}</code>",
         "",
         "После установки открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Выбрать».",
-        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gdoctor</code>.",
+        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gcfg doctor</code>.",
         "Подписки Antigravity (agy), Claude Code и Codex подключаются через <code>.gsubs</code>.",
         "На запрос нужно около 400 МБ RAM. На телефоне лучше начать с бесплатного API-ключа Gemini.",
     )),
@@ -59735,21 +63627,21 @@ _GUIDE_PAGES = {
         "<code>.gmem del</code> - убрать последний вопрос с ответом.",
         "<code>.gmem clear</code> - забыть разговор этого чата.",
         "<code>.gmem reset</code> - забыть всё во всех чатах.",
-        "<code>.gwindow on</code> - помнить только последние сообщения: дешевле и быстрее.",
-        "<code>.gnotes add текст</code> - постоянная заметка, которую модель всегда видит.",
-        "<code>.gprompt текст</code> - задать характер и правила ответов.",
+        "<code>.gmem window on</code> - помнить только последние сообщения: дешевле и быстрее.",
+        "<code>.gmem notes add текст</code> - постоянная заметка, которую модель всегда видит.",
+        "<code>.gmem prompt текст</code> - задать характер и правила ответов.",
     )),
     "tools": ("🧰 Что ещё умеет", (
-        "<code>.gimg описание</code> - нарисовать или изменить картинку.",
-        "<code>.gmusic описание</code> - музыка (ключ Gemini).",
-        "<code>.gresearch тема</code> - долгое подробное исследование (ключ Gemini).",
-        "<code>.gch 100 о чём спорили?</code> - разбор последних сообщений чата.",
+        "<code>.ggen img описание</code> - нарисовать или изменить картинку.",
+        "<code>.ggen music описание</code> - музыка (ключ Gemini).",
+        "<code>.ggen research тема</code> - долгое подробное исследование (ключ Gemini).",
+        "<code>.ggen ch 100 о чём спорили?</code> - разбор последних сообщений чата.",
         "<code>.gorch</code> - несколько моделей работают вместе.",
-        "<code>.gauto on</code> - автоответ: отвечает людям от твоего имени, включай осторожно.",
-        "<code>.gmcp</code> - свои инструменты.",
+        "<code>.gcfg auto on</code> - автоответ: отвечает людям от твоего имени, включай осторожно.",
+        "<code>.gcfg mcp</code> - свои инструменты.",
     )),
     "problems": ("🩺 Если не работает", (
-        "<code>.gdoctor</code> - проверит ключи, CLI-агентов и окружение.",
+        "<code>.gcfg doctor</code> - проверит ключи, CLI-агентов и окружение.",
         "Ошибка модели или пустой ответ - выбери другую модель в настройках.",
         "<code>.gstop all</code> - если запрос завис.",
         "<code>.gsubs</code> - если подписка не отвечает: проверь вход и лимиты.",
@@ -59950,6 +63842,8 @@ class GuideMixin:
         if step == "timezone":
             if value:
                 self.config["timezone"] = value
+                if hasattr(self, "_apply_timezone_env"):
+                    self._apply_timezone_env()
             return await self._setup_cb(call, "cli")
         await self._setup_cb(call, "done")
 
@@ -59957,9 +63851,398 @@ class GuideMixin:
         zone = str(query or "").strip()
         if zone in pytz.all_timezones_set:
             self.config["timezone"] = zone
+            if hasattr(self, "_apply_timezone_env"):
+                self._apply_timezone_env()
             return await self._setup_cb(call, "cli")
         await self._adv_show(call, self._setup_view(
             "timezone", f"⚠️ Такого пояса нет: <code>{utils.escape_html(zone[:60])}</code>. Пример: Europe/Minsk."))
+''')
+    _bundle['gnx.ui.model_picker'] = (False, r'''
+from __future__ import annotations
+
+import contextlib
+from heroku import utils
+from heroku.inline.types import InlineCall
+from gnx.providers.catalog import MODEL_THINKING_LEVELS
+from ..base import _scrub_secrets
+
+
+class ModelPickerMixin:
+    _GCFG_MODELS_PAGE = 10
+
+    def _forget_model_catalog(self, provider: str) -> None:
+        cache = getattr(self, "_model_catalog_cache", None)
+        if isinstance(cache, dict):
+            for k in [k for k in cache if str(k).split("@", 1)[0] == provider]:
+                cache.pop(k, None)
+        sources = getattr(self, "_model_catalog_sources", None)
+        if isinstance(sources, dict):
+            for k in [k for k in sources if str(k).split("@", 1)[0] == provider]:
+                sources.pop(k, None)
+        if provider == "codex":
+            self._codex_model_efforts = {}
+
+    @staticmethod
+    def _gcfg_model_filter_key(provider: str, target=None) -> tuple[str, str]:
+        return (str(provider or ""), str(getattr(target, "unit_id", "") or ""))
+
+    def _gcfg_model_filter_get(self, provider: str, target=None) -> str:
+        filters = getattr(self, "_gcfg_model_filters", None)
+        if not isinstance(filters, dict):
+            return ""
+        unit_id = str(getattr(target, "unit_id", "") or "")
+        if unit_id:
+            return str(filters.get((provider, unit_id), "") or "")
+        return str(filters.get((provider, ""), "") or filters.get(provider, "") or "")
+
+    def _gcfg_model_filter_set(self, provider: str, query: str, target=None) -> str:
+        filters = getattr(self, "_gcfg_model_filters", None)
+        if not isinstance(filters, dict):
+            filters = self._gcfg_model_filters = {}
+        key = self._gcfg_model_filter_key(provider, target)
+        clean_q = str(query or "").strip()[:60]
+        if clean_q:
+            filters.pop(key, None)
+            filters[key] = clean_q
+            while len(filters) > 64:
+                filters.pop(next(iter(filters)), None)
+        else:
+            filters.pop(key, None)
+        return clean_q
+
+    @staticmethod
+    def _gcfg_short_label(text: str, limit: int = 80) -> str:
+        s = str(text or "")
+        return s if len(s) <= limit else s[:limit - 1] + "…"
+
+    async def _gcfg_models_cb(self, call: InlineCall, provider: str, page: int = 0, standalone: bool = False):
+        provider = self._normalize_provider_name(provider)
+        with contextlib.suppress(Exception):
+            await call.answer("Загружаю список моделей…")
+        try:
+            models = list(await self._get_provider_model_catalog(provider) or [])
+        except Exception as e:
+            text, btns = self._gcfg_provider_view(provider)
+            safe_err = _scrub_secrets(str(e))[:150]
+            return await self._panel_edit(call, text + f"\n\n{self._ui_icon('warn', '⚠️')} Список моделей не загрузился: <code>{utils.escape_html(safe_err)}</code>", reply_markup=btns)
+        filt = self._gcfg_model_filter_get(provider, call)
+        text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, filt=filt)
+        await self._panel_edit(call, text, reply_markup=btns)
+
+    def _gcfg_models_rich_sections(
+        self,
+        provider: str,
+        *,
+        catalog_label: str,
+        total_count: int,
+        shown_count: int,
+        filt: str,
+        current_base: str,
+        current_eff: str,
+        think_meta: dict,
+        notice: str,
+        model_btns: list,
+        thinking_row: list,
+        footer_btns: list,
+        docs_url: str,
+    ) -> list:
+        esc = utils.escape_html
+        prov_label = self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider)
+        short_cur = self._gcfg_short_label(current_base, 80)
+        cur_model_cell = f"<code>{esc(short_cur)}</code>" if short_cur else "<i>не задана</i>"
+        if think_meta["supported"]:
+            cur_lvl = think_meta["current"] or "default"
+            think_cell = f"<code>{esc(cur_lvl)}</code> · доступно: {esc('/'.join(think_meta['supported']))}"
+        else:
+            think_cell = "<i>не поддерживается моделью</i>"
+        cat_cell = f"{esc(catalog_label)} · <code>{total_count}</code>"
+        if filt:
+            cat_cell += f" (по «{esc(self._gcfg_short_label(filt, 40))}»: <code>{shown_count}</code>)"
+        table_html = (
+            "<table>"
+            f"<tr><td>Модель</td><td>{cur_model_cell}</td></tr>"
+            f"<tr><td>Thinking</td><td>{think_cell}</td></tr>"
+            f"<tr><td>Каталог</td><td>{cat_cell}</td></tr>"
+            "</table>"
+        )
+        sections: list = [
+            f"<h3>{self._ui_icon('list', '📋')} Модели · {esc(prov_label)}</h3>",
+            table_html,
+        ]
+        if notice:
+            sections.append(f"<p>{self._gcfg_short_label(notice, 260) if '<' not in notice else notice[:320]}</p>")
+        if model_btns:
+            sections.append(model_btns)
+        else:
+            sections.append("<p><i>Ничего не найдено - измените поиск или введите модель вручную.</i></p>")
+        sections.append(f"<h4>{self._ui_icon('brain', '🧠')} Thinking</h4>")
+        sections.append([thinking_row])
+        if footer_btns:
+            sections.append(footer_btns)
+        if docs_url and str(docs_url).startswith(("https://", "http://")):
+            sections.append(f'<p>{self._ui_icon("docs", "📚")} <a href="{esc(docs_url)}">Документация моделей</a></p>')
+        return sections
+
+    def _gcfg_models_view(
+        self,
+        provider: str,
+        models: list,
+        page: int = 0,
+        *,
+        standalone: bool = False,
+        notice: str = "",
+        filt: str | None = None,
+    ):
+        provider = self._normalize_provider_name(provider)
+        filt = str(self._gcfg_model_filter_get(provider) if filt is None else filt or "")
+        grouped = self._group_provider_models(provider, models)
+        if filt:
+            q_low = filt.lower()
+            shown = [
+                entry for entry in grouped
+                if q_low in entry["base"].lower() or any(q_low in v.lower() for v in entry["variants"].values())
+            ]
+        else:
+            shown = grouped
+
+        per = self._GCFG_MODELS_PAGE
+        pages = max(1, (len(shown) + per - 1) // per)
+        page = max(0, min(int(page or 0), pages - 1))
+
+        current_eff = self._provider_picker_current_model(provider)
+        current_base, _ = self._split_model_effort_variant(provider, current_eff)
+        variants_by_base = {entry["base"]: entry["variants"] for entry in grouped}
+        current_variants = variants_by_base.get(current_base, {})
+        think_meta = self._model_thinking_meta(
+            provider,
+            current_base,
+            current_variants,
+            effective_model=current_eff,
+        )
+
+        live = self._model_catalog_is_live(provider) if hasattr(self, "_model_catalog_is_live") else False
+        catalog_label = "С сервера провайдера" if live else "Встроенный список"
+        prov_label = self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider)
+        esc = utils.escape_html
+        short_cur = self._gcfg_short_label(current_base, 80)
+
+        lines = [
+            f"{self._ui_icon('list', '📋')} <b>Модели · {esc(prov_label)}</b>",
+            f"Сейчас: <code>{esc(short_cur)}</code>" if short_cur else "Сейчас: <i>не задана</i>",
+            (
+                f"Thinking: <code>{esc(think_meta['current'] or 'default')}</code> ({esc('/'.join(think_meta['supported']))})"
+                if think_meta["supported"]
+                else "Thinking: <i>не поддерживается моделью</i>"
+            ),
+            f"{catalog_label} · всего <code>{len(grouped)}</code>"
+            + (f" · по «{esc(self._gcfg_short_label(filt, 40))}»: <code>{len(shown)}</code>" if filt else ""),
+        ]
+        if notice:
+            lines.append("")
+            lines.append(notice)
+        if not shown:
+            lines.append("<i>Ничего не найдено - измените поиск или введите модель вручную (✏️ Модель).</i>")
+        docs_url = str(self._provider_spec(provider).get("docs_url") or "")
+        if docs_url and docs_url.startswith(("https://", "http://")):
+            lines.append(f'<a href="{esc(docs_url)}">Документация моделей</a>')
+
+        model_btns = []
+        for entry in shown[page * per:(page + 1) * per]:
+            base = entry["base"]
+            is_active = base == current_base
+            short_name = self._gcfg_short_label(base, 48)
+            btn = {
+                "text": ("✓ " if is_active else "") + short_name,
+                "callback": self._gcfg_model_pick_cb,
+                "args": (provider, base, page, standalone),
+            }
+            if is_active:
+                btn["style"] = "primary"
+            model_btns.append([btn])
+
+        thinking_row = []
+        supported = think_meta["supported"]
+        cur_lvl = think_meta["current"]
+        for lvl in MODEL_THINKING_LEVELS:
+            if lvl in supported:
+                is_cur = lvl == cur_lvl
+                btn = {
+                    "text": ("✓ " if is_cur else "") + lvl,
+                    "callback": self._gcfg_model_effort_cb,
+                    "args": (provider, lvl, page, standalone, current_base),
+                }
+                if is_cur:
+                    btn["style"] = "primary"
+                thinking_row.append(btn)
+            else:
+                thinking_row.append({
+                    "text": lvl,
+                    "disabled": True,
+                    "action": "answer",
+                    "message": f"Уровень {lvl} недоступен для этой модели",
+                })
+
+        footer_btns = []
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append({"text": "◀️", "callback": self._gcfg_models_page_cb, "args": (provider, page - 1, standalone)})
+            nav.append({"text": f"{page + 1}/{pages}", "callback": self._gcfg_models_page_cb, "args": (provider, page, standalone)})
+            if page < pages - 1:
+                nav.append({"text": "▶️", "callback": self._gcfg_models_page_cb, "args": (provider, page + 1, standalone)})
+            footer_btns.append(nav)
+        tools = [{
+            "text": "🔍 Поиск",
+            "input": "Часть названия модели",
+            "handler": self._gcfg_models_search_input,
+            "kwargs": {"provider": provider, "standalone": standalone},
+        }]
+        if filt:
+            tools.append({"text": "✖️ Сбросить поиск", "callback": self._gcfg_models_search_reset_cb, "args": (provider, standalone)})
+        footer_btns.append(tools)
+        if standalone:
+            footer_btns.append([
+                {"text": "⚙️ Настройки", "callback": self._gcfg_open_cb, "args": (provider,)},
+                {"text": "❌ Закрыть", "callback": self._gcfg_close_cb},
+            ])
+        else:
+            footer_btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_open_cb, "args": (provider,)}])
+
+        btns = [*model_btns, thinking_row, *footer_btns]
+        text = "\n".join(lines)
+        if self._rich_enabled():
+            text = self._rich_panel_text(
+                text,
+                self._gcfg_models_rich_sections(
+                    provider,
+                    catalog_label=catalog_label,
+                    total_count=len(grouped),
+                    shown_count=len(shown),
+                    filt=filt,
+                    current_base=current_base,
+                    current_eff=current_eff,
+                    think_meta=think_meta,
+                    notice=notice,
+                    model_btns=model_btns,
+                    thinking_row=thinking_row,
+                    footer_btns=footer_btns,
+                    docs_url=docs_url,
+                ),
+            )
+        return text, self._theme_buttons(btns)
+
+    async def _gcfg_models_page_cb(self, call: InlineCall, provider: str, page: int, standalone: bool = False):
+        provider = self._normalize_provider_name(provider)
+        models = list(await self._get_provider_model_catalog(provider) or [])
+        filt = self._gcfg_model_filter_get(provider, call)
+        text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, filt=filt)
+        await self._panel_edit(call, text, reply_markup=btns)
+
+    async def _gcfg_models_search_input(
+        self,
+        call: InlineCall,
+        query: str = None,
+        *args,
+        provider: str = None,
+        standalone: bool = False,
+        **kwargs,
+    ):
+        provider = self._normalize_provider_name(provider or kwargs.get("provider") or "")
+        clean_q = self._gcfg_model_filter_set(provider, query or kwargs.get("query") or "", call)
+        models = list(await self._get_provider_model_catalog(provider) or [])
+        text, btns = self._gcfg_models_view(provider, models, 0, standalone=standalone, filt=clean_q)
+        await self._panel_edit(call, text, reply_markup=btns)
+
+    async def _gcfg_models_search_reset_cb(self, call: InlineCall, provider: str, standalone: bool = False):
+        provider = self._normalize_provider_name(provider)
+        self._gcfg_model_filter_set(provider, "", call)
+        models = list(await self._get_provider_model_catalog(provider) or [])
+        text, btns = self._gcfg_models_view(provider, models, 0, standalone=standalone, filt="")
+        await self._panel_edit(call, text, reply_markup=btns)
+
+    async def _gcfg_model_pick_cb(
+        self,
+        call: InlineCall,
+        provider: str,
+        model: str,
+        page: int = 0,
+        standalone: bool = False,
+    ):
+        provider = self._normalize_provider_name(provider)
+        try:
+            models = list(await self._get_provider_model_catalog(provider) or [])
+            if not models:
+                raise ValueError(self.strings["model_catalog_empty"])
+        except Exception as e:
+            return await call.answer(_scrub_secrets(str(e))[:150], show_alert=True)
+        grouped = self._group_provider_models(provider, models)
+        entry = next((e for e in grouped if e["base"] == model), None)
+        if entry is None and provider in {"agy", "antigravity"}:
+            await call.answer("Модель больше недоступна в каталоге - список обновлён.", show_alert=True)
+            filt = self._gcfg_model_filter_get(provider, call)
+            text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, filt=filt)
+            return await self._panel_edit(call, text, reply_markup=btns)
+        variants = entry["variants"] if entry is not None else {}
+        try:
+            saved_model, active_eff = self._apply_provider_model_and_thinking(
+                provider,
+                model,
+                variants=variants,
+            )
+        except Exception as e:
+            return await call.answer(_scrub_secrets(str(e))[:150], show_alert=True)
+        notice = f"{self._ui_icon('ok', '✅')} Модель: <code>{utils.escape_html(self._gcfg_short_label(saved_model, 80))}</code>"
+        if active_eff and active_eff in MODEL_THINKING_LEVELS:
+            notice += f" · Thinking: <code>{utils.escape_html(active_eff)}</code>"
+        filt = self._gcfg_model_filter_get(provider, call)
+        text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, notice=notice, filt=filt)
+        await self._panel_edit(call, text, reply_markup=btns)
+
+    async def _gcfg_model_effort_cb(
+        self,
+        call: InlineCall,
+        provider: str,
+        level: str,
+        page: int = 0,
+        standalone: bool = False,
+        expected_model: str = "",
+    ):
+        provider = self._normalize_provider_name(provider)
+        level = str(level or "").strip().lower()
+        try:
+            models = list(await self._get_provider_model_catalog(provider) or [])
+            if not models:
+                raise ValueError(self.strings["model_catalog_empty"])
+        except Exception as e:
+            return await call.answer(_scrub_secrets(str(e))[:150], show_alert=True)
+        grouped = self._group_provider_models(provider, models)
+        current_eff = self._provider_picker_current_model(provider)
+        current_base, _ = self._split_model_effort_variant(provider, current_eff)
+        filt = self._gcfg_model_filter_get(provider, call)
+        if expected_model and current_base != expected_model:
+            await call.answer("Модель уже изменена - панель обновлена.", show_alert=True)
+            text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, filt=filt)
+            return await self._panel_edit(call, text, reply_markup=btns)
+        entry = next((e for e in grouped if e["base"] == current_base), None)
+        variants = entry["variants"] if entry is not None else {}
+        if entry is None and provider in {"agy", "antigravity"}:
+            await call.answer("Текущая модель отсутствует в каталоге.", show_alert=True)
+            text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, filt=filt)
+            return await self._panel_edit(call, text, reply_markup=btns)
+        try:
+            saved_model, active_eff = self._apply_provider_model_and_thinking(
+                provider,
+                current_base,
+                variants=variants,
+                effort=level,
+            )
+        except Exception as e:
+            return await call.answer(_scrub_secrets(str(e))[:150], show_alert=True)
+        notice = f"{self._ui_icon('ok', '✅')} Thinking: <code>{utils.escape_html(active_eff)}</code>"
+        if saved_model and saved_model != current_base:
+            notice += f" · Модель: <code>{utils.escape_html(self._gcfg_short_label(saved_model, 80))}</code>"
+        text, btns = self._gcfg_models_view(provider, models, page, standalone=standalone, notice=notice, filt=filt)
+        await self._panel_edit(call, text, reply_markup=btns)
 ''')
     _bundle['gnx.ui.placeholders'] = (False, r'''
 from __future__ import annotations
@@ -60007,6 +64290,10 @@ def build_header_variables(
     attempt: int = 1,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    cached_tokens: int = 0,
+    prior_context_tokens: Optional[int] = None,
+    fresh_input_tokens: Optional[int] = None,
+    thinking_tokens: int = 0,
     tool_count: int = 0,
     memory_hint: str = "",
     divider: str = "",
@@ -60016,6 +64303,10 @@ def build_header_variables(
     in_tok = int(input_tokens or 0)
     out_tok = int(output_tokens or 0)
     tot_tok = in_tok + out_tok
+    raw_prior = prior_context_tokens if prior_context_tokens is not None else cached_tokens
+    ctx_tok = min(in_tok, max(0, int(raw_prior or 0)))
+    fresh_tok = max(0, int(fresh_input_tokens)) if fresh_input_tokens is not None else max(0, in_tok - ctx_tok)
+    think_tok = max(0, int(thinking_tokens or 0))
     elapsed_f = float(elapsed or 0.0)
     if ping_ms is not None:
         ping_val = str(round(float(ping_ms), 3))
@@ -60041,8 +64332,11 @@ def build_header_variables(
         "attempt": str(int(attempt or 1)),
         "in_tokens": str(in_tok),
         "tok_in": str(in_tok),
+        "fresh_in_tokens": str(fresh_tok),
+        "ctx_tokens": str(ctx_tok),
         "out_tokens": str(out_tok),
         "tok_out": str(out_tok),
+        "thinking_tokens": str(think_tok),
         "total_tokens": str(tot_tok),
         "tokens": str(tot_tok),
         "tools": str(int(tool_count or 0)),
@@ -60394,7 +64688,7 @@ class UiResponseMixin:
     def _tool_trace_count(self, tool_trace) -> int:
         return sum(
             1 for item in (tool_trace or [])
-            if isinstance(item, dict) and item.get("cycle") != "cli"
+            if isinstance(item, dict) and item.get("cycle") not in {"cli", "attachment"}
         )
 
     def _response_title_html(
@@ -60409,11 +64703,21 @@ class UiResponseMixin:
         tool_count: int = 0,
         memory_hint: str = "",
         is_live: bool = False,
+        usage_meta: dict | None = None,
     ) -> str:
         input_tokens = int(input_tokens or 0)
         output_tokens = int(output_tokens or 0)
         attempt = int(attempt or 1)
         tool_count = int(tool_count or 0)
+        u_meta = usage_meta if isinstance(usage_meta, dict) else {}
+        if "prior_context_tokens" in u_meta and u_meta.get("prior_context_tokens") is not None:
+            raw_prior = u_meta.get("prior_context_tokens")
+        else:
+            raw_prior = u_meta.get("cached_tokens")
+        prior_ctx = min(input_tokens, max(0, int(raw_prior or 0)))
+        fresh_in = max(0, input_tokens - prior_ctx)
+        think_tok = max(0, int(u_meta.get("reasoning_tokens") or u_meta.get("thinking_tokens") or 0))
+        is_est = bool(is_live and u_meta.get("estimated"))
 
         style = self._provider_response_style(provider)
         provider_raw = str(provider or "google").strip()
@@ -60454,6 +64758,10 @@ class UiResponseMixin:
                 attempt=attempt,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                cached_tokens=prior_ctx,
+                prior_context_tokens=prior_ctx,
+                fresh_input_tokens=fresh_in,
+                thinking_tokens=think_tok,
                 tool_count=tool_count,
                 memory_hint=str(memory_hint or ""),
                 divider="",
@@ -60511,6 +64819,11 @@ class UiResponseMixin:
             if self.config.get("show_tokens", True) and (input_tokens or output_tokens):
                 tot = input_tokens + output_tokens
                 tok_s = f"{tot / 1000.0:.1f}k tok" if tot >= 1000 else f"{tot} tok"
+                if is_est:
+                    tok_s = f"~{tok_s}"
+                if prior_ctx > 0:
+                    ctx_s = f"{prior_ctx / 1000.0:.1f}k" if prior_ctx >= 1000 else str(prior_ctx)
+                    tok_s += f" (ctx {ctx_s})"
                 m_bits.append(tok_s)
             if attempt > 1:
                 m_bits.append(f"#{attempt}")
@@ -60535,28 +64848,33 @@ class UiResponseMixin:
         has_metrics = bool(self.config.get("show_tokens", True) and (input_tokens or output_tokens or tool_count))
         if has_metrics:
             total_tokens = input_tokens + output_tokens
+            if is_est:
+                in_label = f"~{fresh_in} (+{prior_ctx} ctx)" if prior_ctx > 0 else f"~{input_tokens}"
+            else:
+                in_label = f"{fresh_in} (+{prior_ctx} ctx)" if prior_ctx > 0 else f"{input_tokens}"
+            out_label = f"{output_tokens} ({think_tok} think)" if think_tok > 0 else f"{output_tokens}"
             div_block = f"\n{divider_rendered}\n" if divider_rendered else "\n"
             if is_premium:
                 title += (
                     div_block
-                    + f'<tg-emoji emoji-id="5283232570660634549">🪙</tg-emoji> <b>in</b> {input_tokens} | '
-                    + f"<b>out</b> {output_tokens} | "
+                    + f'<tg-emoji emoji-id="5283232570660634549">🪙</tg-emoji> <b>in</b> {in_label} | '
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
             elif theme_mode == "ascii":
                 title += (
                     div_block
-                    + f"▸ <b>in</b> {input_tokens} | "
-                    + f"<b>out</b> {output_tokens} | "
+                    + f"▸ <b>in</b> {in_label} | "
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
             else:
                 title += (
                     div_block
-                    + f"🪙 <b>in</b> {input_tokens} | "
-                    + f"<b>out</b> {output_tokens} | "
+                    + f"🪙 <b>in</b> {in_label} | "
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
@@ -60572,18 +64890,22 @@ class UiResponseMixin:
         if theme_mode == "minimal":
             ok_icon = "✓"
             warn_icon = "!"
+            err_icon = "✕"
             loading_icon = "~"
         elif is_premium:
             ok_icon = '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>'
             warn_icon = '<tg-emoji emoji-id="5350477112677515642">⚠️</tg-emoji>'
+            err_icon = '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>'
             loading_icon = '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji>'
         elif theme_mode == "ascii":
             ok_icon = "✓"
             warn_icon = "!"
+            err_icon = "✕"
             loading_icon = "~"
         else:
             ok_icon = "✅"
             warn_icon = "⚠️"
+            err_icon = "❌"
             loading_icon = "⏳"
 
         lines = []
@@ -60600,7 +64922,9 @@ class UiResponseMixin:
                 marker = loading_icon
             elif status in {"success", "ok"}:
                 marker = ok_icon
-            elif status in {"error", "unknown", "timeout", "api_error", "dedup_skip"}:
+            elif status in {"error", "failed", "denied"}:
+                marker = err_icon
+            elif status in {"unknown", "timeout", "api_error", "dedup_skip"}:
                 marker = warn_icon
             else:
                 marker = "•"
@@ -60617,7 +64941,7 @@ class UiResponseMixin:
             line = f"{marker}{cycle_str} <code>{action_code}</code>"
             if preview:
                 preview_clean = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(str(preview))).strip()
-                preview_text = utils.escape_html(_scrub_secrets(preview_clean)[:180])
+                preview_text = self._wrap_trace_filenames(utils.escape_html(_scrub_secrets(preview_clean)[:180]))
                 if preview_text:
                     line += f" - {preview_text}"
             lines.append(line)
@@ -60708,6 +65032,175 @@ class UiResponseMixin:
             return
         await self.client.send_file(target_entity, file_buf, caption=caption, reply_to=reply_to)
 
+    @staticmethod
+    def _steps_word_ru(count: int) -> str:
+        mod100 = count % 100
+        mod10 = count % 10
+        if 11 <= mod100 <= 14:
+            return "шагов"
+        if mod10 == 1:
+            return "шаг"
+        if 2 <= mod10 <= 4:
+            return "шага"
+        return "шагов"
+
+    _TRACE_FILENAME_RE = re.compile(
+        r"(?<![A-Za-z0-9_@/:.-])([A-Za-z0-9_-]{1,64}\.(?:py|sh|md|rs|go|js|ts|io|ai|pl|so|to|cc|json|yaml|yml|toml|sql|css))(?![A-Za-z0-9_.-])"
+    )
+
+    @classmethod
+    def _wrap_trace_filenames(cls, escaped_text: str) -> str:
+        return cls._TRACE_FILENAME_RE.sub(r"<code>\1</code>", escaped_text) if escaped_text else ""
+
+    def _visible_agent_steps(self, tool_trace, provider: str = "") -> list[dict]:
+        if not self.config.get("show_agent_log", True) or not tool_trace:
+            return []
+        prov_low = str(provider or "").strip().lower()
+        out = []
+        for item in tool_trace:
+            if not isinstance(item, dict):
+                continue
+            cycle = str(item.get("cycle") or "").strip().lower()
+            action = str(item.get("action") or "").strip().lower()
+            if cycle == "cli" and (action == prov_low or action == "premium-emoji"):
+                continue
+            out.append(item)
+        return out
+
+    def _format_live_steps_window(
+        self,
+        tool_trace,
+        thinking_steps,
+        *,
+        rich: bool = False,
+        provider: str = "",
+    ) -> str:
+        show_think = bool(self.config.get("thinking_preview", True))
+        visible_tools = self._visible_agent_steps(tool_trace, provider)
+        latest_item = None
+        think_count = 0
+        if show_think and thinking_steps:
+            for idx, item in enumerate(thinking_steps, 1):
+                if isinstance(item, dict):
+                    txt = str(item.get("text") or "").strip()
+                    s_num = item.get("step") or idx
+                else:
+                    txt = str(item or "").strip()
+                    s_num = idx
+                if txt:
+                    think_count += 1
+                    latest_item = (s_num, txt)
+        if not visible_tools and not latest_item:
+            return ""
+        theme_mode = self._ui_theme_mode()
+        is_premium = self._user_is_premium()
+        if theme_mode in ("minimal", "ascii"):
+            hdr_ic, run_ic, ok_ic, warn_ic, err_ic, brain_ic = "▸", "~", "✓", "!", "✕", "◆"
+        elif rich and hasattr(self, "_rich_icon"):
+            hdr_ic = self._rich_icon("4904936030232117798", "⚙️")
+            run_ic = self._rich_icon("5332688668102525212", "⌛")
+            ok_ic = self._rich_icon("5123248930124989216", "✅")
+            warn_ic = self._rich_icon("5350477112677515642", "⚠️")
+            err_ic = self._rich_icon("5287611315588707430", "❌")
+            brain_ic = self._rich_icon("5116599934203724812", "🧠")
+        elif is_premium:
+            hdr_ic = "⚙️"
+            run_ic = '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji>'
+            ok_ic = '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>'
+            warn_ic = '<tg-emoji emoji-id="5350477112677515642">⚠️</tg-emoji>'
+            err_ic = '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>'
+            brain_ic = '<tg-emoji emoji-id="5116599934203724812">🧠</tg-emoji>'
+        else:
+            hdr_ic, run_ic, ok_ic, warn_ic, err_ic, brain_ic = "⚙️", "⏳", "✅", "⚠️", "❌", "🧠"
+
+        def _status_icon(item: dict) -> str:
+            status = str(item.get("status") or "").lower()
+            if status in {"running", "executing", "thinking", "pending", "in_progress"}:
+                return run_ic
+            if status in {"error", "failed", "denied", "timeout"}:
+                return err_ic
+            if status in {"warning", "warn", "skipped"}:
+                return warn_ic
+            return ok_ic
+
+        def _fmt_tool(item: dict) -> tuple[str, str]:
+            action_raw = _scrub_secrets(" ".join(str(item.get("action") or "tool").split()))[:48]
+            action = utils.escape_html(action_raw)
+            preview_raw = _scrub_secrets(" ".join(str(item.get("preview") or "").split()))
+            if len(preview_raw) > 96:
+                preview_raw = preview_raw[:93].rstrip() + "…"
+            preview_html = self._wrap_trace_filenames(utils.escape_html(preview_raw))
+            cell = f"<code>{action}</code> · {preview_html}" if preview_html else f"<code>{action}</code>"
+            return _status_icon(item), cell
+
+        running_now = any(
+            str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending", "in_progress"}
+            for x in visible_tools
+        )
+        n_tools = len(visible_tools)
+        recent_tools = visible_tools[-5:]
+        if running_now:
+            status_line = f"{hdr_ic} <b>Выполняю</b> · {n_tools} {self._steps_word_ru(n_tools)}"
+        elif n_tools:
+            status_line = f"{hdr_ic} <b>Шаги</b> · {n_tools}"
+        else:
+            status_line = f"{brain_ic} <b>Думаю…</b>"
+
+        latest_thought = ""
+        if latest_item is not None:
+            s_num, raw_th = latest_item
+            clean_th = _scrub_secrets(" ".join(raw_th.split()))
+            if len(clean_th) > 220:
+                clean_th = clean_th[:217].rstrip() + "…"
+            esc_th = utils.escape_html(clean_th)
+            latest_thought = f"Шаг {s_num}: {esc_th}" if think_count > 1 else esc_th
+
+        if rich:
+            blocks = [f"<p>{status_line}</p>"]
+            if latest_thought:
+                blocks.append(f"<blockquote>{brain_ic} <i>{latest_thought}</i></blockquote>")
+            if recent_tools:
+                table_rows = [f"<tr><td>{ic}</td><td>{cell}</td></tr>" for ic, cell in (_fmt_tool(x) for x in recent_tools)]
+                blocks.append(f"<table>{''.join(table_rows)}</table>")
+            return "\n\n".join(blocks)
+
+        lines = [status_line]
+        if latest_thought:
+            lines.append(f"{brain_ic} <i>{latest_thought}</i>")
+        for ic, cell in (_fmt_tool(x) for x in recent_tools):
+            lines.append(f"{ic} {cell}")
+        return f"<blockquote>{chr(10).join(lines)}</blockquote>"
+
+    def _format_thinking_window_html(self, thinking_steps, live: bool = False) -> str:
+        if not thinking_steps or not self.config.get("thinking_preview", True):
+            return ""
+        cleaned = (
+            self._clean_thinking_steps(thinking_steps)
+            if hasattr(self, "_clean_thinking_steps")
+            else []
+        )
+        if not cleaned:
+            return ""
+        theme_mode = self._ui_theme_mode()
+        is_premium = self._user_is_premium()
+        if theme_mode in ("minimal", "ascii"):
+            icon = "~" if live else "◆"
+        elif is_premium:
+            icon = '<tg-emoji emoji-id="5116599934203724812">🧠</tg-emoji>'
+        else:
+            icon = "🧠"
+        n = len(cleaned)
+        header = f"{icon} <b>Размышление · {n} {self._steps_word_ru(n)}</b>"
+        lines = [header]
+        for item in cleaned:
+            s_num = item["step"]
+            s_title = utils.escape_html(_scrub_secrets(str(item.get("title") or "анализ")))
+            s_text = utils.escape_html(_scrub_secrets(str(item.get("text") or "")))
+            lines.append(f"<b>{s_num}. {s_title}</b>\n{s_text}")
+        if not live and hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps):
+            lines.append("<i>…обрезано (полный текст - по кнопке ниже)</i>")
+        return '<blockquote expandable="true">' + "\n".join(lines) + "</blockquote>"
+
     def _compose_response_html(
         self,
         *,
@@ -60724,6 +65217,8 @@ class UiResponseMixin:
         tool_trace=None,
         live: bool = False,
         streaming: bool = False,
+        usage_meta: dict | None = None,
+        thinking_steps=None,
     ) -> str:
         is_live_or_streaming = live or streaming or ("⌛" in (search_icon or ""))
         title_html = self._response_title_html(
@@ -60736,12 +65231,28 @@ class UiResponseMixin:
             tool_count=self._tool_trace_count(tool_trace),
             memory_hint=re.sub(r'<[^>]+>', '', str(mem_indicator or '')).strip(),
             is_live=is_live_or_streaming,
+            usage_meta=usage_meta,
         )
 
         theme_mode = self._ui_theme_mode()
         is_premium = self._user_is_premium()
-        result_text = self._sanitize_raw_action_leak(result_text)
+        result_text = _scrub_secrets(self._sanitize_raw_action_leak(result_text))
         response_html = self._markdown_to_html(result_text)
+        raw_res_stripped = str(result_text or "").strip()
+        is_waiting_body = (not raw_res_stripped) or raw_res_stripped in {
+            "<i>думаю...</i>",
+            "<i>агент выполняет действия...</i>",
+        }
+        live_steps_html = (
+            self._format_live_steps_window(tool_trace, thinking_steps, rich=False, provider=provider)
+            if (is_live_or_streaming and is_waiting_body)
+            else ""
+        )
+        thinking_html = (
+            ""
+            if is_live_or_streaming
+            else self._format_thinking_window_html(thinking_steps, live=False)
+        )
 
         if theme_mode == "minimal" and not str(self.config.get("response_header_template") or "").strip():
             question_html = f"<blockquote expandable='true'>{self._prompt_quote_html(str(request_text or '')[:1800])}</blockquote>"
@@ -60750,7 +65261,7 @@ class UiResponseMixin:
                 use_quotes=True,
                 expandable=not is_live_or_streaming,
             )
-            tool_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
+            tool_html = "" if is_live_or_streaming else self._format_tool_trace_html(tool_trace, live=False, provider=provider)
             parts = [
                 title_html,
                 "",
@@ -60758,8 +65269,13 @@ class UiResponseMixin:
                 question_html,
                 "",
                 self._response_label_html(provider, search_icon=search_icon),
-                formatted_body,
             ]
+            if live_steps_html:
+                parts.append(live_steps_html)
+            else:
+                parts.append(formatted_body)
+            if thinking_html:
+                parts.extend(["", thinking_html])
             if tool_html:
                 parts.extend(["", tool_html])
             text = "\n".join(part for part in parts if part is not None)
@@ -60785,7 +65301,7 @@ class UiResponseMixin:
             expandable=not is_live_or_streaming,
         )
             
-        tool_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
+        tool_html = "" if is_live_or_streaming else self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         parts = [
             title_html,
             mem_indicator,
@@ -60794,8 +65310,13 @@ class UiResponseMixin:
             question_html,
             "",
             self._response_label_html(provider, search_icon=search_icon),
-            formatted_body,
         ]
+        if live_steps_html:
+            parts.append(live_steps_html)
+        else:
+            parts.append(formatted_body)
+        if thinking_html:
+            parts.extend(["", thinking_html])
         if tool_html:
             parts.extend(["", tool_html])
         text = "\n".join(part for part in parts if part is not None)
@@ -60814,7 +65335,7 @@ from gnx.ui import (
     rich_media_upload as gnx_rich_media_upload,
     theme_engine as gnx_theme_engine,
 )
-from ..base import logger
+from ..base import _scrub_secrets, logger
 
 
 class UiRichMixin:
@@ -60962,12 +65483,24 @@ class UiRichMixin:
         rows = [list(row) for row in (rows or []) if row]
         if not rows:
             return ""
-        with contextlib.suppress(Exception):
-            self.inline.generate_markup(rows)
+        active_rows = [
+            r_act
+            for r_act in ([b for b in r if isinstance(b, dict) and not b.get("disabled")] for r in rows)
+            if r_act
+        ]
+        if active_rows:
+            with contextlib.suppress(Exception):
+                self.inline.generate_markup(active_rows)
         with contextlib.suppress(Exception):
             rows = [list(r) for r in (self._theme_buttons(rows) or rows)]
-        with contextlib.suppress(Exception):
-            self.inline.generate_markup(rows)
+        active_themed = [
+            r_act
+            for r_act in ([b for b in r if isinstance(b, dict) and not b.get("disabled")] for r in rows)
+            if r_act
+        ]
+        if active_themed:
+            with contextlib.suppress(Exception):
+                self.inline.generate_markup(active_themed)
         emoji_chars = {}
         with contextlib.suppress(Exception):
             try:
@@ -61006,7 +65539,7 @@ class UiRichMixin:
                     attrs = f'type="copy_text" text="{_attr(str(btn["copy"]))}"'
                 else:
                     continue
-                style = str(btn.get("style") or "")
+                style = "" if btn.get("disabled") else str(btn.get("style") or "")
                 if style in {"primary", "danger", "success"} or (style == "link" and 'type="callback_data"' in attrs):
                     attrs += f' style="{style}"'
                 cells.append(f"<tg-button {attrs}>{label}</tg-button>")
@@ -61188,15 +65721,39 @@ class UiRichMixin:
             text = cls._MODEL_HTML_MEDIA_TAG_RE.sub(html_repl, text)
         return text
 
-    @staticmethod
-    def _rich_close_live_blocks(body: str) -> str:
-        if body.count("```") % 2:
-            body += "\n```"
-        opened = len(re.findall(r"<details\b[^>]*>", body, flags=re.I))
-        closed = len(re.findall(r"</details\s*>", body, flags=re.I))
-        if opened > closed:
-            body += "\n" + ("</details>" * (opened - closed))
-        if body.count("$$") % 2:
+    _RICH_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+    _RICH_INLINE_CODE_RE = re.compile(r"(`+)((?:(?!\1).)*?)\1")
+
+    @classmethod
+    def _rich_close_unbalanced_blocks(cls, body: str) -> str:
+        open_fence = None
+        tags = ("pre", "blockquote", "details")
+        opened = {t: 0 for t in tags}
+        closed = {t: 0 for t in tags}
+        math_dollars = 0
+        for line in body.splitlines():
+            if open_fence is None:
+                m = cls._RICH_OPEN_FENCE_RE.match(line)
+                if m:
+                    fence, info = m.group(1), m.group(2)
+                    if fence[0] == "~" or "`" not in info:
+                        open_fence = (fence[0], len(fence))
+                        continue
+                clean_line = cls._RICH_INLINE_CODE_RE.sub("", line) if "`" in line else line
+                for t in tags:
+                    opened[t] += len(re.findall(rf"<{t}\b[^>]*>", clean_line, flags=re.I))
+                    closed[t] += len(re.findall(rf"</{t}\s*>", clean_line, flags=re.I))
+                math_dollars += clean_line.count("$$")
+            else:
+                fc, flen = open_fence
+                if re.match(rf"^[ ]{{0,3}}{re.escape(fc)}{{{flen},}}[ \t]*$", line):
+                    open_fence = None
+        if open_fence is not None:
+            body += "\n" + (open_fence[0] * open_fence[1])
+        for t in tags:
+            if opened[t] > closed[t]:
+                body += "\n" + (f"</{t}>" * (opened[t] - closed[t]))
+        if math_dollars % 2:
             body += "\n$$"
         return body
 
@@ -61277,16 +65834,44 @@ class UiRichMixin:
         has_code = "```" in text or "`" in text
         return bool(has_code and cls._RICH_NOAUTOLINK_PATH_RE.search(text))
 
+    def _rich_thinking_details(self, thinking_steps, *, truncated: bool | None = None) -> str:
+        if not thinking_steps or not self.config.get("thinking_preview", True):
+            return ""
+        cleaned = (
+            self._clean_thinking_steps(thinking_steps)
+            if hasattr(self, "_clean_thinking_steps")
+            else []
+        )
+        if not cleaned:
+            return ""
+        icon = self._rich_icon("5116599934203724812", "🧠")
+        n = len(cleaned)
+        word = self._steps_word_ru(n) if hasattr(self, "_steps_word_ru") else "шагов"
+        body_lines = []
+        for item in cleaned:
+            s_title = utils.escape_html(_scrub_secrets(str(item.get("title") or "анализ")))
+            s_text = "<br>".join(utils.escape_html(_scrub_secrets(ln)) for ln in str(item.get("text") or "").split("\n"))
+            body_lines.append(f"<b>{item['step']}. {s_title}</b><br>{s_text}")
+        is_trunc = (
+            bool(truncated)
+            if truncated is not None
+            else (hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps))
+        )
+        if is_trunc:
+            body_lines.append("<i>…обрезано (полный текст - по кнопке ниже)</i>")
+        return self._rich_details(f"{icon} <b>Размышление · {n} {word}</b>", body_lines)
+
     def _compose_rich_markdown(self, *, provider, model, request_text, result_text, mem_indicator, elapsed,
                                input_tokens, output_tokens, attempt, search_icon="", tool_trace=None,
                                extra_html="", buttons=None, live=False, ask=None, confirm=None, inline_buttons=None,
-                               inline_place="blocks", attachments=None, omit_empty_placeholder=False) -> str:
+                               inline_place="blocks", attachments=None, omit_empty_placeholder=False,
+                               usage_meta=None, thinking_steps=None) -> str:
         staged = [
             a for a in (attachments or [])
             if isinstance(a, dict) and gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))
         ][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
         allowed_ids = {str(a["id"]) for a in staged}
-        body = self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip())
+        body = _scrub_secrets(self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip()))
         body = self._rich_sanitize_model_media(body, allowed_ids=allowed_ids, live=live)
         if not body and not live and not staged:
             return ""
@@ -61301,6 +65886,7 @@ class UiRichMixin:
                 output_tokens=int(output_tokens or 0),
                 tool_count=tools_used,
                 memory_hint=re.sub(r"<[^>]+>", "", mem).strip() if self._is_minimal_layout() else "",
+                usage_meta=usage_meta,
             )
         except Exception:
             logger.debug("rich: title failed", exc_info=True)
@@ -61320,14 +65906,20 @@ class UiRichMixin:
         if inline_buttons and not live and inline_place == "title":
             title_button = self._rich_buttons_html(inline_buttons, bare=True)
         parts = [f"<p>{title} {title_button}</p>" if title_button else f"<p>{title}</p>"]
+        live_steps_block = ""
+        if live and not body and hasattr(self, "_format_live_steps_window"):
+            live_steps_block = self._format_live_steps_window(
+                tool_trace, thinking_steps, rich=True, provider=provider
+            )
+            if live_steps_block:
+                parts.append(live_steps_block)
         if body:
             body = self._rich_safe_emoji(body, live=live)
-            if live:
-                body = self._rich_close_live_blocks(body)
-            else:
+            if not live:
                 body = self._rich_sources_to_footnotes(body)
+            body = self._rich_close_unbalanced_blocks(body)
             parts.append(body)
-        elif not omit_empty_placeholder:
+        elif not omit_empty_placeholder and not live_steps_block:
             parts.append("<p><i>" + ("агент выполняет действия…" if tool_trace else "думаю…") + "</i></p>")
         if staged:
             if live:
@@ -61360,7 +65952,12 @@ class UiRichMixin:
             block = self._rich_memory_details(mem)
             if block:
                 parts.append(block)
-        if tool_trace:
+        if thinking_steps and not live:
+            is_trunc = (hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps))
+            think_block = self._rich_thinking_details(thinking_steps, truncated=is_trunc)
+            if think_block:
+                parts.append(think_block)
+        if tool_trace and not live:
             trace_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
             if self._is_ascii_layout():
                 trace_html = self._apply_ui_theme_text(trace_html)
@@ -61408,6 +66005,7 @@ class UiRichMixin:
                 mem_indicator=mem_indicator, elapsed=elapsed, input_tokens=input_tokens, output_tokens=output_tokens,
                 attempt=attempt, search_icon=search_icon, tool_trace=tool_trace, live=True, ask=ask, confirm=confirm,
                 attachments=staged, omit_empty_placeholder=omit_empty_placeholder,
+                usage_meta=usage_meta, thinking_steps=thinking_steps,
             )
         return markdown
 
@@ -62193,36 +66791,144 @@ async def upload_rich_attachment(client, peer, item: dict, *, owner_key: str):
 ''')
     _bundle['gnx.ui.streaming'] = (False, r'''
 import re
+import html
+import json
 import time
 import asyncio
 import contextlib
+from ..base import _scrub_secrets
+
+_BRIDGE_JSON_KEY_RE = re.compile(r'\{\s*"(?:action|telegram_action)"\s*:')
+_ACTIVE_STEP_STATUSES = frozenset({"running", "executing", "thinking", "pending", "in_progress"})
 
 
 class UiStreamingMixin:
     @staticmethod
     def _estimate_live_tokens(text: str) -> int:
         raw = str(text or "")
-        return max(1, int(len(raw) / 3.5)) if raw else 0
+        return max(1, int(len(raw.encode("utf-8")) / 3.5)) if raw else 0
+
+    @classmethod
+    def _estimate_history_context_tokens(cls, history, sys_instruct: str = "") -> int:
+        total = cls._estimate_live_tokens(sys_instruct) if sys_instruct else 0
+        if not history:
+            return total
+        for item in history:
+            if isinstance(item, str):
+                total += cls._estimate_live_tokens(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                total += cls._estimate_live_tokens(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += cls._estimate_live_tokens(part["text"])
+                    elif isinstance(part, str):
+                        total += cls._estimate_live_tokens(part)
+            parts = item.get("parts")
+            if isinstance(parts, list):
+                for part in parts:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += cls._estimate_live_tokens(part["text"])
+                    elif isinstance(part, str):
+                        total += cls._estimate_live_tokens(part)
+                    elif hasattr(part, "text") and isinstance(getattr(part, "text", None), str):
+                        total += cls._estimate_live_tokens(part.text)
+        return total
+
+    def _remember_chat_context_tokens(self, chat_key: str, provider: str, total_ctx: int) -> None:
+        val = int(total_ctx or 0)
+        if val <= 0 or not chat_key:
+            return
+        cache = self.__dict__.setdefault("_last_chat_context_tokens", {})
+        key = (str(chat_key), str(self._normalize_provider_name(provider) if hasattr(self, "_normalize_provider_name") else provider or ""))
+        if key in cache:
+            cache.pop(key, None)
+        cache[key] = val
+        while len(cache) > 256:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+
+    def _get_chat_context_tokens(self, chat_key: str, provider: str) -> int:
+        if not chat_key:
+            return 0
+        cache = getattr(self, "_last_chat_context_tokens", None) or {}
+        norm_p = str(self._normalize_provider_name(provider) if hasattr(self, "_normalize_provider_name") else provider or "")
+        return int(cache.get((str(chat_key), norm_p), 0) or 0)
+
+    def _seed_live_context_metrics(
+        self,
+        shared_state: dict,
+        *,
+        chat_key: str,
+        provider: str,
+        model_hist,
+        sys_instruct: str,
+        prompt_text: str,
+        persistent_session: bool = False,
+    ) -> None:
+        if not isinstance(shared_state, dict):
+            return
+        fresh_in = self._estimate_live_tokens(prompt_text)
+        hist_est = self._estimate_history_context_tokens(model_hist, sys_instruct)
+        if persistent_session:
+            prior_ctx = max(self._get_chat_context_tokens(chat_key, provider), hist_est)
+        else:
+            prior_ctx = hist_est
+        est_in = prior_ctx + fresh_in
+        if est_in > 0:
+            shared_state["est_input_tokens"] = est_in
+            shared_state["est_usage_meta"] = {
+                "context_tokens": est_in,
+                "prior_context_tokens": prior_ctx,
+                "fresh_input_tokens": fresh_in,
+                "estimated": True,
+            }
 
     def _clean_stream_chunk(self, text: str) -> str:
         raw = str(text or "")
         if not raw:
             return ""
         cleaned = self._strip_bridge_json_from_text(raw)
-        if "```json" in cleaned:
-            cleaned = cleaned.split("```json")[0]
-        elif "```" in cleaned and cleaned.count("```") % 2 == 1:
+        if "```" in cleaned and cleaned.count("```") % 2 == 1:
             idx = cleaned.rfind("```")
-            rest = cleaned[idx+3:].strip()
-            if rest.startswith("{") or "action" in rest or rest.lower().startswith("json"):
+            rest = cleaned[idx + 3:].strip()
+            rest_low = rest.lower()
+            if (
+                not rest
+                or rest.startswith("{")
+                or "action" in rest
+                or "json".startswith(rest_low)
+                or rest_low.startswith("json")
+            ):
                 cleaned = cleaned[:idx]
-        match = re.search(r'\{\s*"(?:action|telegram_action)"[^\}]*$', cleaned)
-        if match:
-            cleaned = cleaned[:match.start()]
-        cleaned = cleaned.strip()
-        if not cleaned and "action" in raw:
-            cleaned = self._sanitize_raw_action_leak(raw).strip()
-        return cleaned
+        if cleaned.strip() in {"`", "``"}:
+            return ""
+        decoder = json.JSONDecoder()
+        pos = 0
+        while True:
+            match = _BRIDGE_JSON_KEY_RE.search(cleaned, pos)
+            if not match:
+                break
+            try:
+                obj, end = decoder.raw_decode(cleaned, match.start())
+            except (json.JSONDecodeError, ValueError):
+                cleaned = cleaned[:match.start()]
+                break
+            if isinstance(obj, dict) and (obj.get("action") or obj.get("telegram_action")):
+                cleaned = cleaned[:match.start()] + cleaned[end:]
+                pos = match.start()
+            else:
+                pos = match.end()
+        last_brace = cleaned.rfind("{")
+        if last_brace != -1:
+            after_norm = re.sub(r"\s+", "", cleaned[last_brace + 1:])
+            if not after_norm or any(k.startswith(after_norm) for k in ('"action":', '"telegram_action":')):
+                cleaned = cleaned[:last_brace]
+        return cleaned.strip()
 
     async def _resolve_status_msg(self, status_msg=None, status_task=None, chat_id=None):
         if status_msg is not None:
@@ -62315,12 +67021,23 @@ class UiStreamingMixin:
             state["pending"] = False
             try:
                 state["ts"] = time.time()
-                cur_text = str(state.get("text") or "").strip()
+                cur_text = _scrub_secrets(str(state.get("text") or "").strip())
                 cur_trace = state.get("trace") or []
+                cur_thinking = state.get("thinking_steps") or []
+                real_in = int(state.get("input_tokens") or 0)
+                if real_in > 0:
+                    live_in = real_in
+                    cur_usage_meta = state.get("usage_meta") if isinstance(state.get("usage_meta"), dict) else None
+                else:
+                    live_in = int(state.get("est_input_tokens") or 0)
+                    cur_usage_meta = (
+                        state.get("est_usage_meta")
+                        if isinstance(state.get("est_usage_meta"), dict)
+                        else (state.get("usage_meta") if isinstance(state.get("usage_meta"), dict) else None)
+                    )
                 res_text = cur_text if cur_text else ("<i>агент выполняет действия...</i>" if cur_trace else "<i>думаю...</i>")
                 calc_elapsed = round(state.get("last_elapsed") or (state["ts"] - (state.get("t_start") or state["ts"])), 1)
                 cur_mem = state.get("mem_indicator", mem_indicator)
-                live_in = int(state.get("input_tokens") or 0)
                 live_out = int(state.get("output_tokens") or 0) or (self._estimate_live_tokens(cur_text) if cur_text else 0)
                 if use_bot_draft and state.get("draft_id") and self._rich_enabled():
                     rich_live = self._compose_rich_markdown(
@@ -62328,20 +67045,27 @@ class UiStreamingMixin:
                         mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
                         ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
-                        omit_empty_placeholder=True,
+                        omit_empty_placeholder=True, usage_meta=cur_usage_meta, thinking_steps=cur_thinking,
                     )
                     if rich_live:
                         active_step = next(
                             (
                                 str(x.get("action") or "").strip()
-                                for x in reversed(cur_trace[-2:])
-                                if isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
+                                for x in reversed(cur_trace)
+                                if isinstance(x, dict) and str(x.get("status") or "").lower() in _ACTIVE_STEP_STATUSES
                             ),
                             "",
                         )
                         thinking_note = ""
                         if active_step:
-                            thinking_note = f"<tg-thinking>выполняю: {active_step}…</tg-thinking>"
+                            safe_step = html.escape(_scrub_secrets(active_step), quote=False)
+                            thinking_note = f"<tg-thinking>выполняю: {safe_step}…</tg-thinking>"
+                        elif cur_thinking and not cur_text and self.config.get("thinking_preview", True):
+                            last_th = cur_thinking[-1]
+                            if isinstance(last_th, dict):
+                                th_prev = html.escape(_scrub_secrets(" ".join(str(last_th.get("text") or "").split()))[:90], quote=False)
+                                th_title = html.escape(_scrub_secrets(str(last_th.get("title") or "анализ"))[:30], quote=False)
+                                thinking_note = f"<tg-thinking>Шаг {last_th.get('step', len(cur_thinking))} · {th_title}: {th_prev}…</tg-thinking>"
                         elif not cur_text:
                             thinking_note = "<tg-thinking>формирую ответ…</tg-thinking>" if cur_trace else "<tg-thinking>выполняю запрос…</tg-thinking>"
                         draft_md = rich_live
@@ -62367,6 +67091,7 @@ class UiStreamingMixin:
                         mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
                         ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
+                        usage_meta=cur_usage_meta, thinking_steps=cur_thinking,
                     )
                     if rich_live:
                         if state.get("stopped") or rich_live == state.get("last_body"):
@@ -62393,6 +67118,8 @@ class UiStreamingMixin:
                     tool_trace=cur_trace,
                     live=bool(cur_trace),
                     streaming=True,
+                    usage_meta=cur_usage_meta,
+                    thinking_steps=cur_thinking,
                 )
                 if self._rendered_len(live_body) > 3900:
                     overflow = self._rendered_len(live_body) - 3750
@@ -62412,6 +67139,8 @@ class UiStreamingMixin:
                         tool_trace=cur_trace,
                         live=bool(cur_trace),
                         streaming=True,
+                        usage_meta=cur_usage_meta,
+                        thinking_steps=cur_thinking,
                     )
                 if state.get("stopped") or live_body == state.get("last_body"):
                     return
@@ -62446,7 +67175,8 @@ class UiStreamingMixin:
             finally:
                 state["busy"] = False
                 if not state.get("stopped") and state.get("pending"):
-                    if not state.get("task") or state["task"].done():
+                    cur_task = asyncio.current_task()
+                    if not state.get("task") or state["task"].done() or state["task"] is cur_task:
                         async def _catchup():
                             await asyncio.sleep(max(0.1, interval - (time.time() - state.get("ts", 0.0))))
                             if not state.get("stopped") and state.get("pending"):
@@ -62489,14 +67219,18 @@ class UiStreamingMixin:
                 state["output_tokens"] = max(int(state.get("output_tokens") or 0), int(output_tokens))
             if not state.get("t_start"):
                 state["t_start"] = time.time() - max(0.0, elapsed)
-            clean = self._clean_stream_chunk(partial_text)
-            if not clean and not state.get("text"):
+            if not str(partial_text or "").strip():
                 return
-            if clean:
-                state["text"] = clean
+            clean = self._clean_stream_chunk(partial_text)
+            if not clean:
+                if state.get("text"):
+                    state["text"] = ""
+                    state["had_text"] = False
+                return
+            state["text"] = clean
             state["last_elapsed"] = elapsed
             force_first = False
-            if clean and not state.get("had_text") and len(clean) >= 8:
+            if not state.get("had_text") and len(clean) >= 8:
                 state["had_text"] = True
                 force_first = True
             await runner(force=force_first)
@@ -62560,9 +67294,12 @@ class UiStreamingMixin:
                 return
             state["trace"] = list(current_trace) if current_trace else []
             is_active = any(
-                isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
-                for x in state["trace"][-2:]
+                isinstance(x, dict) and str(x.get("status") or "").lower() in _ACTIVE_STEP_STATUSES
+                for x in state["trace"]
             )
+            if is_active:
+                state["text"] = ""
+                state["had_text"] = False
             await runner(force=is_active)
 
         async def stop():
@@ -62865,7 +67602,7 @@ class UiStylesMixin:
             return None
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)
-            if not html_blocks or len(html_blocks) > 32000:
+            if not html_blocks or len(html_blocks.encode("utf-8")) > 32000:
                 return None
             kwargs = {"text": "⌛", "message": message, "silent": True}
             reply_to = self._rich_reply_to(message)
@@ -62889,6 +67626,32 @@ class UiStylesMixin:
                 await form.edit(str(text), reply_markup=reply_markup)
         return form
 
+    def _release_stale_unit_callbacks(self, unit, new_rows=None) -> None:
+        if not isinstance(unit, dict):
+            return
+        inline = getattr(self, "inline", None)
+        custom_map = getattr(inline, "_custom_map", None)
+        if not isinstance(custom_map, dict):
+            return
+        old_keys = {
+            btn.get("_callback_data")
+            for row in (unit.get("buttons") or [])
+            if isinstance(row, list)
+            for btn in row
+            if isinstance(btn, dict) and btn.get("_callback_data")
+        }
+        if not old_keys:
+            return
+        new_keys = {
+            btn.get("_callback_data")
+            for row in (new_rows or [])
+            if isinstance(row, list)
+            for btn in row
+            if isinstance(btn, dict) and btn.get("_callback_data")
+        }
+        for stale in old_keys - new_keys:
+            custom_map.pop(stale, None)
+
     async def _panel_try_rich(self, entity, text: str, reply_markup) -> bool:
         inline_id = self._inline_id_of(entity)
         bot_ref = None if inline_id else self._bot_chat_msg_of(entity)
@@ -62897,11 +67660,12 @@ class UiStylesMixin:
             return False
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)
-            if not html_blocks or len(html_blocks) > 32000:
+            if not html_blocks or len(html_blocks.encode("utf-8")) > 32000:
                 return False
             await self._rich_edit_inline(entity, html=html_blocks)
             unit = self.inline._units.get(getattr(entity, "unit_id", None))
             if unit is not None:
+                self._release_stale_unit_callbacks(unit, rows)
                 unit["buttons"] = rows
                 unit["text"] = str(text)
             return True
@@ -63214,17 +67978,17 @@ class UiTextMixin:
                 "<b>📊 gstat</b> <i>Сводки и диагностические статусы модуля.</i>",
                 self._help_block(
                     "1. Основное",
-                    "<code>.gstat</code> - статистика текущей сессии (запросы, токены, время).",
-                    "<code>.gstat build</code> / <code>.gstat info</code> - архитектура GeminiNexus (или <code>.ginfo</code>).",
-                    "<code>.gstat reset</code> - сбросить накопленную статистику сессии.",
-                    "<code>.gstat runtime</code> - runtime-состояние модуля.",
-                    "<code>.gstat config</code> - быстрый snapshot настроек.",
+                    "<code>.ggen stat</code> - статистика текущей сессии (запросы, токены, время).",
+                    "<code>.ggen stat build</code> / <code>.ggen stat info</code> - архитектура GeminiNexus (или <code>.ggen info</code>).",
+                    "<code>.ggen stat reset</code> - сбросить накопленную статистику сессии.",
+                    "<code>.ggen stat runtime</code> - runtime-состояние модуля.",
+                    "<code>.ggen stat config</code> - быстрый snapshot настроек.",
                 ),
                 self._help_block(
                     "2. Провайдеры и ключи",
-                    "<code>.gstat providers</code> - провайдеры, модели и возможности.",
-                    "<code>.gstat keys</code> - краткий статус ключей по провайдерам.",
-                    "<code>.gskey check ...</code> - полноценная проверка ключей.",
+                    "<code>.ggen stat providers</code> - провайдеры, модели и возможности.",
+                    "<code>.ggen stat keys</code> - краткий статус ключей по провайдерам.",
+                    "<code>.ggen skey check ...</code> - полноценная проверка ключей.",
                 ),
             ]
         )
@@ -63256,11 +68020,14 @@ class UiTextMixin:
                     "<i>Глобальная память как и раньше импортируется только в Saved Messages.</i>",
                 ),
                 self._help_block(
-                    "4. Личные заметки ИИ (память вне скользящего окна)",
-                    "<code>.gmem notes</code> (или <code>.gnotes</code>) - список заметок ИИ.",
-                    "<code>.gnotes del <номер></code> - удалить заметку.",
-                    "<code>.gnotes clear</code> - очистить все заметки чата.",
-                    "<code>.gnotes add <текст></code> - добавить заметку вручную.",
+                    "4. Заметки, окно, сжатие и промпты",
+                    "<code>.gmem notes [add/del/clear]</code> - заметки ИИ вне окна.",
+                    "<code>.gmem compact [keep=N]</code> - сжать рабочую сессию.",
+                    "<code>.gmem window [on/off/N]</code> - скользящее окно контекста.",
+                    "<code>.gmem themes [лист/cfg/reindex]</code> - векторные главы памяти.",
+                    "<code>.gmem kb &lt;add/list/forget&gt;</code> - база знаний.",
+                    "<code>.gmem prompt</code> / <code>.gmem presets</code> - системный промпт и пресеты.",
+                    "<code>.gmem ch [chat] &lt;N&gt; &lt;вопрос&gt;</code> - анализ истории чата.",
                 ),
             ]
         )
@@ -63398,7 +68165,14 @@ class UiTextMixin:
                         result_parts.append(stripped_part)
         return "\n\n".join(result_parts)
 
-    def _get_inline_buttons(self, chat_id, base_message_id, orch_trace_uid: str = None, orch_contrib_count: int = 0):
+    def _get_inline_buttons(
+        self,
+        chat_id,
+        base_message_id,
+        orch_trace_uid: str = None,
+        orch_contrib_count: int = 0,
+        think_uid: str = None,
+    ):
         if chat_id is None or base_message_id is None:
             return None
         try:
@@ -63411,14 +68185,20 @@ class UiTextMixin:
             clear_lbl = "× " + (re.sub(r"^[^\wА-Яа-яЁё\u3040-\u9fff]+\s*", "", self.strings["btn_clear"]) or "Очистить")
             regen_lbl = "↻ " + (re.sub(r"^[^\wА-Яа-яЁё\u3040-\u9fff]+\s*", "", self.strings["btn_regenerate"]) or "Другой ответ")
             orch_lbl = f"Ответы моделей ({orch_contrib_count})"
+            think_lbl = "Размышление"
         else:
             clear_lbl = self.strings["btn_clear"]
             regen_lbl = self.strings["btn_regenerate"]
             orch_lbl = f"👁 Ответы моделей ({orch_contrib_count})"
+            think_lbl = "🧠 Размышление"
         rows = [[
             {"text": clear_lbl, "callback": self._clear_callback, "args": (chat_id,)},
             {"text": regen_lbl, "data": f"gemini:regen:{chat_id}:{base_message_id}"},
         ]]
+        if think_uid:
+            rows.append([
+                {"text": think_lbl, "data": f"gemini:think:{think_uid}:0"}
+            ])
         if orch_trace_uid and orch_contrib_count > 0:
             rows.append([
                 {"text": orch_lbl, "data": f"gemini:orch:{orch_trace_uid}:0"}
@@ -63566,6 +68346,9 @@ class UiTextMixin:
             )
             if mem_rows:
                 rows.extend(mem_rows)
+        if data.get("think_uid"):
+            think_text = "Размышление" if is_min else "🧠 Размышление"
+            rows.append([{"text": think_text, "data": f"gemini:think:{data['think_uid']}:0:{page_num}"}])
         if data.get("orch_uid") and data.get("orch_count"):
             orch_text = f"{'' if is_min else '👁 '}Ответы моделей ({data['orch_count']})"
             rows.append([{"text": orch_text, "data": f"gemini:orch:{data['orch_uid']}:0"}])
@@ -63689,7 +68472,7 @@ UI_ICON_SPECS: Dict[str, Tuple[str, str, str]] = {
     "ok": ('<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>', "✅", "✓"),
     "warn": ('<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>', "⚠️", "!"),
     "err": ('<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji>', "🚫", "✕"),
-    "cross": ('<tg-emoji emoji-id="5121063440311386962">❌</tg-emoji>', "❌", "✕"),
+    "cross": ('<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>', "❌", "✕"),
     "info": ('<tg-emoji emoji-id="5411134407517964108">💡</tg-emoji>', "ℹ️", "[i]"),
     "stats": ('<tg-emoji emoji-id="5352925201086587223">📊</tg-emoji>', "📊", "≡"),
     "trend": ('<tg-emoji emoji-id="5411252368794746740">📈</tg-emoji>', "📈", "↗"),
@@ -63751,6 +68534,8 @@ UI_ICON_SPECS: Dict[str, Tuple[str, str, str]] = {
     "saturn": ('<tg-emoji emoji-id="5134452506935427991">🪐</tg-emoji>', "🪐", "◈"),
     "toggle": ('<tg-emoji emoji-id="5346270183621171895">🔛</tg-emoji>', "🔛", "⇄"),
     "hex": ('<tg-emoji emoji-id="5398051516227564108">🔷</tg-emoji>', "🔷", "◆"),
+    "list": ('<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>', "📋", "≡"),
+    "docs": ('<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>', "📚", "▪"),
 }
 
 MINIMAL_ADAPTIVE_ICONS: Dict[str, Union[Tuple[str, str], str]] = {
@@ -63792,21 +68577,23 @@ MINIMAL_ADAPTIVE_ICONS: Dict[str, Union[Tuple[str, str], str]] = {
     "stream": ('<tg-emoji emoji-id="5355066006060444466">🌊</tg-emoji>', "~"),
     "toggle": ('<tg-emoji emoji-id="5346270183621171895">🔛</tg-emoji>', "⇄"),
     "hex": ('<tg-emoji emoji-id="5398051516227564108">🔷</tg-emoji>', "◆"),
+    "list": ('<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>', "≡"),
+    "docs": "▪",
     "pin": "›",
     "tools": "·",
     "skills": "·",
-    "toolbox": "·",
+    "toolbox": ('<tg-emoji emoji-id="5118686540985271080">🧰</tg-emoji>', "·"),
     "note": "·",
-    "globe": "◎",
-    "keys": "#",
+    "globe": ('<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji>', "◎"),
+    "keys": ('<tg-emoji emoji-id="5409282701087769434">🔒</tg-emoji>', "#"),
     "lock": "·",
     "unlock": "◦",
     "rocket": "›",
-    "plug": "·",
-    "med": "·",
+    "plug": ('<tg-emoji emoji-id="5411527152212411235">🔗</tg-emoji>', "·"),
+    "med": ('<tg-emoji emoji-id="5116493590813475687">🩺</tg-emoji>', "·"),
     "bell": "·",
     "bell_off": "·",
-    "info": "·",
+    "info": ('<tg-emoji emoji-id="5411134407517964108">💡</tg-emoji>', "·"),
     "trend": "↗",
     "chart_down": "↘",
     "blue_dot": "●",
@@ -63839,7 +68626,7 @@ PREMIUM_EMOJI_MAP: Dict[str, str] = {
     "⚠️": '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>',
     "⚠": '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>',
     "✅": '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>',
-    "❌": '<tg-emoji emoji-id="5121063440311386962">❌</tg-emoji>',
+    "❌": '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>',
     "✖️": '<tg-emoji emoji-id="5352826511328061481">✖️</tg-emoji>',
     "✖": '<tg-emoji emoji-id="5352826511328061481">✖️</tg-emoji>',
     "ℹ️": '<tg-emoji emoji-id="5411134407517964108">ℹ️</tg-emoji>',
@@ -63884,6 +68671,7 @@ PREMIUM_EMOJI_MAP: Dict[str, str] = {
     "📄": '<tg-emoji emoji-id="5352957447701047124">📄</tg-emoji>',
     "📜": '<tg-emoji emoji-id="5352957447701047124">📜</tg-emoji>',
     "📋": '<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>',
+    "📚": '<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>',
     "🗺️": '<tg-emoji emoji-id="5348342251938423329">🗺️</tg-emoji>',
     "🗺": '<tg-emoji emoji-id="5348342251938423329">🗺</tg-emoji>',
     "⛩️": '<tg-emoji emoji-id="5348342251938423329">⛩️</tg-emoji>',
@@ -64002,6 +68790,7 @@ MINIMAL_LEADING_EMOJI_MAP: Dict[str, str] = {
     "📊": '<tg-emoji emoji-id="5352925201086587223">📊</tg-emoji>',
     "📝": '<tg-emoji emoji-id="5352957447701047124">📝</tg-emoji>',
     "📋": '<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>',
+    "📚": '<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>',
     "📄": '<tg-emoji emoji-id="5352957447701047124">📄</tg-emoji>',
     "🌐": '<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji>',
     "🌍": '<tg-emoji emoji-id="5352830479877843657">🌍</tg-emoji>',
@@ -64092,7 +68881,7 @@ BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
     "🧹": "5348118479847333898",
     "✖️": "5352826511328061481",
     "✖": "5352826511328061481",
-    "❌": "5121063440311386962",
+    "❌": "5287611315588707430",
     "⚙️": "4904936030232117798",
     "⚙": "4904936030232117798",
     "🔒": "5409282701087769434",
@@ -64167,6 +68956,9 @@ BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
     "🎯": "5348549041728826116",
     "🔍": "5118590136149345664",
     "🔎": "5118590136149345664",
+    "📊": "5352925201086587223",
+    "🗺️": "5348342251938423329",
+    "🗺": "5348342251938423329",
     "❓": "5332409813055864515",
     "🔨": "5940433880585605708",
     "🔌": "5411527152212411235",
@@ -64192,7 +68984,7 @@ ASCII_EMOJI_MAP: Dict[str, str] = {
     "😀": "▸", "😐": "~", "🤖": "◈", "🔍": "?", "🔎": "?", "🌟": "★", "⭐": "★", "⭐️": "★",
     "❗️": "!", "❗": "!", "‼️": "!!", "🎨": "◈", "🖼️": "◈", "🖼": "◈",
     "📁": "▸", "📂": "▸", "📤": "↗", "📥": "↓", "📦": "◈", "🗜": "◈", "🗜️": "◈", "💾": "▸",
-    "📋": "≡", "📄": "▪", "📜": "▪", "📖": "▪", "⛩️": "◈", "⛩": "◈",
+    "📋": "≡", "📄": "▪", "📜": "▪", "📖": "▪", "📚": "▪", "⛩️": "◈", "⛩": "◈",
     "🏷️": "#", "🏷": "#", "👤": "▸", "🦊": "◈", "💤": "~", "🛑": "■",
     "👑": "★", "🎭": "◈", "🏛": "◈", "⛓": "~", "🔬": "◈", "🧬": "◈",
     "🎤": "▸", "🔊": "▸", "🔇": "·", "🎵": "♪", "🎶": "♪", "👁️": "◎", "👁": "◎",
@@ -64320,12 +69112,12 @@ _MINIMAL_LEADING_RE = re.compile(
     + r")"
 )
 _BTN_LEADING_EMOJI_RE = re.compile(
-    r"^((?:✓\s+)?)(?:"
+    r"^((?:[✓·•]\s+)?)(?:"
     + "|".join(re.escape(k) for k in sorted(BUTTON_EMOJI_ID_MAP.keys(), key=len, reverse=True))
     + r")(\s*)"
 )
 _BTN_EXTRACT_EMOJI_RE = re.compile(
-    r"^((?:✓\s+)?)("
+    r"^((?:[✓·•]\s+)?)("
     + "|".join(re.escape(k) for k in sorted(BUTTON_EMOJI_ID_MAP.keys(), key=len, reverse=True))
     + r")(\s*.*)$",
     re.DOTALL,
@@ -65995,7 +70787,74 @@ def theme_buttons(
                                            'examples': [{'action': 'session.message.rich_send',
                                                          'target': 'me',
                                                          'markdown': '## Report\n\nSummary text.',
-                                                         'path': '/tmp/report.pdf'}]}},
+                                                         'path': '/tmp/report.pdf'}]},
+                    'telegram_message_click': {'description': 'Click an inline button under a message in a Telegram '
+                                                              "chat. Returns the bot's callback answer and the "
+                                                              'updated message text/buttons. If no selector matches, '
+                                                              'lists available buttons.',
+                                               'properties': {'target': {'type': ['string', 'integer'],
+                                                                         'description': 'Chat where the message is '
+                                                                                        '(default: current_chat).'},
+                                                              'message_id': {'type': 'integer',
+                                                                             'description': 'Message ID with inline '
+                                                                                            'buttons (default: '
+                                                                                            'replied message or '
+                                                                                            'latest message with '
+                                                                                            'buttons).'},
+                                                              'text': {'type': 'string',
+                                                                       'description': 'Button label text to match '
+                                                                                      '(exact case-insensitive '
+                                                                                      'first, then substring).'},
+                                                              'row': {'type': 'integer',
+                                                                      'description': '0-based button row index.'},
+                                                              'col': {'type': 'integer',
+                                                                      'description': '0-based button column index '
+                                                                                     'within row.'},
+                                                              'index': {'type': 'integer',
+                                                                        'description': '0-based flat button index '
+                                                                                       'across all rows.'},
+                                                              'data': {'type': 'string',
+                                                                       'description': 'Exact callback_data string '
+                                                                                      '(UTF-8, or prefixed with '
+                                                                                      'b64:) to match.'},
+                                                              'data_b64': {'type': 'string',
+                                                                           'description': 'Exact callback_data '
+                                                                                          'encoded as Base64 '
+                                                                                          '(lossless for binary '
+                                                                                          'payloads).'}},
+                                               'required': []},
+                    'telegram_script': {'description': 'Script (a restricted subset of Python) that calls bridge '
+                                                       'actions through tg(action, key=value) and returns a value. '
+                                                       'tg returns the observation dict {ok, status, data, text, '
+                                                       'error}; ok is False when the action failed or went through '
+                                                       "only partly (status 'partial': data.done and data.failed say "
+                                                       'what). Allowed: variables, if/for/while, def/lambda, '
+                                                       'comprehensions, f-strings, try/except, str/list/dict/set '
+                                                       'methods, and the names re, json, math, datetime, timedelta, '
+                                                       'timezone, Counter, defaultdict, print, chat_id. Not allowed: '
+                                                       'import, open, class, with, await, names or attributes '
+                                                       'starting with an underscore, str.format (use f-strings), '
+                                                       'eval, nested scripts or flows. Use `return` for the result. '
+                                                       'Calls inside keep the bridge mode, chat limits and '
+                                                       'confirmations; after the owner declines one change, further '
+                                                       'changes in the run are refused.',
+                                        'properties': {'code': {'type': 'string',
+                                                                'description': 'The script body. Up to 12000 '
+                                                                               'characters; `return value` ends it.'},
+                                                       'timeout': {'type': 'integer',
+                                                                   'description': 'Seconds for the script itself, '
+                                                                                  '1..300 (default 60); time spent '
+                                                                                  "waiting for the owner's buttons "
+                                                                                  'is not counted.'},
+                                                       'summary': {'type': 'string',
+                                                                   'description': 'One short line: what the script '
+                                                                                  'does (shown to the owner).'}},
+                                        'required': ['code'],
+                                        'examples': [{'action': 'telegram_script',
+                                                      'code': "r = tg('session.dialogs.list', limit=50)\n"
+                                                              "rows = [d for d in r['data'].get('dialogs', []) if "
+                                                              "d.get('unread_count', 0) > 0]\n"
+                                                              "return [d['title'] for d in rows]"}]}},
  'action_metadata': {'telegram_chat_interact': {'name': 'session.chat.interact',
                                                 'description': 'Chat and converse in a Telegram chat: send a message '
                                                                'or reply, optionally wait for responses, and read '
@@ -67900,12 +72759,72 @@ def theme_buttons(
                                                            'rtl',
                                                            'summary'],
                                             'effect': 'write',
-                                            'confirmation': 'medium'}},
+                                            'confirmation': 'medium'},
+                     'telegram_emoji_packs_list': {'name': 'session.emoji.packs.list',
+                                                   'description': "List the owner's curated Telegram Premium emoji "
+                                                                  'packs (the .tgp list the answers use).',
+                                                   'parameters': [],
+                                                   'effect': 'read',
+                                                   'confirmation': ''},
+                     'telegram_emoji_packs_send': {'name': 'session.emoji.packs.send',
+                                                   'description': 'Send the curated premium emoji list to a chat.',
+                                                   'parameters': [],
+                                                   'effect': 'write',
+                                                   'confirmation': 'medium'},
+                     'telegram_emoji_packs_add': {'name': 'session.emoji.packs.add',
+                                                  'description': 'Add a premium emoji pack to the curated list by '
+                                                                 'link or short name.',
+                                                  'parameters': [],
+                                                  'effect': 'write',
+                                                  'confirmation': ''},
+                     'telegram_emoji_packs_remove': {'name': 'session.emoji.packs.remove',
+                                                     'description': 'Remove a premium emoji pack from the curated '
+                                                                    'list.',
+                                                     'parameters': [],
+                                                     'effect': 'write',
+                                                     'confirmation': ''},
+                     'telegram_emoji_packs_clear': {'name': 'session.emoji.packs.clear',
+                                                    'description': 'Clear the whole curated premium emoji list.',
+                                                    'parameters': [],
+                                                    'effect': 'write',
+                                                    'confirmation': 'medium'},
+                     'telegram_message_click': {'name': 'session.message.click',
+                                                'description': 'Click an inline button under a Telegram message (by '
+                                                               'text, row/col, flat index or callback data). Refuses '
+                                                               "buttons on the userbot's own inline bot and unsafe "
+                                                               'button types (buy/auth/webview/game).',
+                                                'parameters': ['target',
+                                                               'message_id',
+                                                               'text',
+                                                               'row',
+                                                               'col',
+                                                               'index',
+                                                               'data',
+                                                               'data_b64'],
+                                                'effect': 'write',
+                                                'confirmation': 'medium'},
+                     'telegram_script': {'name': 'session.script.run',
+                                         'description': 'Run a short script that calls other bridge actions with '
+                                                        "tg('<action>', key=value) and processes their results "
+                                                        '(loops, filters, counts, dates, text). It has no imports, '
+                                                        'files, network, classes or eval; every tg() call inside is '
+                                                        'an ordinary bridge call with its usual checks and owner '
+                                                        'buttons. Use it when a task needs many calls or work on '
+                                                        'their results, not for a single call.',
+                                         'parameters': ['code', 'timeout', 'summary'],
+                                         'effect': 'mixed',
+                                         'confirmation': ''}},
  'action_aliases': {'session.ask_user': 'telegram_ask_user',
                     'session.user.ask': 'telegram_ask_user',
                     'utility.ask_user': 'telegram_ask_user',
                     'ask_user': 'telegram_ask_user',
                     'telegram_ask_user': 'telegram_ask_user',
+                    'session.script.run': 'telegram_script',
+                    'session.script': 'telegram_script',
+                    'tg_script': 'telegram_script',
+                    'eval_lite': 'telegram_script',
+                    'telegram_eval_lite': 'telegram_script',
+                    'telegram_script': 'telegram_script',
                     'session.chat.interact': 'telegram_chat_interact',
                     'session.chat.dialogue': 'telegram_chat_interact',
                     'session.chat.talk': 'telegram_chat_interact',
@@ -67928,6 +72847,12 @@ def theme_buttons(
                     'telegram_python_eval': 'telegram_eval',
                     'telegram_command_eval': 'telegram_eval',
                     'tg_send': 'telegram_send',
+                    'session.reply.attach': 'telegram_rich_attach',
+                    'telegram_rich_attach': 'telegram_rich_attach',
+                    'rich_attach': 'telegram_rich_attach',
+                    'session.message.rich_send': 'telegram_rich_send',
+                    'telegram_rich_send': 'telegram_rich_send',
+                    'rich_send': 'telegram_rich_send',
                     'telegram_schedule_send': 'telegram_scheduled_send',
                     'telegram_forward': 'telegram_message_forward',
                     'telegram_copy': 'telegram_message_copy',
@@ -67986,6 +72911,11 @@ def theme_buttons(
                     'telegram_module_file_send': 'telegram_found_module_send',
                     'telegram_react': 'telegram_message_react',
                     'telegram_unreact': 'telegram_message_react',
+                    'session.message.click': 'telegram_message_click',
+                    'telegram_message_click': 'telegram_message_click',
+                    'telegram_button_click': 'telegram_message_click',
+                    'button_click': 'telegram_message_click',
+                    'click_button': 'telegram_message_click',
                     'telegram_message_reply': 'telegram_reply_batch',
                     'telegram_pin_batch': 'telegram_message_pin_batch',
                     'telegram_unpin_batch': 'telegram_message_pin_batch',
@@ -68372,11 +73302,7 @@ def theme_buttons(
                     'session.skill.delete': 'telegram_skill_delete',
                     'session.skill.remove': 'telegram_skill_delete',
                     'session.skill.del': 'telegram_skill_delete',
-                    'session.skill.clear': 'telegram_skill_clear',
-                    'session.reply.attach': 'telegram_rich_attach',
-                    'rich_attach': 'telegram_rich_attach',
-                    'session.message.rich_send': 'telegram_rich_send',
-                    'rich_send': 'telegram_rich_send'}}
+                    'session.skill.clear': 'telegram_skill_clear'}}
 ''')
     _bundle['gnx.bridge._mcp_server_source'] = (False, r"""MCP_SERVER_SOURCE = r'''#!/usr/bin/env python3
 
@@ -68410,6 +73336,74 @@ SOCKET_PATH = resolve_socket_path()
 
 def log(*args):
     print("[tg-mcp-server]", *args, file=sys.stderr, flush=True)
+
+
+_FALLBACK_EXCLUDED_TOOLS = frozenset({
+    "telegram_eval",
+    "telegram_script",
+    "telegram_reaction_paid_send",
+    "telegram_account_web_authorization_revoke",
+    "telegram_account_web_authorizations_reset",
+    "telegram_account_general_settings_set",
+    "telegram_agent_context_clear",
+    "telegram_agent_context_prune",
+})
+
+
+def _filter_fallback_tools(tools: list) -> list:
+    return [
+        t for t in tools
+        if isinstance(t, dict) and t.get("name") not in _FALLBACK_EXCLUDED_TOOLS
+    ]
+
+
+def _tools_from_static_catalog(cat: dict) -> list:
+    action_metadata = cat.get("action_metadata")
+    if not isinstance(action_metadata, dict):
+        return []
+    action_schemas = cat.get("action_schemas") if isinstance(cat.get("action_schemas"), dict) else {}
+    param_schemas = cat.get("parameter_schemas") if isinstance(cat.get("parameter_schemas"), dict) else {}
+    tools = []
+    for canonical, meta in sorted(action_metadata.items()):
+        if canonical in _FALLBACK_EXCLUDED_TOOLS or not isinstance(meta, dict):
+            continue
+        properties = {
+            key: dict(param_schemas.get(key, {}))
+            for key in (meta.get("parameters") or ())
+        }
+        override = action_schemas.get(canonical) if isinstance(action_schemas.get(canonical), dict) else {}
+        if isinstance(override.get("properties"), dict):
+            properties.update(override["properties"])
+        raw_req = override.get("required")
+        required = list(raw_req) if isinstance(raw_req, list) else []
+        description = str(override.get("description", meta.get("description", "")) or "")
+        tools.append({
+            "name": canonical,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        })
+    return tools
+
+
+def _load_tools_fallback(tools_path: str) -> list:
+    if not os.path.exists(tools_path):
+        return []
+    try:
+        with open(tools_path, "r", encoding="utf-8") as f:
+            cat = json.load(f)
+        if isinstance(cat, dict):
+            if isinstance(cat.get("tools"), list):
+                return _filter_fallback_tools(cat["tools"])
+            if isinstance(cat.get("action_metadata"), dict):
+                return _tools_from_static_catalog(cat)
+        log("Invalid telegram_mcp_tools.json format: expected dict with 'tools' list or 'action_metadata'")
+    except Exception as e:
+        log("Error reading telegram_mcp_tools.json:", e)
+    return []
 
 async def send_ipc_request(req: dict) -> dict:
     sock_path = resolve_socket_path()
@@ -68480,19 +73474,12 @@ async def handle_request(req: dict) -> dict | None:
             ipc_res = {"ok": False, "error": "IPC timeout"}
         if ipc_res.get("ok"):
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": ipc_res.get("tools") or []}}
-        tools = []
         try:
             from gnx import paths as _gnx_paths
             tools_path = str(_gnx_paths.mcp_tools_json_file())
         except Exception:
             tools_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telegram_mcp_tools.json")
-        if os.path.exists(tools_path):
-            try:
-                with open(tools_path, "r", encoding="utf-8") as f:
-                    cat = json.load(f)
-                    tools = cat.get("tools", [])
-            except Exception as e:
-                log("Error reading telegram_mcp_tools.json:", e)
+        tools = await asyncio.to_thread(_load_tools_fallback, tools_path)
 
         if not tools:
             tools = [
@@ -68651,12 +73638,16 @@ if __name__ == "__main__":
     _bundle['nexus_themes_engine'] = (False, r'''
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import threading
 import time
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -68714,6 +73705,24 @@ def _dated_pairs(history: List[dict]):
         yield i // 2 + 1, next((_when(m) for m in pair if _when(m)), 0), pair
 
 
+def _extract_first_json_object(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        idx = start + 1
+    raise ValueError("No valid JSON object found in text")
+
+
 class ThemeRecord:
     def __init__(
         self,
@@ -68730,6 +73739,7 @@ class ThemeRecord:
         engine: str = "api",
         created_at: int = 0,
         stale: bool = False,
+        embedding_model: str = "",
     ):
         self.stale = stale
         self.id = id
@@ -68743,6 +73753,7 @@ class ThemeRecord:
         self.keywords = keywords
         self.embedding = embedding or []
         self.engine = engine
+        self.embedding_model = embedding_model or ""
         self.created_at = created_at or int(time.time())
 
     def to_dict(self) -> dict:
@@ -68757,6 +73768,7 @@ class ThemeRecord:
             "synopsis": self.synopsis,
             "keywords": self.keywords,
             "engine": self.engine,
+            "embedding_model": self.embedding_model,
             "created_at": self.created_at,
         }
 
@@ -68766,13 +73778,23 @@ class NexusThemesDB:
         self.db_path = db_path
         self._init_db()
 
-    def _get_conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _get_conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS themes (
@@ -68787,6 +73809,7 @@ class NexusThemesDB:
                     keywords TEXT NOT NULL,
                     embedding TEXT,
                     engine TEXT NOT NULL DEFAULT 'api',
+                    embedding_model TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL
                 )
                 """
@@ -68801,8 +73824,11 @@ class NexusThemesDB:
                 CREATE INDEX IF NOT EXISTS idx_themes_pairs ON themes(chat_id, start_pair, end_pair)
                 """
             )
-            if "stale" not in {row[1] for row in conn.execute("PRAGMA table_info(themes)")}:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(themes)")}
+            if "stale" not in columns:
                 conn.execute("ALTER TABLE themes ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+            if "embedding_model" not in columns:
+                conn.execute("ALTER TABLE themes ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS theme_marks (chat_id TEXT PRIMARY KEY, covered_until INTEGER NOT NULL)"
             )
@@ -68834,14 +73860,15 @@ class NexusThemesDB:
         keywords: str,
         embedding: Optional[List[float]] = None,
         engine: str = "api",
+        embedding_model: str = "",
     ) -> int:
         emb_json = json.dumps(embedding) if embedding else ""
         with self._get_conn() as conn:
             cur = conn.cursor()
             cur.execute(
                 """
-                INSERT INTO themes (chat_id, start_pair, end_pair, start_date, end_date, title, synopsis, keywords, embedding, engine, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO themes (chat_id, start_pair, end_pair, start_date, end_date, title, synopsis, keywords, embedding, engine, embedding_model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(chat_id),
@@ -68854,6 +73881,7 @@ class NexusThemesDB:
                     keywords.strip(),
                     emb_json,
                     engine,
+                    embedding_model or "",
                     int(time.time()),
                 ),
             )
@@ -68871,12 +73899,18 @@ class NexusThemesDB:
             conn.commit()
             return theme_id
 
-    def update_theme_embedding(self, theme_id: int, embedding: List[float], engine: str = "api"):
+    def update_theme_embedding(
+        self,
+        theme_id: int,
+        embedding: List[float],
+        engine: str = "api",
+        embedding_model: str = "",
+    ):
         emb_json = json.dumps(embedding)
         with self._get_conn() as conn:
             conn.execute(
-                "UPDATE themes SET embedding = ?, engine = ? WHERE id = ?",
-                (emb_json, engine, theme_id),
+                "UPDATE themes SET embedding = ?, engine = ?, embedding_model = ? WHERE id = ?",
+                (emb_json, engine, embedding_model or "", theme_id),
             )
             conn.commit()
 
@@ -68977,6 +74011,8 @@ class NexusThemesDB:
 
     def rewrite_theme(self, theme_id: int, **fields) -> None:
         fields["embedding"] = json.dumps(fields["embedding"]) if fields.get("embedding") else None
+        if "embedding_model" in fields:
+            fields["embedding_model"] = str(fields["embedding_model"] or "")
         columns = ", ".join(f"{name} = ?" for name in fields)
         with self._get_conn() as conn:
             conn.execute(f"UPDATE themes SET {columns}, stale = 0 WHERE id = ?", (*fields.values(), theme_id))
@@ -69050,6 +74086,8 @@ class NexusThemesDB:
                 emb = json.loads(row["embedding"])
             except Exception:
                 emb = []
+        keys = row.keys()
+        embedding_model = row["embedding_model"] if "embedding_model" in keys and row["embedding_model"] else ""
         return ThemeRecord(
             id=row["id"],
             chat_id=row["chat_id"],
@@ -69064,21 +74102,31 @@ class NexusThemesDB:
             engine=row["engine"],
             created_at=row["created_at"],
             stale=bool(row["stale"]),
+            embedding_model=embedding_model,
         )
 
 
 class NexusEmbeddingsEngine:
 
+    LOCAL_MODEL_ID = "local:rubert-tiny2-int8"
+
     def __init__(self, models_dir: str = MODELS_DIR):
         self.models_dir = models_dir
         self._local_session = None
         self._local_tokenizer = None
+        self._model_lock = threading.Lock()
 
     def is_local_model_available(self) -> bool:
         if not os.path.isdir(self.models_dir):
             return False
         model_file = os.path.join(self.models_dir, "model.onnx")
-        return os.path.isfile(model_file) and os.path.getsize(model_file) > 10 * 1024 * 1024
+        tok_file = os.path.join(self.models_dir, "tokenizer.json")
+        return (
+            os.path.isfile(model_file)
+            and os.path.getsize(model_file) > 10 * 1024 * 1024
+            and os.path.isfile(tok_file)
+            and os.path.getsize(tok_file) > 0
+        )
 
     def get_local_model_info(self) -> dict:
         is_avail = self.is_local_model_available()
@@ -69096,34 +74144,102 @@ class NexusEmbeddingsEngine:
             "description": "Русскоязычная квантованная ONNX-модель DeepPavlov/cointegrated (27.8 МБ, 312 dims).",
         }
 
+    @staticmethod
+    def _download_file(url: str, dest: str, timeout: int = 120, chunk_size: int = 65536) -> None:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"User-Agent": "GeminiNexus/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+
+    def _publish_model_staging(self, staging_dir: str) -> None:
+        target = os.path.abspath(self.models_dir)
+        parent = os.path.dirname(target) or "."
+        backup_dir = ""
+        if os.path.exists(target):
+            backup_dir = tempfile.mkdtemp(prefix=".models-old-", dir=parent)
+            os.rmdir(backup_dir)
+            os.replace(target, backup_dir)
+        try:
+            os.replace(staging_dir, target)
+        except BaseException:
+            if backup_dir and os.path.exists(backup_dir) and not os.path.exists(target):
+                with contextlib.suppress(OSError):
+                    os.replace(backup_dir, target)
+            raise
+        if backup_dir and os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
     async def download_local_model(self, progress_callback: Optional[Callable[[str], Any]] = None) -> bool:
-        def _do_download():
-            import subprocess
-            import urllib.request
-            os.makedirs(self.models_dir, exist_ok=True)
+        import subprocess
+
+        async def _emit(stage: str) -> None:
+            if not progress_callback:
+                return
+            try:
+                res = progress_callback(stage)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.debug(f"progress_callback failed: {e}")
+
+        def _prepare_env() -> None:
             try:
                 import onnxruntime
                 import tokenizers
             except ImportError:
-                subprocess.run([sys.executable, "-m", "pip", "install", "onnxruntime", "tokenizers"], check=True)
-            model_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/resolve/main/onnx/rubert-tiny2-int8.onnx"
-            model_path = os.path.join(self.models_dir, "model.onnx")
-            urllib.request.urlretrieve(model_url, model_path)
-            tok_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/raw/main/tokenizer.json"
-            tok_path = os.path.join(self.models_dir, "tokenizer.json")
-            urllib.request.urlretrieve(tok_url, tok_path)
-            return True
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "onnxruntime", "tokenizers"],
+                    check=True,
+                    timeout=300,
+                )
 
-        return await asyncio.to_thread(_do_download)
+        def _download_and_publish_pair() -> None:
+            model_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/resolve/main/onnx/rubert-tiny2-int8.onnx"
+            tok_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/raw/main/tokenizer.json"
+            with self._model_lock:
+                target = os.path.abspath(self.models_dir)
+                parent = os.path.dirname(target) or "."
+                os.makedirs(parent, exist_ok=True)
+                staging_dir = tempfile.mkdtemp(prefix=".staging-", dir=parent)
+                try:
+                    model_tmp = os.path.join(staging_dir, "model.onnx")
+                    tok_tmp = os.path.join(staging_dir, "tokenizer.json")
+                    self._download_file(model_url, model_tmp)
+                    self._download_file(tok_url, tok_tmp)
+                    if not (os.path.isfile(model_tmp) and os.path.getsize(model_tmp) > 10 * 1024 * 1024):
+                        raise RuntimeError("Downloaded model.onnx is incomplete")
+                    if not (os.path.isfile(tok_tmp) and os.path.getsize(tok_tmp) > 0):
+                        raise RuntimeError("Downloaded tokenizer.json is empty")
+                    self._publish_model_staging(staging_dir)
+                    self._local_session = None
+                    self._local_tokenizer = None
+                finally:
+                    if os.path.exists(staging_dir):
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        await _emit("Checking dependencies (onnxruntime, tokenizers)...")
+        await asyncio.to_thread(_prepare_env)
+        await _emit("Downloading model.onnx and tokenizer.json...")
+        await asyncio.to_thread(_download_and_publish_pair)
+        await _emit("Local embedding model ready.")
+        return True
 
     def delete_local_model(self) -> bool:
-        self._local_session = None
-        self._local_tokenizer = None
-        if os.path.exists(self.models_dir):
-            import shutil
-            shutil.rmtree(self.models_dir, ignore_errors=True)
-            return True
-        return False
+        with self._model_lock:
+            self._local_session = None
+            self._local_tokenizer = None
+            if os.path.exists(self.models_dir):
+                try:
+                    shutil.rmtree(self.models_dir)
+                except OSError as e:
+                    logger.warning(f"Failed to delete local model directory {self.models_dir}: {e}")
+                return not os.path.exists(self.models_dir)
+            return False
 
     async def get_embedding(
         self,
@@ -69132,41 +74248,65 @@ class NexusEmbeddingsEngine:
         google_api_key: Optional[str] = None,
         openai_api_key: Optional[str] = None,
     ) -> List[float]:
+        emb, _ = await self.get_embedding_with_model(
+            text,
+            engine=engine,
+            google_api_key=google_api_key,
+            openai_api_key=openai_api_key,
+        )
+        return emb
+
+    async def get_embedding_with_model(
+        self,
+        text: str,
+        engine: str = "api",
+        google_api_key: Optional[str] = None,
+        openai_api_key: Optional[str] = None,
+    ) -> Tuple[List[float], str]:
         text = str(text or "").strip()
         if not text:
-            return []
+            return [], ""
 
-        if engine == "local" and self.is_local_model_available():
-            try:
-                return await self._get_local_embedding(text)
-            except Exception as e:
-                logger.warning(f"Local ONNX embedding failed: {e}, falling back to API")
+        if engine == "local":
+            if self.is_local_model_available():
+                try:
+                    emb = await self._get_local_embedding(text)
+                    if emb:
+                        return emb, self.LOCAL_MODEL_ID
+                except Exception as e:
+                    logger.warning(f"Local ONNX embedding failed: {e}")
+            return [], ""
+
+        if engine == "fts":
+            return [], ""
 
         if google_api_key:
             try:
-                emb = await self._get_google_embedding(text, google_api_key)
+                emb, model_id = await self._get_google_embedding_with_model(text, google_api_key)
                 if emb:
-                    return emb
+                    return emb, model_id
             except Exception as e:
                 logger.warning(f"Google GenAI embedding failed: {e}")
 
         if openai_api_key:
             try:
-                emb = await self._get_openai_embedding(text, openai_api_key)
+                emb, model_id = await self._get_openai_embedding_with_model(text, openai_api_key)
                 if emb:
-                    return emb
+                    return emb, model_id
             except Exception as e:
                 logger.warning(f"OpenAI embedding failed: {e}")
 
         if self.is_local_model_available():
             try:
-                return await self._get_local_embedding(text)
+                emb = await self._get_local_embedding(text)
+                if emb:
+                    return emb, self.LOCAL_MODEL_ID
             except Exception as e:
                 logger.warning(f"Fallback to local ONNX failed: {e}")
 
-        return []
+        return [], ""
 
-    async def _get_google_embedding(self, text: str, api_key: str) -> List[float]:
+    async def _get_google_embedding_with_model(self, text: str, api_key: str) -> Tuple[List[float], str]:
         def _call_sync():
             from google import genai
             client = genai.Client(api_key=api_key)
@@ -69174,27 +74314,31 @@ class NexusEmbeddingsEngine:
                 try:
                     res = client.models.embed_content(model=m, contents=text)
                     if hasattr(res, "embedding") and hasattr(res.embedding, "values"):
-                        return list(res.embedding.values)
+                        return list(res.embedding.values), f"google:{m}"
                     if hasattr(res, "embeddings") and res.embeddings:
-                        return list(res.embeddings[0].values)
+                        return list(res.embeddings[0].values), f"google:{m}"
                 except Exception:
                     continue
             raise RuntimeError("All Google embedding models failed")
 
         return await asyncio.to_thread(_call_sync)
 
-    async def _get_openai_embedding(self, text: str, api_key: str) -> List[float]:
+    async def _get_openai_embedding_with_model(self, text: str, api_key: str) -> Tuple[List[float], str]:
         def _call_sync():
             import requests
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-            url = "https://api.openai.com/v1/embeddings"
+            model_name = "text-embedding-3-small"
             if api_key.startswith("sk-or-"):
                 url = "https://openrouter.ai/api/v1/embeddings"
-            payload = {"input": text, "model": "text-embedding-3-small"}
+                provider = "openrouter"
+            else:
+                url = "https://api.openai.com/v1/embeddings"
+                provider = "openai"
+            payload = {"input": text, "model": model_name}
             r = requests.post(url, headers=headers, json=payload, timeout=10)
             r.raise_for_status()
             data = r.json()
-            return data["data"][0]["embedding"]
+            return data["data"][0]["embedding"], f"{provider}:{model_name}"
 
         return await asyncio.to_thread(_call_sync)
 
@@ -69210,20 +74354,20 @@ class NexusEmbeddingsEngine:
                 self._local_session = ort.InferenceSession(model_file, opts, providers=["CPUExecutionProvider"])
 
             tok_file = os.path.join(self.models_dir, "tokenizer.json")
-            if os.path.exists(tok_file) and self._local_tokenizer is None:
-                with contextlib.suppress(Exception):
+            if self._local_tokenizer is None:
+                if not os.path.isfile(tok_file) or os.path.getsize(tok_file) <= 0:
+                    raise RuntimeError("Local tokenizer.json unavailable or invalid")
+                try:
                     from tokenizers import Tokenizer
-                    self._local_tokenizer = Tokenizer.from_file(tok_file)
+                    tokenizer = Tokenizer.from_file(tok_file)
+                    tokenizer.enable_truncation(max_length=512)
+                    self._local_tokenizer = tokenizer
+                except Exception as e:
+                    raise RuntimeError("Local tokenizer.json unavailable or invalid") from e
 
-            if self._local_tokenizer:
-                enc = self._local_tokenizer.encode(text)
-                input_ids = np.array([enc.ids], dtype=np.int64)
-                attention_mask = np.array([enc.attention_mask], dtype=np.int64)
-            else:
-                words = text.lower().split()[:64]
-                ids = [101] + [abs(hash(w)) % 30000 + 1000 for w in words] + [102]
-                input_ids = np.array([ids], dtype=np.int64)
-                attention_mask = np.ones_like(input_ids, dtype=np.int64)
+            enc = self._local_tokenizer.encode(text)
+            input_ids = np.array([enc.ids], dtype=np.int64)
+            attention_mask = np.array([enc.attention_mask], dtype=np.int64)
 
             inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
             if "token_type_ids" in [inp.name for inp in self._local_session.get_inputs()]:
@@ -69245,12 +74389,11 @@ class NexusEmbeddingsEngine:
 
     @staticmethod
     def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
-        if not vec1 or not vec2:
+        if not vec1 or not vec2 or len(vec1) != len(vec2):
             return 0.0
-        n = min(len(vec1), len(vec2))
-        dot = sum(vec1[i] * vec2[i] for i in range(n))
-        norm1 = math.sqrt(sum(x * x for x in vec1[:n]))
-        norm2 = math.sqrt(sum(y * y for y in vec2[:n]))
+        dot = sum(a * b for a, b in zip(vec1, vec2))
+        norm1 = math.sqrt(sum(x * x for x in vec1))
+        norm2 = math.sqrt(sum(y * y for y in vec2))
         if norm1 <= 0.0 or norm2 <= 0.0:
             return 0.0
         return dot / (norm1 * norm2)
@@ -69297,7 +74440,9 @@ class NexusThemesEngine:
             synopsis = "Смысловой блок диалога"
             keywords = "память"
 
-        emb = await self._embed(title, synopsis, keywords, engine, google_api_key, openai_api_key)
+        emb, model_id = await self._embed_with_model(
+            title, synopsis, keywords, engine, google_api_key, openai_api_key
+        )
         if still_wanted and not still_wanted():
             return None
 
@@ -69311,7 +74456,8 @@ class NexusThemesEngine:
             synopsis=synopsis,
             keywords=keywords,
             embedding=emb,
-            engine=engine if emb else "fts",
+            engine=self._engine_for_model(emb, model_id, engine),
+            embedding_model=model_id if emb else "",
         )
         return self.db.get_theme(theme_id)
 
@@ -69325,7 +74471,7 @@ class NexusThemesEngine:
                 content = content[:200] + "..."
             dialog_lines.append(f"{role}: {content}")
 
-        dialog_sample = "\n".join(dialog_lines[-40:])
+        dialog_sample = "\n".join(dialog_lines)
         prompt = (
             "Ты - библиотекарь долгосрочной памяти. Проанализируй этот блок диалога из 25 пар реплик и верни СТРОГО один валидный JSON:\n"
             "{\n"
@@ -69341,10 +74487,7 @@ class NexusThemesEngine:
             raw_ai = await ask_ai_fn(prompt)
             clean_json = re.sub(r"^```(?:json)?\s*", "", str(raw_ai).strip(), flags=re.IGNORECASE)
             clean_json = re.sub(r"\s*```$", "", clean_json).strip()
-            m = re.search(r"(\{[\s\S]*?\})", clean_json)
-            if m:
-                clean_json = m.group(1)
-            data = json.loads(clean_json)
+            data = _extract_first_json_object(clean_json)
             if not (data.get("title") or data.get("synopsis")):
                 raise ValueError("no title or synopsis in the answer")
             return (
@@ -69356,8 +74499,17 @@ class NexusThemesEngine:
             logger.warning(f"Auto-theme AI generation failed: {e}")
             return None
 
-    async def _embed(self, title, synopsis, keywords, engine, google_api_key, openai_api_key):
-        return await self.embeddings.get_embedding(
+    def _engine_for_model(self, emb: List[float], model_id: str, requested_engine: str) -> str:
+        if not emb:
+            return "fts"
+        if model_id == self.embeddings.LOCAL_MODEL_ID:
+            return "local"
+        return "api" if requested_engine == "local" else requested_engine
+
+    async def _embed_with_model(
+        self, title, synopsis, keywords, engine, google_api_key, openai_api_key
+    ) -> Tuple[List[float], str]:
+        return await self.embeddings.get_embedding_with_model(
             f"{title}. {synopsis}. Ключевые слова: {keywords}",
             engine=engine,
             google_api_key=google_api_key,
@@ -69396,7 +74548,9 @@ class NexusThemesEngine:
                 continue
             title, synopsis, keywords = summary
             title = title or f"Диалог #{found[0][0]}-{found[-1][0]}"
-            emb = await self._embed(title, synopsis, keywords, engine, google_api_key, openai_api_key)
+            emb, model_id = await self._embed_with_model(
+                title, synopsis, keywords, engine, google_api_key, openai_api_key
+            )
             dates = [date for _, date, _ in _dated_pairs(messages) if date]
             self.db.rewrite_theme(
                 theme.id,
@@ -69408,7 +74562,8 @@ class NexusThemesEngine:
                 synopsis=synopsis,
                 keywords=keywords,
                 embedding=emb,
-                engine=engine if emb else "fts",
+                engine=self._engine_for_model(emb, model_id, engine),
+                embedding_model=model_id if emb else "",
             )
             rewritten += 1
         return rewritten, removed, failed
@@ -69437,7 +74592,7 @@ class NexusThemesEngine:
             return []
 
         limit = max(1, min(int(limit or 5), 20))
-        query_emb = await self.embeddings.get_embedding(
+        query_emb, query_model = await self.embeddings.get_embedding_with_model(
             query,
             engine=engine,
             google_api_key=google_api_key,
@@ -69451,12 +74606,17 @@ class NexusThemesEngine:
         scored: List[Tuple[ThemeRecord, float]] = []
         if query_emb:
             for t in themes:
-                if t.embedding:
-                    vec_score = self.embeddings.cosine_similarity(query_emb, t.embedding)
-                    boost = 0.15 if t.id == fts_top_id else (0.08 if t.id in fts_ids else 0.0)
-                    total_score = vec_score + boost
-                    if total_score >= threshold:
-                        scored.append((t, round(min(0.99, total_score), 3)))
+                if (
+                    not t.embedding
+                    or len(t.embedding) != len(query_emb)
+                    or t.embedding_model != query_model
+                ):
+                    continue
+                vec_score = self.embeddings.cosine_similarity(query_emb, t.embedding)
+                boost = 0.15 if t.id == fts_top_id else (0.08 if t.id in fts_ids else 0.0)
+                total_score = vec_score + boost
+                if total_score >= threshold:
+                    scored.append((t, round(min(0.99, total_score), 3)))
             if scored:
                 scored.sort(key=lambda item: item[1], reverse=True)
                 return scored[:limit]
@@ -69505,18 +74665,46 @@ class NexusThemesEngine:
     ) -> int:
         themes = self.db.get_all_themes()
         updated = 0
+        target_model_id: Optional[str] = (
+            self.embeddings.LOCAL_MODEL_ID if engine == "local" else None
+        )
         for t in themes:
-            if force or not t.embedding or len(t.embedding) == 0:
-                text = f"{t.title}. {t.synopsis}. Ключевые слова: {t.keywords}"
-                emb = await self.embeddings.get_embedding(
-                    text,
-                    engine=engine,
-                    google_api_key=google_api_key,
-                    openai_api_key=openai_api_key,
-                )
-                if emb:
-                    self.db.update_theme_embedding(t.id, emb, engine=engine)
-                    updated += 1
+            needs_update = (
+                force
+                or not t.embedding
+                or t.engine != engine
+                or (target_model_id is not None and t.embedding_model != target_model_id)
+            )
+            if not needs_update and target_model_id is not None:
+                continue
+
+            text = f"{t.title}. {t.synopsis}. Ключевые слова: {t.keywords}"
+            emb, model_id = await self.embeddings.get_embedding_with_model(
+                text,
+                engine=engine,
+                google_api_key=google_api_key,
+                openai_api_key=openai_api_key,
+            )
+            if not emb:
+                if not needs_update:
+                    break
+                continue
+
+            effective_engine = self._engine_for_model(emb, model_id, engine)
+            if engine == "local" and model_id != self.embeddings.LOCAL_MODEL_ID:
+                continue
+            if target_model_id is None and effective_engine == engine:
+                if model_id:
+                    target_model_id = model_id
+                    if not needs_update and t.embedding_model == target_model_id:
+                        continue
+                elif not needs_update:
+                    break
+
+            if not force and t.engine == effective_engine and t.embedding_model == model_id and t.embedding:
+                continue
+            self.db.update_theme_embedding(t.id, emb, engine=effective_engine, embedding_model=model_id)
+            updated += 1
         return updated
 
     def next_chunk(self, chat_id: str, history: List[dict]) -> Optional[Tuple[int, int, List[dict]]]:
@@ -71929,6 +77117,7 @@ try:
     from gnx.ui import text as gnx_part_ui_text
     from gnx.bridge import tg_tools as gnx_tg_tools
     from gnx.ui import gcfg_panels as gnx_gcfg_panels
+    from gnx.ui import model_picker as gnx_model_picker
     from gnx.ui import gsubs_panels as gnx_gsubs_panels
     from gnx.ui import gorch_panels as gnx_gorch_panels
     from gnx.ui import advanced_panels as gnx_advanced_panels
@@ -72031,6 +77220,7 @@ logger.addHandler(_gemini_topic_handler)
 class GeminiNexus(
     gnx_tg_tools.TelegramToolsMixin,
     gnx_gcfg_panels.GcfgPanelsMixin,
+    gnx_model_picker.ModelPickerMixin,
     gnx_gsubs_panels.GsubsPanelsMixin,
     gnx_gorch_panels.GorchPanelsMixin,
     gnx_advanced_panels.AdvancedSettingsMixin,
@@ -72149,8 +77339,8 @@ class GeminiNexus(
         "cfg_show_thought_summaries_doc": "Показывать безопасные thought summaries Gemini, если API их вернул.",
         "cfg_show_grounding_sources_doc": "Добавлять источники из Grounding/URL Context в ответ.",
         "cfg_deep_research_agent_doc": "Deep Research агент: быстрый или max preview.",
-        "cfg_deep_research_timeout_doc": "Таймаут .gresearch в секундах.",
-        "cfg_deep_research_poll_doc": "Интервал polling для .gresearch в секундах.",
+        "cfg_deep_research_timeout_doc": "Таймаут .ggen research в секундах.",
+        "cfg_deep_research_poll_doc": "Интервал polling для .ggen research в секундах.",
         "cfg_global_memory_doc": "Включить ОБЩУЮ память для всех чатов.",
         "cfg_inline_pagination_doc": "Использовать инлайн-кнопки для длинных ответов.",
         "cfg_auto_model_doc": "Автоматически подбирать лучшую модель под провайдера, медиа и тип задачи.",
@@ -72197,12 +77387,12 @@ class GeminiNexus(
         "auto_mode_off": "🎭 <b>Режим авто-ответа выключен в этом чате.</b>",
         "auto_mode_chats_title": "🎭 <b>Чаты с активным авто-ответом ({}):</b>",
         "no_auto_mode_chats": "ℹ️ Нет чатов с включенным режимом авто-ответа.",
-        "auto_mode_usage": "ℹ️ <b>Использование:</b> <code>.gauto on/off или[id/username] [on/off]</code>",
+        "auto_mode_usage": "ℹ️ <b>Использование:</b> <code>.ggen auto on/off или[id/username] [on/off]</code>",
         "gauto_chat_not_found": "🚫 <b>Не удалось найти чат:</b> <code>{}</code>",
         "gauto_state_updated": "🎭 <b>Режим авто-ответа для чата {} {}</b>",
         "gauto_enabled": "включен",
         "gauto_disabled": "выключен",
-        "gch_usage": "ℹ️ <b>Использование:</b>\n<code>.gch <кол-во> <вопрос></code>\n<code>.gch <id чата> <кол-во> <вопрос></code>",
+        "gch_usage": "ℹ️ <b>Использование:</b>\n<code>.ggen ch <кол-во> <вопрос></code>\n<code>.ggen ch <id чата> <кол-во> <вопрос></code>",
         "gch_processing": '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Анализирую {} сообщений...</b>',
         "gch_result_caption": "Анализ последних {} сообщений",
         "gch_result_caption_from_chat": "Анализ последних {} сообщений из чата <b>{}</b>",
@@ -72222,7 +77412,7 @@ class GeminiNexus(
             "<code>.gcfg tools sources on/off</code> - источники"
         ),
         "gresearch_usage": (
-            "ℹ️ <b>Deep Research:</b> <code>.gresearch [--max] [--plan] [--viz] запрос</code>\n"
+            "ℹ️ <b>Deep Research:</b> <code>.ggen research [--max] [--plan] [--viz] запрос</code>\n"
             "• <code>--max</code> - Deep Research Max\n"
             "• <code>--plan</code> - сначала вернуть план исследования\n"
             "• <code>--viz</code> - разрешить графики/визуализации"
@@ -72233,7 +77423,7 @@ class GeminiNexus(
         "gme_chat_not_found": "🚫 <b>Не удалось найти чат для экспорта:</b> <code>{}</code>",
         "gme_sent_to_saved": "💾 История экспортирована в избранное.",
         "new_sdk_missing": "⚠️ <b>Для работы поиска (Grounding) нужна библиотека google-genai.</b>\nВыполните: <code>pip install google-genai</code>",
-        "gprompt_usage": "ℹ️ <b>Использование:</b>\n<code>.gprompt <текст/пресет></code> - установить.\n<code>.gprompt -c</code> - очистить.\n<code>.gpresets</code> - база пресетов.",
+        "gprompt_usage": "ℹ️ <b>Использование:</b>\n<code>.gmem prompt <текст/пресет></code> - установить.\n<code>.gmem prompt -c</code> - очистить.\n<code>.gmem presets</code> - база пресетов.",
         "gprompt_updated": "✅ <b>Системный промпт обновлен!</b>\nДлина: {} симв.",
         "gprompt_cleared": "🗑 <b>Системный промпт очищен.</b>",
         "gprompt_current": "📝 <b>Текущий системный промпт:</b>",
@@ -72242,10 +77432,10 @@ class GeminiNexus(
         "gprompt_not_text": "❗️ Это не похоже на текстовый файл.(txt)",
         "gpresets_usage": (
             "ℹ️ <b>Управление пресетами:</b>\n"
-            "• <code>.gpresets save [Имя] текст</code> - сохранить (имя в скобках, если с пробелами).\n"
-            "• <code>.gpresets load 1</code> или <code>имя</code> - загрузить по номеру/имени.\n"
-            "• <code>.gpresets del 1</code> или <code>имя</code> - удалить.\n"
-            "• <code>.gpresets list</code> - список."
+            "• <code>.gmem presets save [Имя] текст</code> - сохранить (имя в скобках, если с пробелами).\n"
+            "• <code>.gmem presets load 1</code> или <code>имя</code> - загрузить по номеру/имени.\n"
+            "• <code>.gmem presets del 1</code> или <code>имя</code> - удалить.\n"
+            "• <code>.gmem presets list</code> - список."
         ),
         "gpreset_loaded": "✅ <b>Установлен пресет:</b> [<code>{}</code>]\nДлина: {} симв.",
         "gpreset_saved": "💾 <b>Пресет сохранен!</b>\n🏷 <b>Имя:</b> {}\n№ <b>Индекс:</b> {}",
@@ -72267,7 +77457,7 @@ class GeminiNexus(
         "cfg_qwen_cli_yolo_doc": "YOLO-режим Qwen CLI (пропускать подтверждения).",
         "cfg_qwen_cli_system_prompt_doc": "Системный промпт для Qwen CLI.",
         "gimg_process": '<tg-emoji emoji-id="5330529399064266580">✨</tg-emoji> <b>Генерация...</b>\n🧠 <i>Модель: {model}</i>',
-        "gimg_no_args": "🎨 <b>Введите описание.</b>\nПример: <code>.gimg кот в космосе</code>",
+        "gimg_no_args": "🎨 <b>Введите описание.</b>\nПример: <code>.ggen img кот в космосе</code>",
         "gimg_success": "🖼 <b>Готово!</b>\n🔮 <b>Промпт:</b> <code>{prompt}</code>",
         "gimg_error": "❗️ <b>Ошибка:</b>\n<code>{error}</code>",
         "no_api_key_Openrouter": '❗️ <b>API ключ для OpenRouter не настроен.</b>\nПолучить ключ можно <a href="https://openrouter.ai/settings/keys">здесь</a>.\n<b>Добавьте ключ в конфиге модуля:</b> <code>.cfg gemini Openrouter_api_key</code>',
@@ -72339,7 +77529,7 @@ class GeminiNexus(
         "cfg_auto_model_doc": "プロバイダー、メディア、タスク内容に合わせてモデルを自動選択する。",
         "cfg_model_profile_doc": "モデル選択プロファイル: auto/balanced/fast/reasoning/coding/vision/manual。",
         "cfg_image_model_doc": "画像生成用モデル (例: gemini-3.1-flash-image)。",
-        "cfg_report_as_file_doc": "キーのレポート(.gskey)をテキストではなくファイルとして送信する。",
+        "cfg_report_as_file_doc": "キーのレポート(.ggen skey)をテキストではなくファイルとして送信する。",
         "no_api_key": (
             '❗️ <b>APIキーが設定されていません。</b>\n'
             '<a href="https://aistudio.google.com/app/apikey">こちら</a>から取得できます。\n'
@@ -72383,12 +77573,12 @@ class GeminiNexus(
         "auto_mode_off": "🎭 <b>このチャットの自動応答モードを無効にしました。</b>",
         "auto_mode_chats_title": "🎭 <b>自動応答が有効なチャット一覧 ({}):</b>",
         "no_auto_mode_chats": "ℹ️ 自動応答が有効なチャットはありません。",
-        "auto_mode_usage": "ℹ️ <b>使い方:</b> <code>.gauto on/off</code> または <code>.gauto [ID/ユーザー名] [on/off]</code>",
+        "auto_mode_usage": "ℹ️ <b>使い方:</b> <code>.gcfg auto on/off</code> または <code>.gcfg auto [ID/ユーザー名] [on/off]</code>",
         "gauto_chat_not_found": "🚫 <b>チャットが見つかりません:</b> <code>{}</code>",
         "gauto_state_updated": "🎭 <b>チャット {} の自動応答を {} しました。</b>",
         "gauto_enabled": "有効化",
         "gauto_disabled": "無効化",
-        "gch_usage": "ℹ️ <b>使い方:</b>\n<code>.gch <件数> <質問></code>\n<code>.gch <チャットID> <件数> <質問></code>",
+        "gch_usage": "ℹ️ <b>使い方:</b>\n<code>.ggen ch <件数> <質問></code>\n<code>.ggen ch <チャットID> <件数> <質問></code>",
         "gch_processing": '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>直近 {} 件のメッセージを分析中...</b>',
         "gch_result_caption": "直近 {} 件の分析結果",
         "gch_result_caption_from_chat": "チャット <b>{}</b> の直近 {} 件の分析結果",
@@ -72399,7 +77589,7 @@ class GeminiNexus(
         "gme_chat_not_found": "🚫 <b>エクスポート対象のチャットが見つかりません:</b> <code>{}</code>",
         "gme_sent_to_saved": "💾 履歴を「保存用メッセージ」にエクスポートしました。",
         "new_sdk_missing": "⚠️ <b>検索 (Grounding) 機能には google-genai ライブラリが必要です。</b>\nインストールしてください: <code>pip install google-genai</code>",
-        "gprompt_usage": "ℹ️ <b>使い方:</b>\n<code>.gprompt <テキスト/プリセット></code> - プロンプトを設定。\n<code>.gprompt -c</code> - 消去。\n<code>.gpresets</code> - プリセット一覧。",
+        "gprompt_usage": "ℹ️ <b>使い方:</b>\n<code>.gmem prompt <テキスト/プリセット></code> - プロンプトを設定。\n<code>.gmem prompt -c</code> - 消去。\n<code>.gmem presets</code> - プリセット一覧。",
         "gprompt_updated": "✅ <b>システムプロンプトを更新しました！</b>\n長さ: {} 文字",
         "gprompt_cleared": "🗑 <b>システムプロンプトを消去しました。</b>",
         "gprompt_current": "📝 <b>現在のシステムプロンプト:</b>",
@@ -72408,10 +77598,10 @@ class GeminiNexus(
         "gprompt_not_text": "❗️ テキストファイル(.txt)ではないようです。",
         "gpresets_usage": (
             "ℹ️ <b>プリセット管理:</b>\n"
-            "• <code>.gpresets save [名前] テキスト</code> - 保存 (名前にスペースを含む場合は[ ]で囲む)。\n"
-            "• <code>.gpresets load 1</code> または <code>名前</code> - 番号か名前で読込。\n"
-            "• <code>.gpresets del 1</code> または <code>名前</code> - 削除。\n"
-            "• <code>.gpresets list</code> - 一覧表示。"
+            "• <code>.gmem presets save [名前] テキスト</code> - 保存 (名前にスペースを含む場合は[ ]で囲む)。\n"
+            "• <code>.gmem presets load 1</code> または <code>名前</code> - 番号か名前で読込。\n"
+            "• <code>.gmem presets del 1</code> または <code>名前</code> - 削除。\n"
+            "• <code>.gmem presets list</code> - 一覧表示。"
         ),
         "gpreset_loaded": "✅ <b>プリセットを適用しました:</b> [<code>{}</code>]\n長さ: {} 文字",
         "gpreset_saved": "💾 <b>プリセットを保存しました！</b>\n🏷 <b>名前:</b> {}\n№ <b>番号:</b> {}",
@@ -72426,7 +77616,7 @@ class GeminiNexus(
         "gres_no_global": "ℹ️ <b>グローバルメモリ (Global Memory) は既に空です。</b>",
         "gclear_usage": "ℹ️ <b>使い方:</b> <code>.gmem clear [global/auto]</code>",
         "gimg_process": '<tg-emoji emoji-id="5330529399064266580">✨</tg-emoji> <b>生成中...</b>\n🧠 <i>モデル: {model}</i>',
-        "gimg_no_args": "🎨 <b>プロンプト（指示）を入力してください。</b>\n例: <code>.gimg 宇宙にいる猫</code>",
+        "gimg_no_args": "🎨 <b>プロンプト（指示）を入力してください。</b>\n例: <code>.ggen img 宇宙にいる猫</code>",
         "gimg_success": "🖼 <b>完了！</b>\n🔮 <b>プロンプト:</b> <code>{prompt}</code>",
         "gimg_error": "❗️ <b>エラー:</b>\n<code>{error}</code>",
         "no_api_key_Openrouter": '❗️ <b>OpenRouterのAPIキーが設定されていません。</b>\nキーは<a href="https://openrouter.ai/settings/keys">こちら</a>で取得できます。\n<b>設定コマンド:</b> <code>.cfg gemini Openrouter_api_key</code>',
@@ -73006,7 +78196,7 @@ class GeminiNexus(
     CLI_EFFORT_CHOICES = {
         "agy": ("default", "low", "medium", "high", "xhigh", "max"),
         "claude_code": ("default", "low", "medium", "high", "xhigh", "max"),
-        "codex": ("default", "minimal", "low", "medium", "high", "xhigh"),
+        "codex": ("default", "minimal", "low", "medium", "high", "xhigh", "max"),
         "opencode": ("default", "minimal", "low", "medium", "high", "max"),
     }
 
@@ -73246,7 +78436,7 @@ class GeminiNexus(
                 loader.ConfigValue(
                     "gauto_daily_limit",
                     100,
-                    "Сколько раз в сутки .gauto может обратиться к модели в одном чате (0 = без лимита). "
+                    "Сколько раз в сутки .ggen auto может обратиться к модели в одном чате (0 = без лимита). "
                     "Защищает API-ключи от расхода в активных чатах.",
                     validator=loader.validators.Integer(minimum=0, maximum=100000),
                 ),
@@ -73331,7 +78521,7 @@ class GeminiNexus(
                     "только вызовы обычных действий моста с их проверками и кнопками. Linux/WSL.",
                     validator=loader.validators.Boolean(),
                 ),
-                loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full.", validator=loader.validators.Choice(["lookup", "send", "manage", "full"])),
+                loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full / eval (только Heroku eval без моста).", validator=loader.validators.Choice(["lookup", "send", "manage", "full", "eval"])),
                 loader.ConfigValue("bridge_confirm_threshold", "medium", "С какого уровня спрашивать подтверждение: low / medium / high / never (yolo).", validator=loader.validators.Choice(["low", "medium", "high", "never", "off", "yolo"])),
                 loader.ConfigValue("api_bridge", True, "Мост для API-провайдеров (Gemini API, OpenAI, …): Telegram-инструменты в запросе. Выключи для слабых моделей или ради экономии токенов. У CLI-агентов и Custom свои настройки.", validator=loader.validators.Boolean()),
                 loader.ConfigValue("api_yolo", False, "YOLO для API-провайдеров (Gemini API, OpenAI, …): действия в Telegram без кнопки подтверждения. У CLI-агентов свой YOLO (cli_yolo).", validator=loader.validators.Boolean()),
@@ -73370,7 +78560,7 @@ class GeminiNexus(
                 loader.ConfigValue(
                     "keycheck_proxy",
                     "",
-                    "Прокси только для проверки ключей (.gskey): http://host:port, socks5://host:port или tg://socks?... MTProto tg://proxy для HTTP API не подходит.",
+                    "Прокси только для проверки ключей (.ggen skey): http://host:port, socks5://host:port или tg://socks?... MTProto tg://proxy для HTTP API не подходит.",
                     validator=loader.validators.Hidden(),
                 ),
                 loader.ConfigValue("check_keys_timeout", 20, "Таймаут одной проверки ключа (сек).", validator=loader.validators.Integer(minimum=3, maximum=120)),
@@ -73489,18 +78679,24 @@ class GeminiNexus(
     _LEGACY_DB_OWNER = "Gemini"
 
     def config_complete(self, *args, **kwargs):
-        with contextlib.suppress(Exception):
-            super().config_complete(*args, **kwargs)
-        with contextlib.suppress(Exception):
-            self._migrate_legacy_options()
-        with contextlib.suppress(Exception):
-            self._migrate_removed_gemini_cli()
-        with contextlib.suppress(Exception):
-            self._migrate_retired_image_model()
-        with contextlib.suppress(Exception):
-            self._normalize_stored_newlines()
-        with contextlib.suppress(Exception):
-            self._drop_redundant_config_save_markers()
+        super_complete = getattr(super(), "config_complete", None)
+        steps = [
+            ("_migrate_legacy_options", self._migrate_legacy_options),
+            ("_migrate_removed_gemini_cli", self._migrate_removed_gemini_cli),
+            ("_migrate_retired_image_model", self._migrate_retired_image_model),
+            ("_normalize_stored_newlines", self._normalize_stored_newlines),
+            ("_drop_redundant_config_save_markers", self._drop_redundant_config_save_markers),
+        ]
+        if callable(super_complete):
+            try:
+                super_complete(*args, **kwargs)
+            except Exception as exc:
+                logger.warning("Gemini: config_complete step super.config_complete failed (%s)", type(exc).__name__)
+        for name, fn in steps:
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning("Gemini: config_complete step %s failed (%s)", name, type(exc).__name__)
 
     def _normalize_stored_newlines(self) -> list:
         fixed = []
@@ -73685,32 +78881,26 @@ class GeminiNexus(
         except Exception as exc:
             logger.debug("Gemini: legacy DB cleanup skipped: %s", exc)
 
-    async def client_ready(self, client, db):
-        self.client = client
-        self.db = db
-        self._register_secret_source()
-        self.me = await client.get_me()
-        self._request_sessions: dict = {}
-        self._chat_running: set = set()
-        with contextlib.suppress(Exception):
-            self._import_legacy_gemini_db()
-        if hasattr(self, "__source__") and self.__source__:
-            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
-            if "# meta banner:" not in self.__source__:
-                self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
-            else:
-                self.__source__ = re.sub(
-                    r"# ?meta banner: ?.+",
-                    f"# meta banner: {banner_url}",
-                    self.__source__,
-                )
+    def _patch_module_meta(self) -> None:
+        if not (hasattr(self, "__source__") and self.__source__):
+            return
+        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
+        if "# meta banner:" not in self.__source__:
+            self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
+        else:
             self.__source__ = re.sub(
-                r"# ?meta developer: ?.+",
-                "# meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)",
+                r"# ?meta banner: ?.+",
+                f"# meta banner: {banner_url}",
                 self.__source__,
             )
-            self.heroku_meta_banner = banner_url
-        self._apply_timezone_env()
+        self.__source__ = re.sub(
+            r"# ?meta developer: ?.+",
+            "# meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)",
+            self.__source__,
+        )
+        self.heroku_meta_banner = banner_url
+
+    def _init_storage_and_memory(self) -> None:
         self.automod_chats: set = set(self.db.get(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, []))
         self.automod_rules: dict = self.db.get(self.strings["name"], DB_GEMINI_AUTOMOD_RULES_KEY, {})
         if not GOOGLE_AVAILABLE:
@@ -73758,6 +78948,8 @@ class GeminiNexus(
             self.themes_engine = nexus_themes_engine.NexusThemesEngine()
         else:
             self.themes_engine = None
+
+    def _init_cli_pools_and_mcp(self) -> None:
         if nexus_agy_pool:
             self.agy_pool = nexus_agy_pool.NexusAgyPool()
             self.agy_pool.sandbox_wrap = self._agy_sandbox_wrap_sync
@@ -73803,6 +78995,8 @@ class GeminiNexus(
                 self._sync_mcp_tools_json_files()
         else:
             self.custom_mcp = None
+
+    def _init_provider_models_and_stats(self) -> None:
         self.pager_cache = self._load_pager_cache_from_db()
         self.gimg_sessions = {}
         with _reported("removing the history copy left in the userbot database"):
@@ -73852,6 +79046,8 @@ class GeminiNexus(
             self.db.set(self.strings["name"], DB_KEY_MAP_KEY, self.key_model_map)
         if not self.api_keys:
             logger.warning("Gemini: API ключ(и) не настроен(ы)!")
+
+    async def _init_log_topic_and_background_tasks(self) -> None:
         global _gemini_log_client, _gemini_log_channel, _gemini_log_topic_id
         try:
             asset_channel = self._db.get("heroku.forums", "channel_id", 0)
@@ -73905,6 +79101,22 @@ class GeminiNexus(
             self._claude_token_task = asyncio.create_task(self._claude_token_loop())
         with contextlib.suppress(Exception):
             self._agy_cleanup_task = asyncio.create_task(self._agy_cleanup_loop())
+
+    async def client_ready(self, client, db):
+        self.client = client
+        self.db = db
+        self._register_secret_source()
+        self.me = await client.get_me()
+        self._request_sessions: dict = {}
+        self._chat_running: set = set()
+        with contextlib.suppress(Exception):
+            self._import_legacy_gemini_db()
+        self._patch_module_meta()
+        self._apply_timezone_env()
+        self._init_storage_and_memory()
+        self._init_cli_pools_and_mcp()
+        self._init_provider_models_and_stats()
+        await self._init_log_topic_and_background_tasks()
 
     _WELCOME_DB_KEY = "welcome_v1"
     _WELCOME_TRIES_KEY = "welcome_tries"
@@ -74096,7 +79308,7 @@ class GeminiNexus(
 
     _RICH_ICON_PROMPT = "5116468787377341336"
     _RICH_ICON_LOG_OK = "5123248930124989216"
-    _RICH_ICON_LOG_ERR = "5273914604752216432"
+    _RICH_ICON_LOG_ERR = "5287611315588707430"
 
     _RICH_CODE_LANGS = frozenset("""
         python py python3 js javascript mjs ts typescript jsx tsx json json5 jsonc bash sh shell zsh fish console
@@ -74140,11 +79352,7 @@ class GeminiNexus(
 
     _ORCH_TRACE_PER_PAGE = 2
 
-    @loader.command(
-        ru_doc="Информация о модуле GeminiNexus (архитектура и статус)."
-    )
-    async def ginfo(self, message: Message):
-        """О модуле: возможности и основные команды."""
+    async def ginfo(self, message: Message, raw_args: str = None):
         ver = ".".join(map(str, __version__)) if isinstance(__version__, (list, tuple)) else str(__version__)
         banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
         prefix = utils.escape_html(self.get_prefix())
@@ -74171,24 +79379,24 @@ class GeminiNexus(
                 "Perplexity, Groq, xAI, NVIDIA, Cohere, любой OpenAI-совместимый.",
                 "• <b>CLI:</b> Antigravity, Claude Code, Codex (по подписке или API-ключу), "
                 "OpenCode, Copilot CLI, Qwen Code.",
-                f"• {c('gcfg')} - настройки, {c('gauth')} - выбор провайдера и входа, "
-                f"{c('gsubs')} - подписки и лимиты, {c('gskey')} - проверка ключей.",
+                f"• {c('gcfg')} - настройки, {c('gcfg auth')} - выбор провайдера и входа, "
+                f"{c('gsubs')} - подписки и лимиты, {c('gcfg keys')} - проверка ключей.",
                 f"• {c('gorch')} - несколько моделей вместе: совет, конвейер, делегирование.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5332655631214088416">🤔</tg-emoji> Диалог и память',
                 f"• {c('g')} - запрос с памятью: текст, реплай, фото, видео, аудио, документы. "
-                f"{c('gask')} - без памяти, {c('gch')} - разбор чата, {c('gcode')} - ответ файлом.",
-                f"• {c('gmem')} - история (поиск, экспорт), {c('gwindow')} - скользящее окно, "
-                f"{c('gcompact')} - сжать контекст.",
-                f"• {c('gnotes')} - заметки ИИ, {c('gkb')} - база знаний, {c('gthemes')} - память по темам.",
-                f"• {c('gprompt')} / {c('gpresets')} - системный промпт, {c('gskills')} - навыки.",
+                f"{c('gask')} - без памяти, {c('ggen ch')} - разбор чата, {c('ggen code')} - ответ файлом.",
+                f"• {c('gmem')} - история (поиск, экспорт), {c('gmem window')} - скользящее окно, "
+                f"{c('gmem compact')} - сжать контекст.",
+                f"• {c('gmem notes')} - заметки ИИ, {c('gmem kb')} - база знаний, {c('gmem themes')} - память по темам.",
+                f"• {c('gmem prompt')} / {c('gmem presets')} - системный промпт, {c('gcfg skills')} - навыки.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5332444344592926702">👩\u200d💻</tg-emoji> Telegram и MCP',
                 "• Модель читает и ищет по чатам, отправляет и пересылает, модерирует. Платежи и звёзды закрыты.",
                 f"• Мало данных - спросит кнопками в чате; ответить фото, файлом или голосовым: {c('gans')}.",
-                f"• CLI-агенты получают те же инструменты через локальный MCP, {c('gmcp')} - свои MCP-тулы.",
+                f"• CLI-агенты получают те же инструменты через локальный MCP, {c('gcfg mcp')} - свои MCP-тулы.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji> Сеть',
@@ -74196,12 +79404,12 @@ class GeminiNexus(
                 "аккаунтов, Antigravity Unlocker.",
                 "• Защита страны: из РФ и других закрытых стран запросы к Claude, Codex, Copilot, Anthropic и "
                 "OpenAI не уходят - чтобы не получить бан.",
-                f"• Адрес прокси на экране скрыт. {c('gproxy')} - прокси для проверки ключей.",
+                f"• Адрес прокси на экране скрыт. {c('gcfg proxy')} - прокси для проверки ключей.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5408921580237522074">🎨</tg-emoji> Медиа',
-                f"• {c('gimg')} - картинки, {c('gmusic')} - музыка (Lyria), {c('g3d')} - 3D (TRELLIS).",
-                f"• {c('gresearch')} - глубокое исследование (Gemini Deep Research).",
+                f"• {c('ggen img')} - картинки, {c('ggen music')} - музыка (Lyria), {c('ggen 3d')} - 3D (TRELLIS).",
+                f"• {c('ggen research')} - глубокое исследование (Gemini Deep Research).",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5404870695932956023">🛡️</tg-emoji> Безопасность',
@@ -74211,10 +79419,10 @@ class GeminiNexus(
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5118686540985271080">🧰</tg-emoji> Сервис',
-                f"• {c('gauto')} - автоответ в чатах (только API-ключи), {c('gauto')} <code>mod</code> - ИИ-модерация.",
-                f"• {c('gtheme')} - оформление, {c('tgp')} - премиум-эмодзи; Rich-разметка: {c('gcfg')} → «⚙️ Общие».",
-                f"• {c('gstop')} - стоп, {c('gstat')} - статистика, {c('gdoctor')} - диагностика, "
-                f"{c('gsh')} - все команды.",
+                f"• {c('gcfg auto')} - автоответ в чатах (только API-ключи), {c('gcfg auto')} <code>mod</code> - ИИ-модерация.",
+                f"• {c('gcfg theme')} - оформление, {c('gcfg tgp')} - премиум-эмодзи; Rich-разметка: {c('gcfg')} → «⚙️ Общие».",
+                f"• {c('gstop')} - стоп, {c('gcfg stat')} - статистика, {c('gcfg doctor')} - диагностика, "
+                f"{c('gcfg map')} - все команды, {c('ggen')} - меню расширенных.",
             ),
         ]
 

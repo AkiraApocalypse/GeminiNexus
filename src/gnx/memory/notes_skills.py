@@ -2,6 +2,7 @@
 
 import re
 import time
+import datetime
 import contextlib
 from heroku import utils
 from heroku.inline.types import InlineCall
@@ -162,13 +163,13 @@ class MemoryNotesSkillsMixin:
             "   ```",
             "4. **Удаление навыка**: `{\"action\": \"session.skill.delete\", \"name\": \"имя_или_номер\"}`.\n",
             "## 2. Управление через Telegram",
-            "- `.gskills` - список всех сохранённых навыков с их номерами.",
-            "- `.gskills show <номер/имя>` - детальный просмотр инструкции навыка.",
-            "- `.gskills del <номер/имя>` - **удаление навыка по номеру** (например, `.gskills del 1`) или по имени.",
-            "- `.gskills add <имя> <описание> | <инструкция>` - ручное добавление навыка.",
-            "- `.gskills clear` - полная очистка библиотеки.",
-            "- `.gskills export` - экспорт всех навыков и настроек моста в файл `.json`.",
-            "- `.gskills import` - импорт из файла (ответом на сообщение).\n",
+            "- `.ggen skills` - список всех сохранённых навыков с их номерами.",
+            "- `.ggen skills show <номер/имя>` - детальный просмотр инструкции навыка.",
+            "- `.ggen skills del <номер/имя>` - **удаление навыка по номеру** (например, `.ggen skills del 1`) или по имени.",
+            "- `.ggen skills add <имя> <описание> | <инструкция>` - ручное добавление навыка.",
+            "- `.ggen skills clear` - полная очистка библиотеки.",
+            "- `.ggen skills export` - экспорт всех навыков и настроек моста в файл `.json`.",
+            "- `.ggen skills import` - импорт из файла (ответом на сообщение).\n",
             "---\n",
             "## 3. Реестр активных навыков\n",
         ]
@@ -362,6 +363,34 @@ class MemoryNotesSkillsMixin:
         text = text.replace(SECRETS_DIRECTIVE_RU, "").strip()
         return f"{text}\n\n{SECRETS_DIRECTIVE_RU}" if text else SECRETS_DIRECTIVE_RU
 
+    def _current_time_directive(self) -> str:
+        tz = None
+        if hasattr(self, "_get_user_tz"):
+            with contextlib.suppress(Exception):
+                tz = self._get_user_tz()
+        if tz is None:
+            tz = datetime.timezone.utc
+        now = datetime.datetime.now(tz)
+        raw_offset = now.strftime("%z")
+        if len(raw_offset) == 5 and raw_offset[0] in ("+", "-"):
+            offset_str = f"UTC{raw_offset[:3]}:{raw_offset[3:]}"
+        else:
+            offset_str = "UTC"
+        weekdays = (
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота",
+            "воскресенье",
+        )
+        weekday = weekdays[now.weekday()]
+        return (
+            f"[CURRENT_TIME]: {now.strftime('%Y-%m-%d %H:%M')} ({weekday}, {offset_str}). "
+            "Используй это локальное время пользователя, а не системное/UTC время среды."
+        )
+
     def _enrich_system_instruction(self, base_instruct: str, history_key: str, memory: bool = True) -> str:
         sys_instruct = (base_instruct.strip() if isinstance(base_instruct, str) else "") or ""
 
@@ -383,7 +412,7 @@ class MemoryNotesSkillsMixin:
 
         if memory and getattr(self, "themes_engine", None) and self.config.get("vector_memory", True):
             vec_guide = (
-                "\n\n[ARCHIVE_MEMORY]: Для поиска старых диалогов вне окна (.gthemes) вызывай "
+                "\n\n[ARCHIVE_MEMORY]: Для поиска старых диалогов вне окна (.gmem themes) вызывай "
                 "{\"action\": \"session.memory.search\", \"query\": \"...\", \"limit\": 5} "
                 "или чтение главы {\"action\": \"session.memory.search\", \"theme_id\": N}."
             )
@@ -409,6 +438,10 @@ class MemoryNotesSkillsMixin:
             )
             sys_instruct = (sys_instruct + rich_guide) if sys_instruct else rich_guide.strip()
 
+        if "[CURRENT_TIME]:" not in sys_instruct:
+            time_block = self._current_time_directive()
+            sys_instruct = (sys_instruct + f"\n\n{time_block}") if sys_instruct else time_block
+
         return self._with_secrets_directive(sys_instruct)
 
     def _gnotes_view(self, chat_key: str) -> tuple:
@@ -422,7 +455,7 @@ class MemoryNotesSkillsMixin:
                     "A I  •  N O T E S",
                     [[
                         f"{note_icon} <b>Личные заметки ИИ:</b> [0/{max_notes}]",
-                        "<i>Заметок пока нет. Добавьте вручную:</i> <code>.gnotes add текст</code>",
+                        "<i>Заметок пока нет. Добавьте вручную:</i> <code>.gmem notes add текст</code>",
                     ]],
                 )
             else:
@@ -430,10 +463,11 @@ class MemoryNotesSkillsMixin:
                     f"{note_icon} <b>Личные заметки ИИ (память вне окна):</b> [0/{max_notes}]\n\n"
                     f"<i>Заметок пока нет. ИИ может сохранять важные факты через тег <code>[NOTE: текст]</code>, "
                     f"или вы можете добавить заметку вручную:</i>\n"
-                    f"<code>.gnotes add текст заметки</code>"
+                    f"<code>.gmem notes add текст заметки</code>"
                 )
             btns = [
                 [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
                     {"text": "🔄 Обновить", "data": f"gemini:gnotes_refresh:{chat_key}"},
                     {"text": "❌ Закрыть", "data": "gemini:gnotes_close", "callback": self._gnotes_close_cb},
                 ]
@@ -459,15 +493,15 @@ class MemoryNotesSkillsMixin:
                     "A I  •  N O T E S",
                     [[f"{note_icon} <b>Заметки ИИ:</b> [{len(notes)}/{max_notes}]"], note_items],
                 )
-                + "\n\n<i>Удалить:</i> <code>.gnotes del &lt;номер&gt;</code> · <code>.gnotes clear</code>"
+                + "\n\n<i>Удалить:</i> <code>.gmem notes del &lt;номер&gt;</code> · <code>.gmem notes clear</code>"
             )
         else:
             lines = [
                 f"{note_icon} <b>Личные заметки ИИ (память вне окна):</b> [{len(notes)}/{max_notes}]",
                 "<i>Эти заметки сохраняются независимо от размера контекстного окна и передаются в каждый запрос.</i>\n",
                 *note_items,
-                "\n<i>Удалить заметку:</i> <code>.gnotes del <номер></code> <i>или кнопкой ниже.</i>",
-                "<i>Очистить все заметки:</i> <code>.gnotes clear</code>",
+                "\n<i>Удалить заметку:</i> <code>.gmem notes del <номер></code> <i>или кнопкой ниже.</i>",
+                "<i>Очистить все заметки:</i> <code>.gmem notes clear</code>",
             ]
             body = "\n".join(lines)
 
@@ -475,10 +509,44 @@ class MemoryNotesSkillsMixin:
         action_row = [
             {"text": "🗑 Очистить всё", "data": f"gemini:gnotes_clear:{chat_key}"},
             {"text": "🔄 Обновить", "data": f"gemini:gnotes_refresh:{chat_key}"},
+        ]
+        nav_row = [
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
             {"text": "❌ Закрыть", "data": "gemini:gnotes_close", "callback": self._gnotes_close_cb},
         ]
-        btns = chunked_del_btns + [action_row]
-        return self._apply_ui_theme_text(body, promote_leading=True), self._theme_buttons(btns)
+        btns = chunked_del_btns + [action_row, nav_row]
+        text = self._apply_ui_theme_text(body, promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th>Заметка</th><th align="center">Дата</th></tr>']
+            for idx, n in enumerate(notes, 1):
+                raw_txt = str(n.get("text", "") or "")
+                shown_txt = raw_txt if len(raw_txt) <= 220 else raw_txt[:219] + "…"
+                txt = utils.escape_html(shown_txt)
+                date_str = "-"
+                if n.get("ts"):
+                    with contextlib.suppress(Exception):
+                        dt = datetime.datetime.fromtimestamp(n["ts"], self._get_user_tz())
+                        date_str = dt.strftime("%d.%m %H:%M")
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td>{txt}</td>'
+                    f'<td align="center"><i>{date_str}</i></td></tr>'
+                )
+            table_html = f'<table bordered striped compact>{"".join(tbl_rows)}</table>'
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{note_icon} Заметки ИИ ({len(notes)}/{max_notes})</h3>", promote_leading=False),
+                table_html,
+                btns,
+                self._apply_ui_theme_text(
+                    "<details><summary>Команды</summary>\n\n"
+                    "<p><code>.gmem notes add &lt;текст&gt;</code> · "
+                    "<code>.gmem notes del &lt;номер&gt;</code> · "
+                    "<code>.gmem notes clear</code></p>\n\n</details>",
+                    promote_leading=False,
+                ),
+            ]
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gnotes_close_cb(self, call: InlineCall):
         with contextlib.suppress(Exception):

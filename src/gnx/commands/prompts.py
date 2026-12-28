@@ -38,17 +38,16 @@ class CommandsPromptsMixin:
             return await (self.gmemon if switch else self.gmemoff)(message, rest)
         if sub in {"chats", "list"}:
             return await self.gmemchats(message, rest)
-        if sub in {"notes", "note", "заметки", "заметка"}:
-            return await self.gnotes(message, rest)
+        handler = self._resolve_subcommand("gmem", sub)
+        if handler is not None:
+            return await handler(message, rest)
         return await self._ui_answer(message, self._gmem_help_text())
 
-    @loader.command()
-    async def gch(self, message: Message):
-        """<[id чата]> <кол-во> <вопрос> - проанализировать историю чата."""
+    async def gch(self, message: Message, raw_args: str = None):
         gch_provider = self._normalize_provider_name()
         if gch_provider in {"google", "orchestrator"} and not GOOGLE_AVAILABLE:
             return await self._ui_answer(message, self.strings["new_sdk_missing"])
-        args_str = utils.get_args_raw(message)
+        args_str = raw_args if raw_args is not None else utils.get_args_raw(message)
         if not args_str: return await self._ui_answer(message, self.strings["gch_usage"])
         parts = args_str.split()
         target_chat_id = utils.get_chat_id(message)
@@ -138,10 +137,8 @@ class CommandsPromptsMixin:
         except Exception as e:
             await self._ui_answer(status_msg, self._handle_error(e))
 
-    @loader.command()
-    async def gpresets(self, message: Message):
-        """<save/load/del/list> - управление пресетами системного промпта."""
-        args = utils.get_args_raw(message)
+    async def gpresets(self, message: Message, raw_args: str = None):
+        args = raw_args if raw_args is not None else utils.get_args_raw(message)
         if not args: return await self._ui_answer(message, self.strings["gpresets_usage"])
         match = re.match(r"^(\w+)(?:\s+\[(.+?)\]|\s+(\S+))?(?:\s+(.*))?$", args, re.DOTALL)
         if not match: return await self._ui_answer(message, self.strings["gpresets_usage"])
@@ -155,7 +152,7 @@ class CommandsPromptsMixin:
                 text += f"<b>{idx}.</b> <code>{utils.escape_html(str(p.get('name') or ''))}</code> ({len(p.get('content') or '')} симв.)\n"
             return await self._ui_answer(message, text)
         if action == "save":
-            if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gpresets save [Имя] текст</code>")
+            if not name: return await self._ui_answer(message, "❌ Укажите имя: <code>.gmem presets save [Имя] текст</code>")
             reply = await message.get_reply_message()
             original, reply = reply, await self._rich_file_reply(reply)
             if not content and reply:
@@ -186,10 +183,8 @@ class CommandsPromptsMixin:
         else:
              await self._ui_answer(message, self.strings["gpresets_usage"])
 
-    @loader.command()
-    async def gprompt(self, message: Message):
-        """<текст / пресет / -c / show> - установить системный промпт; show - показать его целиком."""
-        args = utils.get_args_raw(message)
+    async def gprompt(self, message: Message, raw_args: str = None):
+        args = raw_args if raw_args is not None else utils.get_args_raw(message)
         reply = await self._rich_file_reply(await message.get_reply_message())
         if args == "-c":
             self.config["system_instruction"] = ""
@@ -220,7 +215,7 @@ class CommandsPromptsMixin:
             return await self._ui_answer(
                 message,
                 f"📝 <b>Системный промпт задан</b> ({len(current_prompt)} симв.).\n"
-                "<i>Показать целиком:</i> <code>.gprompt show</code> <i>(лучше в Избранном)</i>",
+                "<i>Показать целиком:</i> <code>.gmem prompt show</code> <i>(лучше в Избранном)</i>",
             )
         if not current_prompt:
             return await self._ui_answer(message, self.strings["gprompt_usage"])
@@ -231,11 +226,9 @@ class CommandsPromptsMixin:
         else:
             await self._ui_answer(message, f"{self.strings['gprompt_current']}\n<code>{utils.escape_html(current_prompt)}</code>")
 
-    @loader.command()
-    async def gkb(self, message: Message):
-        """<add/list/forget> [текст/ID] - управление базой знаний (факты в контексте)."""
-        args = utils.get_args_raw(message).split()
-        if not args: return await self._ui_answer(message, "ℹ️ <code>.gkb &lt;add/list/forget&gt; [текст/ID]</code>")
+    async def gkb(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).split()
+        if not args: return await self._ui_answer(message, "ℹ️ <code>.gmem kb &lt;add/list/forget&gt; [текст/ID]</code>")
         action = args[0].lower()
         content = " ".join(args[1:])
         if action == "add":

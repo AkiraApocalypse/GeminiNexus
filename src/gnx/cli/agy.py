@@ -398,7 +398,42 @@ class CliAgyMixin:
         agy_conv_id = force_conv or None
         agy_tool_trace = []
         tool_steps_map = {}
+        step_out_tokens = {}
+        step_think_tokens = {}
+        stream_first_cache = None
+        stream_latest_ctx = 0
+        stream_latest_cache = 0
+        live_thinking_map = {}
         result_seen = killed_after_result = False
+        if isinstance(getattr(on_chunk, "state", None), dict) and not on_chunk.state.get("input_tokens"):
+            prompt_est = self._estimate_live_tokens(actual_prompt) if hasattr(self, "_estimate_live_tokens") else 0
+            has_persisted_conv = bool(
+                chat_key and not is_sliding and (force_conv or getattr(self, "_agy_conversations", {}).get(chat_key))
+            )
+            prior_known = (
+                self._get_chat_context_tokens(chat_key, provider)
+                if (has_persisted_conv and hasattr(self, "_get_chat_context_tokens"))
+                else 0
+            )
+            prev_est_total = int(on_chunk.state.get("est_input_tokens") or 0)
+            prev_est_meta = on_chunk.state.get("est_usage_meta") if isinstance(on_chunk.state.get("est_usage_meta"), dict) else {}
+            if prior_known > 0:
+                est_total = max(prior_known + prompt_est, prev_est_total)
+                prior_ctx = prior_known
+                fresh_in = max(0, est_total - prior_ctx)
+            else:
+                est_total = max(prompt_est, prev_est_total)
+                prev_prior = int(prev_est_meta.get("prior_context_tokens") or 0)
+                prior_ctx = prev_prior if est_total > prev_prior else 0
+                fresh_in = max(0, est_total - prior_ctx)
+            if est_total > 0:
+                on_chunk.state["est_input_tokens"] = est_total
+                on_chunk.state["est_usage_meta"] = {
+                    "context_tokens": est_total,
+                    "prior_context_tokens": prior_ctx,
+                    "fresh_input_tokens": fresh_in,
+                    "estimated": True,
+                }
 
         async def _write_stdin():
             try:
@@ -439,17 +474,65 @@ class CliAgyMixin:
                         agy_conv_id = cid
                         if isinstance(mcp_ctx, dict):
                             mcp_ctx["agy_conv_id"] = cid
-                    usage = ev.get("result", {}).get("usage") or ev.get("step_update", {}).get("usage")
-                    if usage:
-                        u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_tokens") or 0)
-                        u_out = int(usage.get("output_tokens") or 0)
-                        last_usage = {
-                            "input_tokens": u_in,
-                            "output_tokens": u_out,
-                            "total_tokens": int(usage.get("total_tokens") or (u_in + u_out)),
-                        }
-
                     st = ev.get("step_update") or {}
+                    usage = ev.get("result", {}).get("usage") or st.get("usage") or ev.get("usage")
+                    if isinstance(usage, dict):
+                        s_idx_u = ev.get("result", {}).get("step_index") if ev.get("result", {}).get("usage") else st.get("step_index")
+                        u_raw_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+                        u_cache = int(usage.get("cache_read_tokens") or usage.get("cached_input_tokens") or 0)
+                        u_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+                        u_think = int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0)
+                        u_ctx = u_raw_in + u_cache
+                        if stream_first_cache is None and (u_raw_in or u_cache):
+                            stream_first_cache = u_cache
+                        if u_ctx > 0:
+                            stream_latest_ctx = u_ctx
+                            stream_latest_cache = u_cache
+                        if s_idx_u is not None and not ev.get("result", {}).get("usage"):
+                            step_out_tokens[s_idx_u] = max(step_out_tokens.get(s_idx_u, 0), u_out)
+                            step_think_tokens[s_idx_u] = max(step_think_tokens.get(s_idx_u, 0), u_think)
+                            agg_out = sum(step_out_tokens.values())
+                            agg_think = sum(step_think_tokens.values())
+                        else:
+                            agg_out = max(sum(step_out_tokens.values()), u_out)
+                            agg_think = max(sum(step_think_tokens.values()), u_think)
+                        prior_ctx = min(stream_latest_ctx, int(stream_first_cache or 0))
+                        fresh_in = max(0, stream_latest_ctx - prior_ctx)
+                        last_usage = {
+                            "input_tokens": stream_latest_ctx,
+                            "output_tokens": agg_out,
+                            "cached_tokens": stream_latest_cache,
+                            "context_tokens": stream_latest_ctx,
+                            "prior_context_tokens": prior_ctx,
+                            "fresh_input_tokens": fresh_in,
+                            "reasoning_tokens": agg_think,
+                            "total_tokens": stream_latest_ctx + agg_out,
+                        }
+                        if isinstance(getattr(on_chunk, "state", None), dict):
+                            on_chunk.state["input_tokens"] = stream_latest_ctx
+                            on_chunk.state["output_tokens"] = agg_out
+                            on_chunk.state["usage_meta"] = dict(last_usage)
+
+                    if isinstance(st, dict) and (st.get("thinking_delta") or st.get("step_type") in {"thought", "thinking"}):
+                        th_idx = st.get("step_index", 0)
+                        th_delta = str(st.get("thinking_delta") or st.get("text_delta") or "")
+                        if th_delta:
+                            cur_total = sum(len(v) for v in live_thinking_map.values())
+                            if th_idx in live_thinking_map or len(live_thinking_map) < 32:
+                                room = max(0, 60000 - cur_total)
+                                if room > 0:
+                                    live_thinking_map[th_idx] = live_thinking_map.get(th_idx, "") + th_delta[:room]
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        th_steps = [
+                                            {"step": i, "title": "размышление", "text": txt}
+                                            for i, (_k, txt) in enumerate(sorted(live_thinking_map.items()), 1)
+                                        ]
+                                        on_chunk.state["thinking_steps"] = self._sanitize_full_thinking_steps(th_steps)
+                                        _runner = on_chunk.state.get("_runner")
+                                        if callable(_runner):
+                                            with contextlib.suppress(Exception):
+                                                await _runner()
+
                     if isinstance(st, dict) and st.get("step_type") == "tool":
                         s_idx = st.get("step_index", len(agy_tool_trace) + 1)
                         s_name = st.get("tool_name") or st.get("tool_info", {}).get("name") or "tool"
@@ -469,11 +552,22 @@ class CliAgyMixin:
                             if real_name:
                                 s_name = str(real_name).strip()
 
+                        def _pick_preview_value(mapping: dict) -> str:
+                            for v in mapping.values():
+                                if isinstance(v, str) and v.strip():
+                                    return v
+                            for v in mapping.values():
+                                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                    return str(v)
+                            return ""
+
                         preview = ""
                         if s_name.startswith("telegram_") or t_params.get("ServerName") == "telegram-bridge" or raw_args:
                             mcp_args = raw_args if raw_args else t_params
                             if "summary" in mcp_args and mcp_args["summary"]:
                                 preview = str(mcp_args["summary"])
+                            elif "question" in mcp_args and mcp_args["question"]:
+                                preview = str(mcp_args["question"])
                             elif "text" in mcp_args and mcp_args["text"]:
                                 tgt = f"[{mcp_args['target']}] " if mcp_args.get("target") else ""
                                 preview = f"{tgt}{mcp_args['text']}"
@@ -494,10 +588,7 @@ class CliAgyMixin:
                             elif "name" in mcp_args and mcp_args["name"]:
                                 preview = f"name: {mcp_args['name']}"
                             else:
-                                for v in mcp_args.values():
-                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
-                                        preview = str(v)
-                                        break
+                                preview = _pick_preview_value(mcp_args)
 
                         if not preview:
                             if "CommandLine" in t_params:
@@ -515,10 +606,7 @@ class CliAgyMixin:
                             elif "Url" in t_params:
                                 preview = str(t_params["Url"])
                             elif t_params:
-                                for v in t_params.values():
-                                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
-                                        preview = str(v)
-                                        break
+                                preview = _pick_preview_value(t_params)
 
                         if preview:
                             preview = _scrub_secrets(_agy_plain(preview).strip())[:120]
@@ -583,24 +671,16 @@ class CliAgyMixin:
                                 agy_tool_trace.append(item)
                             await _sync_trace()
 
-                    _agy_u = ev.get("usage") if isinstance(ev.get("usage"), dict) else (
-                        (ev.get("step_update") or {}).get("usage") if isinstance((ev.get("step_update") or {}).get("usage"), dict) else None
-                    )
-                    if _agy_u and isinstance(getattr(on_chunk, "state", None), dict):
-                        _ui = int(_agy_u.get("input_tokens") or _agy_u.get("prompt_tokens") or 0)
-                        _uo = int(_agy_u.get("output_tokens") or _agy_u.get("completion_tokens") or 0)
-                        if _ui:
-                            on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), _ui)
-                        if _uo:
-                            on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), _uo)
                     delta = ""
                     if ev.get("event") == "step_update":
-                        delta = ev.get("step_update", {}).get("text_delta") or ""
+                        if not (isinstance(st, dict) and st.get("step_type") in {"thought", "thinking"}):
+                            delta = (st.get("text_delta") if isinstance(st, dict) else None) or ""
                     elif ev.get("event") == "result" or ev.get("type") == "result":
                         result_seen = True
                         resp = ev.get("result", {}).get("response") or ev.get("response")
                         if resp:
-                            result_text = resp
+                            if not result_text or len(resp) >= len(result_text) or not result_text.startswith(resp):
+                                result_text = resp
                         elif ev.get("result", {}).get("status") == "ERROR":
                             res_err = str(ev.get("result", {}).get("error") or "")
                             agy_error_text = res_err or agy_error_text
@@ -685,8 +765,28 @@ class CliAgyMixin:
             trace_sink.extend(agy_tool_trace)
 
         target_cid = agy_conv_id or (self._agy_conversations.get(chat_key) if hasattr(self, "_agy_conversations") and chat_key else None)
-        agy_usage = self._extract_agy_tokens(target_cid)
+        turn_data = await asyncio.to_thread(self._extract_agy_turn_data, target_cid, home_dir=attempt_env.get("HOME"))
+        tr_resp = str(turn_data.get("response_text") or "").strip()
+        rt_clean = str(result_text or "").strip()
+        if tr_resp and rt_clean and len(tr_resp) > len(rt_clean) and tr_resp.startswith(rt_clean):
+            logger.info(
+                "agy: recovered %d trailing char(s) clipped by stream-json from transcript",
+                len(tr_resp) - len(rt_clean),
+            )
+            result_text = tr_resp
+        agy_usage = turn_data.get("usage") or {}
+        agy_thinking = turn_data.get("thinking_steps") or []
+        if agy_thinking and isinstance(getattr(on_chunk, "state", None), dict):
+            on_chunk.state["thinking_steps"] = agy_thinking
+        elif live_thinking_map and isinstance(getattr(on_chunk, "state", None), dict):
+            th_steps = [
+                {"step": i, "title": "размышление", "text": txt}
+                for i, (_k, txt) in enumerate(sorted(live_thinking_map.items()), 1)
+            ]
+            on_chunk.state["thinking_steps"] = self._sanitize_full_thinking_steps(th_steps)
         if agy_usage and (agy_usage.get("input_tokens") or agy_usage.get("output_tokens")):
+            if last_usage and not agy_usage.get("reasoning_tokens") and last_usage.get("reasoning_tokens"):
+                agy_usage["reasoning_tokens"] = last_usage["reasoning_tokens"]
             last_usage = agy_usage
         elif not last_usage:
             in_est = max(1, len(actual_prompt) // 4)
@@ -694,15 +794,16 @@ class CliAgyMixin:
             last_usage = {
                 "input_tokens": in_est,
                 "output_tokens": out_est,
+                "cached_tokens": 0,
+                "context_tokens": in_est,
+                "prior_context_tokens": 0,
+                "fresh_input_tokens": in_est,
+                "reasoning_tokens": 0,
                 "total_tokens": in_est + out_est,
             }
 
         if result_text:
-            self._remember_provider_usage(provider, model_name or target_model, {
-                "input_tokens": last_usage.get("input_tokens", 0),
-                "output_tokens": last_usage.get("output_tokens", 0),
-                "total_tokens": last_usage.get("total_tokens", 0) or (last_usage.get("input_tokens", 0) + last_usage.get("output_tokens", 0)),
-            })
+            self._remember_provider_usage(provider, model_name or target_model, last_usage)
 
         returncode = proc.returncode
         if result_seen and not agy_error_text:

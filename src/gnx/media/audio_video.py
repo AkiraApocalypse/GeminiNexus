@@ -168,6 +168,20 @@ class MediaAudioVideoMixin:
         return await self._encode_light_video(src, dst, container=self._video_container(head),
                                               silent_track=silent_track)
 
+    @staticmethod
+    def _fd_content_digest(fd: int, size: int) -> str:
+        import hashlib
+        h = hashlib.sha256()
+        h.update(f"{size}:{VIDEO_LIGHT_TARGET}:{VIDEO_LIGHT_MAX}:".encode("ascii"))
+        pos = 0
+        while True:
+            chunk = os.pread(fd, 1024 * 1024, pos)
+            if not chunk:
+                break
+            h.update(chunk)
+            pos += len(chunk)
+        return h.hexdigest()[:12]
+
     async def _workspace_light_video(self, path: str, workspace: str) -> str:
         if not gnx_safe_fs:
             return ""
@@ -181,20 +195,34 @@ class MediaAudioVideoMixin:
         private = None
         try:
             fd = fh.fileno()
-            if os.fstat(fd).st_size <= VIDEO_LIGHT_OVER:
+            src_size = os.fstat(fd).st_size
+            if src_size <= VIDEO_LIGHT_OVER:
                 return ""
             head = os.pread(fd, 16, 0)
             if self._media_kind(head) != "video":
+                return ""
+            directory, name = os.path.split(os.path.abspath(path))
+            stem = os.path.splitext(name)[0][:130]
+            digest = await utils.run_sync(self._fd_content_digest, fd, src_size)
+            light = f"{stem}.{digest}.light.mp4"
+            light_path = os.path.join(directory, light)
+            existing_fh = await utils.run_sync(gnx_safe_fs.open_plain, light_path, workspace)
+            if existing_fh is not None:
+                try:
+                    ex_size = os.fstat(existing_fh.fileno()).st_size
+                    ex_head = os.pread(existing_fh.fileno(), 16, 0)
+                finally:
+                    existing_fh.close()
+                if 1000 < ex_size <= VIDEO_LIGHT_MAX and self._media_kind(ex_head) == "video":
+                    return light_path
                 return ""
             private = await utils.run_sync(tempfile.mkdtemp, prefix="gnx-light-")
             out = os.path.join(private, "light.mp4")
             if not await self._encode_light_video(f"/dev/fd/{fd}", out, container=self._video_container(head),
                                                   pass_fds=(fd,), max_size=VIDEO_LIGHT_MAX):
                 return ""
-            directory, name = os.path.split(os.path.abspath(path))
-            light = f"{os.path.splitext(name)[0][:150]}.light.mp4"
             await utils.run_sync(gnx_safe_fs.copy_new, out, directory, light, workspace)
-            return os.path.join(directory, light)
+            return light_path
         except Exception as exc:
             logger.info("Gemini: лёгкая копия видео не сохранилась: %s", str(exc)[:200])
             return ""
@@ -342,12 +370,13 @@ class MediaAudioVideoMixin:
             logger.debug("Whisper transcription failed: %s", exc)
             return ""
 
-    async def _process_audio_file(self, media, filename):
+    async def _process_audio_file(self, media, filename, *, media_client=None):
         input_path, output_path = None, None
         transcript = ""
+        dl_client = media_client or self.client
         try:
             with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as temp_in: input_path = temp_in.name
-            await self.client.download_media(media, input_path)
+            await dl_client.download_media(media, input_path)
             if os.path.getsize(input_path) > MAX_FFMPEG_SIZE:
                 return None, "", f"⚠️ Аудиофайл '{filename}' слишком большой."
             try:
@@ -373,12 +402,13 @@ class MediaAudioVideoMixin:
                 with contextlib.suppress(OSError):
                     os.remove(output_path)
 
-    async def _process_video_file(self, media, filename):
+    async def _process_video_file(self, media, filename, *, media_client=None):
         input_path, output_path, light_path = None, None, None
         transcript = ""
+        dl_client = media_client or self.client
         try:
             with tempfile.NamedTemporaryFile(suffix=f".{filename.split('.')[-1]}", delete=False) as temp_in: input_path=temp_in.name
-            await self.client.download_media(media, input_path)
+            await dl_client.download_media(media, input_path)
             source_size = os.path.getsize(input_path)
             if source_size > MAX_FFMPEG_SIZE:
                 return None, "", f"⚠️ Медиафайл '{filename}' слишком большой для конвертации (> {MAX_FFMPEG_SIZE // 1024 // 1024} МБ)."

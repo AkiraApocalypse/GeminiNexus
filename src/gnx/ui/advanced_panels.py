@@ -148,6 +148,7 @@ _ADV_TITLES = {
 _ADV_VALUES = {
     "bridge_mode": {
         "lookup": "только читать", "send": "читать и писать", "manage": "и управлять чатами", "full": "всё",
+        "eval": "только Heroku eval (без моста)",
     },
     "bridge_confirm_threshold": {
         "low": "почти всегда", "medium": "на заметные действия", "high": "только на опасные", "never": "никогда",
@@ -178,6 +179,7 @@ _ADV_RISKS = {
     ("bridge_mode", "send"): "Модель сможет писать от твоего имени.",
     ("bridge_mode", "manage"): "Модель сможет писать от твоего имени и управлять чатами.",
     ("bridge_mode", "full"): "Модель получит всё, что умеет мост: сообщения, чаты, контакты, твой профиль.",
+    ("bridge_mode", "eval"): "Включает песочный Heroku eval (без 100+ инструментов моста; нужен включённый bridge_eval).",
     ("bridge_eval", True): "Модель сможет выполнять Python (в отдельном процессе; изменения в Telegram - по твоей кнопке).",
     ("bridge_confirm_threshold", "never"): "Действия в Telegram будут выполняться без кнопки подтверждения.",
     ("bridge_confirm_threshold", "off"): "Действия в Telegram будут выполняться без кнопки подтверждения.",
@@ -352,7 +354,7 @@ class AdvancedSettingsMixin:
                 "handler": self._adv_input, "kwargs": {"name": name},
             }])
         if name == "system_instruction":
-            lines.append(f"Длинный текст удобнее командой <code>{utils.escape_html(self._hint('gprompt', html=False))}"
+            lines.append(f"Длинный текст удобнее командой <code>{utils.escape_html(self._hint('gmem prompt', html=False))}"
                          " текст</code>.")
         if name not in _ADV_NETWORK_PAGE:
             rows.append([button("🔄 По умолчанию", option.default)])
@@ -394,6 +396,8 @@ class AdvancedSettingsMixin:
         self.config[name] = value
         if name == "api_key":
             self._sync_google_keys_cache()
+        if name == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         if name == "sliding_window" and value:
             self._forget_agy_sessions()
         if name == "premium_emojis":

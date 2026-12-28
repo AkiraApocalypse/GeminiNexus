@@ -122,7 +122,44 @@ class GorchPanelsMixin:
             {"text": f"⬅️ Назад в {self._hint('gcfg', html=False)}", "callback": self._gcfg_home_cb},
             {"text": "❌ Закрыть", "callback": self._gorch_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            esc = utils.escape_html
+            rich_status = f"✓ <b>Активен</b>" if is_primary else "Разовый (<code>.gorch</code>)"
+            meta_rows = [
+                f"<tr><td>Статус в <code>{esc(self._hint('g', html=False))}</code></td><td>{rich_status}</td></tr>",
+                f"<tr><td>Режим</td><td>{mode_meta.get('emoji', '🎭')} <b>{esc(mode_meta.get('label', mode_id))}</b></td></tr>",
+                f"<tr><td>Арбитр</td><td>{m_badge}<code>{esc(m_prov)}</code> / <code>{esc(m_mod)}</code></td></tr>",
+            ]
+            rich_blocks = [
+                f"<h3>{ic_brain} Оркестратор моделей</h3>",
+                f'<table bordered compact>{"".join(meta_rows)}</table>',
+            ]
+            detail = str(mode_meta.get("detail") or "").strip()
+            if detail:
+                rich_blocks.append(f"<p><i>{esc(detail)}</i></p>")
+            rich_blocks.append(f"<h4>{ic_team} Слоты команды ({enabled_cnt}/{len(workers)})</h4>")
+            if workers:
+                slot_tbl = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Роль</th><th>Модель</th></tr>']
+                for idx, slot in enumerate(workers, start=1):
+                    rmeta = gnx_orchestrator.get_role_meta(slot.get("role", "analyst"), slot.get("role_custom", ""))
+                    st = "✓" if slot.get("enabled", True) else "✕"
+                    r_badge = self._gorch_provider_ready_icon(slot.get("provider", ""), html=True)
+                    slot_tbl.append(
+                        f'<tr><td align="center"><code>{idx}</code></td>'
+                        f'<td align="center">{st}</td>'
+                        f'<td>{rmeta["emoji"]} <b>{esc(rmeta["label"])}</b></td>'
+                        f'<td>{r_badge}<code>{esc(slot["provider"])}/{esc(slot["model"])}</code></td></tr>'
+                    )
+                rich_blocks.append(f'<table bordered striped compact>{"".join(slot_tbl)}</table>')
+            else:
+                rich_blocks.append("<p><i>Слотов пока нет - добавьте хотя бы один или используйте пресет.</i></p>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gorch_master_view(self):
         cfg = self._get_orchestrator_config()

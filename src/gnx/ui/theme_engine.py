@@ -23,7 +23,7 @@ UI_ICON_SPECS: Dict[str, Tuple[str, str, str]] = {
     "ok": ('<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>', "✅", "✓"),
     "warn": ('<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>', "⚠️", "!"),
     "err": ('<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji>', "🚫", "✕"),
-    "cross": ('<tg-emoji emoji-id="5121063440311386962">❌</tg-emoji>', "❌", "✕"),
+    "cross": ('<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>', "❌", "✕"),
     "info": ('<tg-emoji emoji-id="5411134407517964108">💡</tg-emoji>', "ℹ️", "[i]"),
     "stats": ('<tg-emoji emoji-id="5352925201086587223">📊</tg-emoji>', "📊", "≡"),
     "trend": ('<tg-emoji emoji-id="5411252368794746740">📈</tg-emoji>', "📈", "↗"),
@@ -85,6 +85,8 @@ UI_ICON_SPECS: Dict[str, Tuple[str, str, str]] = {
     "saturn": ('<tg-emoji emoji-id="5134452506935427991">🪐</tg-emoji>', "🪐", "◈"),
     "toggle": ('<tg-emoji emoji-id="5346270183621171895">🔛</tg-emoji>', "🔛", "⇄"),
     "hex": ('<tg-emoji emoji-id="5398051516227564108">🔷</tg-emoji>', "🔷", "◆"),
+    "list": ('<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>', "📋", "≡"),
+    "docs": ('<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>', "📚", "▪"),
 }
 
 MINIMAL_ADAPTIVE_ICONS: Dict[str, Union[Tuple[str, str], str]] = {
@@ -126,21 +128,23 @@ MINIMAL_ADAPTIVE_ICONS: Dict[str, Union[Tuple[str, str], str]] = {
     "stream": ('<tg-emoji emoji-id="5355066006060444466">🌊</tg-emoji>', "~"),
     "toggle": ('<tg-emoji emoji-id="5346270183621171895">🔛</tg-emoji>', "⇄"),
     "hex": ('<tg-emoji emoji-id="5398051516227564108">🔷</tg-emoji>', "◆"),
+    "list": ('<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>', "≡"),
+    "docs": "▪",
     "pin": "›",
     "tools": "·",
     "skills": "·",
-    "toolbox": "·",
+    "toolbox": ('<tg-emoji emoji-id="5118686540985271080">🧰</tg-emoji>', "·"),
     "note": "·",
-    "globe": "◎",
-    "keys": "#",
+    "globe": ('<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji>', "◎"),
+    "keys": ('<tg-emoji emoji-id="5409282701087769434">🔒</tg-emoji>', "#"),
     "lock": "·",
     "unlock": "◦",
     "rocket": "›",
-    "plug": "·",
-    "med": "·",
+    "plug": ('<tg-emoji emoji-id="5411527152212411235">🔗</tg-emoji>', "·"),
+    "med": ('<tg-emoji emoji-id="5116493590813475687">🩺</tg-emoji>', "·"),
     "bell": "·",
     "bell_off": "·",
-    "info": "·",
+    "info": ('<tg-emoji emoji-id="5411134407517964108">💡</tg-emoji>', "·"),
     "trend": "↗",
     "chart_down": "↘",
     "blue_dot": "●",
@@ -173,7 +177,7 @@ PREMIUM_EMOJI_MAP: Dict[str, str] = {
     "⚠️": '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>',
     "⚠": '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji>',
     "✅": '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>',
-    "❌": '<tg-emoji emoji-id="5121063440311386962">❌</tg-emoji>',
+    "❌": '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>',
     "✖️": '<tg-emoji emoji-id="5352826511328061481">✖️</tg-emoji>',
     "✖": '<tg-emoji emoji-id="5352826511328061481">✖️</tg-emoji>',
     "ℹ️": '<tg-emoji emoji-id="5411134407517964108">ℹ️</tg-emoji>',
@@ -218,6 +222,7 @@ PREMIUM_EMOJI_MAP: Dict[str, str] = {
     "📄": '<tg-emoji emoji-id="5352957447701047124">📄</tg-emoji>',
     "📜": '<tg-emoji emoji-id="5352957447701047124">📜</tg-emoji>',
     "📋": '<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>',
+    "📚": '<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>',
     "🗺️": '<tg-emoji emoji-id="5348342251938423329">🗺️</tg-emoji>',
     "🗺": '<tg-emoji emoji-id="5348342251938423329">🗺</tg-emoji>',
     "⛩️": '<tg-emoji emoji-id="5348342251938423329">⛩️</tg-emoji>',
@@ -336,6 +341,7 @@ MINIMAL_LEADING_EMOJI_MAP: Dict[str, str] = {
     "📊": '<tg-emoji emoji-id="5352925201086587223">📊</tg-emoji>',
     "📝": '<tg-emoji emoji-id="5352957447701047124">📝</tg-emoji>',
     "📋": '<tg-emoji emoji-id="5352957447701047124">📋</tg-emoji>',
+    "📚": '<tg-emoji emoji-id="5352957447701047124">📖</tg-emoji>',
     "📄": '<tg-emoji emoji-id="5352957447701047124">📄</tg-emoji>',
     "🌐": '<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji>',
     "🌍": '<tg-emoji emoji-id="5352830479877843657">🌍</tg-emoji>',
@@ -426,7 +432,7 @@ BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
     "🧹": "5348118479847333898",
     "✖️": "5352826511328061481",
     "✖": "5352826511328061481",
-    "❌": "5121063440311386962",
+    "❌": "5287611315588707430",
     "⚙️": "4904936030232117798",
     "⚙": "4904936030232117798",
     "🔒": "5409282701087769434",
@@ -501,6 +507,9 @@ BUTTON_EMOJI_ID_MAP: Dict[str, str] = {
     "🎯": "5348549041728826116",
     "🔍": "5118590136149345664",
     "🔎": "5118590136149345664",
+    "📊": "5352925201086587223",
+    "🗺️": "5348342251938423329",
+    "🗺": "5348342251938423329",
     "❓": "5332409813055864515",
     "🔨": "5940433880585605708",
     "🔌": "5411527152212411235",
@@ -526,7 +535,7 @@ ASCII_EMOJI_MAP: Dict[str, str] = {
     "😀": "▸", "😐": "~", "🤖": "◈", "🔍": "?", "🔎": "?", "🌟": "★", "⭐": "★", "⭐️": "★",
     "❗️": "!", "❗": "!", "‼️": "!!", "🎨": "◈", "🖼️": "◈", "🖼": "◈",
     "📁": "▸", "📂": "▸", "📤": "↗", "📥": "↓", "📦": "◈", "🗜": "◈", "🗜️": "◈", "💾": "▸",
-    "📋": "≡", "📄": "▪", "📜": "▪", "📖": "▪", "⛩️": "◈", "⛩": "◈",
+    "📋": "≡", "📄": "▪", "📜": "▪", "📖": "▪", "📚": "▪", "⛩️": "◈", "⛩": "◈",
     "🏷️": "#", "🏷": "#", "👤": "▸", "🦊": "◈", "💤": "~", "🛑": "■",
     "👑": "★", "🎭": "◈", "🏛": "◈", "⛓": "~", "🔬": "◈", "🧬": "◈",
     "🎤": "▸", "🔊": "▸", "🔇": "·", "🎵": "♪", "🎶": "♪", "👁️": "◎", "👁": "◎",
@@ -654,12 +663,12 @@ _MINIMAL_LEADING_RE = re.compile(
     + r")"
 )
 _BTN_LEADING_EMOJI_RE = re.compile(
-    r"^((?:✓\s+)?)(?:"
+    r"^((?:[✓·•]\s+)?)(?:"
     + "|".join(re.escape(k) for k in sorted(BUTTON_EMOJI_ID_MAP.keys(), key=len, reverse=True))
     + r")(\s*)"
 )
 _BTN_EXTRACT_EMOJI_RE = re.compile(
-    r"^((?:✓\s+)?)("
+    r"^((?:[✓·•]\s+)?)("
     + "|".join(re.escape(k) for k in sorted(BUTTON_EMOJI_ID_MAP.keys(), key=len, reverse=True))
     + r")(\s*.*)$",
     re.DOTALL,

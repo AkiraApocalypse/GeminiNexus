@@ -626,15 +626,22 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
         child.close()
         reader, writer = await asyncio.open_unix_connection(sock=parent)
 
-        async def drain(stream):
+        stderr_bytes = 0
+
+        async def drain(stream, bucket):
+            nonlocal stderr_bytes
             while True:
                 chunk = await stream.read(65536)
                 if not chunk:
                     return
-                if sum(len(c) for c in stderr_chunks) < 64000:
-                    stderr_chunks.append(chunk)
+                if bucket is not None and stderr_bytes < 64000:
+                    bucket.append(chunk)
+                    stderr_bytes += len(chunk)
 
-        drains = [asyncio.ensure_future(drain(proc.stdout)), asyncio.ensure_future(drain(proc.stderr))]
+        drains = [
+            asyncio.ensure_future(drain(proc.stdout, None)),
+            asyncio.ensure_future(drain(proc.stderr, stderr_chunks)),
+        ]
         write_lock = asyncio.Lock()
         limit = asyncio.Semaphore(max_parallel)
         ops = [0]
@@ -684,8 +691,12 @@ async def run(*, cmd: List[str], env: dict, start: dict, handlers: Dict[str, Han
         except asyncio.TimeoutError:
             outcome["timed_out"] = True
         finally:
-            for task in list(pending):
+            to_cancel = list(pending)
+            for task in to_cancel:
                 task.cancel()
+            if to_cancel:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.gather(*to_cancel, return_exceptions=True), 2)
             with contextlib.suppress(Exception):
                 writer.close()
     finally:
@@ -883,6 +894,9 @@ def install_hook(start):
         "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo",
         "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo",
         "os.kill", "os.killpg", "signal.pthread_kill", "sys.addaudithook", "sys.remote_exec",
+        "os.fchdir", "os.chroot", "os.setuid", "os.setgid", "os.setresuid", "os.setresgid",
+        "os.setsid", "resource.setrlimit", "urllib.Request", "http.client.connect",
+        "ftplib.connect", "smtplib.connect", "webbrowser.open",
     }
     path_events = {
         "open": (0,), "os.listdir": (0,), "os.scandir": (0,), "os.chdir": (0,), "os.remove": (0,),

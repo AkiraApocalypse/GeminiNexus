@@ -28,6 +28,7 @@ from gnx.bridge.catalog import (
     BridgeRequest,
     _BRIDGE_REQUEST,
 )
+from ..base import _THINKING_SINK, _scrub_secrets
 from gnx.providers import orchestrator as gnx_orchestrator
 from ..base import _BRIDGE_PRIVATE, _scrub_secrets, _scrub_secrets_deep, logger, types
 
@@ -41,7 +42,7 @@ class BridgeLoopsMixin:
         return 0
 
     async def _bridge_request_for(self, message, call=None, impersonation_mode: bool = False, chat_id_override: int = None):
-        if impersonation_mode or not self.config["bridge_enabled"]:
+        if impersonation_mode or not (self.config["bridge_enabled"] or self._is_heroku_eval_only_mode()):
             return None
         if call is not None:
             if not self._bridge_is_owner(self._bridge_call_sender_id(call)):
@@ -168,7 +169,7 @@ class BridgeLoopsMixin:
 
     def _bridge_available(self) -> bool:
         return (
-            bool(self.config["bridge_enabled"])
+            (bool(self.config["bridge_enabled"]) or self._is_heroku_eval_only_mode())
             and _BRIDGE_REQUEST.get() is not None
             and self._orch_role() != "worker"
         )
@@ -499,6 +500,21 @@ class BridgeLoopsMixin:
             tokens_in, tokens_out = tokens_in + step_in, tokens_out + step_out
             calls = list(response.function_calls or [])
             if calls:
+                if hasattr(self, "_extract_google_thought_texts"):
+                    thoughts = self._extract_google_thought_texts(response)
+                    if thoughts:
+                        t_sink = _THINKING_SINK.get()
+                        on_step_state = getattr(on_step, "state", None)
+                        for t_txt in thoughts:
+                            clean_t = _scrub_secrets(str(t_txt or "").strip())[:60000]
+                            if not clean_t:
+                                continue
+                            if isinstance(t_sink, list):
+                                t_sink.append({"step": len(t_sink) + 1, "title": "анализ", "text": clean_t})
+                            if isinstance(on_step_state, dict):
+                                cur_th = list(on_step_state.get("thinking_steps") or [])
+                                cur_th.append({"step": len(cur_th) + 1, "title": "анализ", "text": clean_t})
+                                on_step_state["thinking_steps"] = cur_th
                 history = [*history, response.candidates[0].content]
                 return "", [(call.id, call.args if call.name == BRIDGE_TOOL_NAME else None) for call in calls]
             answer = self._extract_google_response_text(response)

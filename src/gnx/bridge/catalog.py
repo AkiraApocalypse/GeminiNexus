@@ -221,6 +221,35 @@ for _canonical, _name, _effect, _confirm, _desc in (
     })
 del _canonical, _name, _effect, _confirm, _desc
 BRIDGE_ACTION_METADATA.setdefault(
+    "telegram_message_click",
+    {
+        "name": "session.message.click",
+        "description": "Click an inline button under a Telegram message (by text, row/col, flat index or callback data). "
+                       "Refuses buttons on the userbot's own inline bot and unsafe button types (buy/auth/webview/game).",
+        "parameters": ["target", "message_id", "text", "row", "col", "index", "data", "data_b64"],
+        "effect": "write",
+        "confirmation": "medium",
+    },
+)
+BRIDGE_ACTION_SCHEMAS.setdefault(
+    "telegram_message_click",
+    {
+        "description": "Click an inline button under a message in a Telegram chat. Returns the bot's callback answer "
+                       "and the updated message text/buttons. If no selector matches, lists available buttons.",
+        "properties": {
+            "target": {"type": ["string", "integer"], "description": "Chat where the message is (default: current_chat)."},
+            "message_id": {"type": "integer", "description": "Message ID with inline buttons (default: replied message or latest message with buttons)."},
+            "text": {"type": "string", "description": "Button label text to match (exact case-insensitive first, then substring)."},
+            "row": {"type": "integer", "description": "0-based button row index."},
+            "col": {"type": "integer", "description": "0-based button column index within row."},
+            "index": {"type": "integer", "description": "0-based flat button index across all rows."},
+            "data": {"type": "string", "description": "Exact callback_data string (UTF-8, or prefixed with b64:) to match."},
+            "data_b64": {"type": "string", "description": "Exact callback_data encoded as Base64 (lossless for binary payloads)."},
+        },
+        "required": [],
+    },
+)
+BRIDGE_ACTION_METADATA.setdefault(
     "telegram_ask_user",
     {
         "name": "session.ask_user",
@@ -281,7 +310,7 @@ BRIDGE_ACTION_SCHEMAS.setdefault(
 BRIDGE_ACTION_SCHEMAS.setdefault(
     "telegram_memory_search",
     {
-        "description": "Search archival vector memory chapters (.gthemes) via embeddings/FTS5 or inspect conversation pairs of a specific theme/range.",
+        "description": "Search archival vector memory chapters (.gmem themes) via embeddings/FTS5 or inspect conversation pairs of a specific theme/range.",
         "properties": {
             "query": {"type": "string", "description": "Semantic search query for archival memory."},
             "theme_id": {"type": ["integer", "string"], "description": "Theme ID to read exact conversation pairs."},
@@ -517,6 +546,7 @@ CODEX_TG_SEND_ACTIONS = frozenset(
         "telegram_message_edit",
         "telegram_reply_batch",
         "telegram_message_react",
+        "telegram_message_click",
         "telegram_message_translate",
         "telegram_poll",
         "telegram_poll_stop",
@@ -694,6 +724,9 @@ CODEX_TG_BRIDGE_MODE_ALIASES = {
     "current_chat": "send",
     "allowed_peers": "send",
     "any_peer": "full",
+    "eval": "eval",
+    "heroku_eval": "eval",
+    "eval_only": "eval",
 }
 
 CODEX_TG_ACTION_ALIASES = {
@@ -794,6 +827,11 @@ CODEX_TG_ACTION_ALIASES = {
     "telegram_module_file_send": "telegram_found_module_send",
     "telegram_react": "telegram_message_react",
     "telegram_unreact": "telegram_message_react",
+    "session.message.click": "telegram_message_click",
+    "telegram_message_click": "telegram_message_click",
+    "telegram_button_click": "telegram_message_click",
+    "button_click": "telegram_message_click",
+    "click_button": "telegram_message_click",
     "telegram_message_reply": "telegram_reply_batch",
     "telegram_pin_batch": "telegram_message_pin_batch",
     "telegram_unpin_batch": "telegram_message_pin_batch",
@@ -870,6 +908,7 @@ CODEX_TG_V2_ACTION_GROUPS = {
         "session.message.edit",
         "session.message.reply",
         "session.message.react",
+        "session.message.click",
         "session.message.unreact",
         "session.message.translate",
         "session.message.search",

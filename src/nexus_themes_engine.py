@@ -2,12 +2,16 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import threading
 import time
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -65,6 +69,24 @@ def _dated_pairs(history: List[dict]):
         yield i // 2 + 1, next((_when(m) for m in pair if _when(m)), 0), pair
 
 
+def _extract_first_json_object(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        idx = start + 1
+    raise ValueError("No valid JSON object found in text")
+
+
 class ThemeRecord:
     def __init__(
         self,
@@ -81,6 +103,7 @@ class ThemeRecord:
         engine: str = "api",
         created_at: int = 0,
         stale: bool = False,
+        embedding_model: str = "",
     ):
         self.stale = stale
         self.id = id
@@ -94,6 +117,7 @@ class ThemeRecord:
         self.keywords = keywords
         self.embedding = embedding or []
         self.engine = engine
+        self.embedding_model = embedding_model or ""
         self.created_at = created_at or int(time.time())
 
     def to_dict(self) -> dict:
@@ -108,6 +132,7 @@ class ThemeRecord:
             "synopsis": self.synopsis,
             "keywords": self.keywords,
             "engine": self.engine,
+            "embedding_model": self.embedding_model,
             "created_at": self.created_at,
         }
 
@@ -117,13 +142,23 @@ class NexusThemesDB:
         self.db_path = db_path
         self._init_db()
 
-    def _get_conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _get_conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS themes (
@@ -138,6 +173,7 @@ class NexusThemesDB:
                     keywords TEXT NOT NULL,
                     embedding TEXT,
                     engine TEXT NOT NULL DEFAULT 'api',
+                    embedding_model TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL
                 )
                 """
@@ -152,8 +188,11 @@ class NexusThemesDB:
                 CREATE INDEX IF NOT EXISTS idx_themes_pairs ON themes(chat_id, start_pair, end_pair)
                 """
             )
-            if "stale" not in {row[1] for row in conn.execute("PRAGMA table_info(themes)")}:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(themes)")}
+            if "stale" not in columns:
                 conn.execute("ALTER TABLE themes ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+            if "embedding_model" not in columns:
+                conn.execute("ALTER TABLE themes ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS theme_marks (chat_id TEXT PRIMARY KEY, covered_until INTEGER NOT NULL)"
             )
@@ -185,14 +224,15 @@ class NexusThemesDB:
         keywords: str,
         embedding: Optional[List[float]] = None,
         engine: str = "api",
+        embedding_model: str = "",
     ) -> int:
         emb_json = json.dumps(embedding) if embedding else ""
         with self._get_conn() as conn:
             cur = conn.cursor()
             cur.execute(
                 """
-                INSERT INTO themes (chat_id, start_pair, end_pair, start_date, end_date, title, synopsis, keywords, embedding, engine, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO themes (chat_id, start_pair, end_pair, start_date, end_date, title, synopsis, keywords, embedding, engine, embedding_model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(chat_id),
@@ -205,6 +245,7 @@ class NexusThemesDB:
                     keywords.strip(),
                     emb_json,
                     engine,
+                    embedding_model or "",
                     int(time.time()),
                 ),
             )
@@ -222,12 +263,18 @@ class NexusThemesDB:
             conn.commit()
             return theme_id
 
-    def update_theme_embedding(self, theme_id: int, embedding: List[float], engine: str = "api"):
+    def update_theme_embedding(
+        self,
+        theme_id: int,
+        embedding: List[float],
+        engine: str = "api",
+        embedding_model: str = "",
+    ):
         emb_json = json.dumps(embedding)
         with self._get_conn() as conn:
             conn.execute(
-                "UPDATE themes SET embedding = ?, engine = ? WHERE id = ?",
-                (emb_json, engine, theme_id),
+                "UPDATE themes SET embedding = ?, engine = ?, embedding_model = ? WHERE id = ?",
+                (emb_json, engine, embedding_model or "", theme_id),
             )
             conn.commit()
 
@@ -328,6 +375,8 @@ class NexusThemesDB:
 
     def rewrite_theme(self, theme_id: int, **fields) -> None:
         fields["embedding"] = json.dumps(fields["embedding"]) if fields.get("embedding") else None
+        if "embedding_model" in fields:
+            fields["embedding_model"] = str(fields["embedding_model"] or "")
         columns = ", ".join(f"{name} = ?" for name in fields)
         with self._get_conn() as conn:
             conn.execute(f"UPDATE themes SET {columns}, stale = 0 WHERE id = ?", (*fields.values(), theme_id))
@@ -401,6 +450,8 @@ class NexusThemesDB:
                 emb = json.loads(row["embedding"])
             except Exception:
                 emb = []
+        keys = row.keys()
+        embedding_model = row["embedding_model"] if "embedding_model" in keys and row["embedding_model"] else ""
         return ThemeRecord(
             id=row["id"],
             chat_id=row["chat_id"],
@@ -415,21 +466,31 @@ class NexusThemesDB:
             engine=row["engine"],
             created_at=row["created_at"],
             stale=bool(row["stale"]),
+            embedding_model=embedding_model,
         )
 
 
 class NexusEmbeddingsEngine:
 
+    LOCAL_MODEL_ID = "local:rubert-tiny2-int8"
+
     def __init__(self, models_dir: str = MODELS_DIR):
         self.models_dir = models_dir
         self._local_session = None
         self._local_tokenizer = None
+        self._model_lock = threading.Lock()
 
     def is_local_model_available(self) -> bool:
         if not os.path.isdir(self.models_dir):
             return False
         model_file = os.path.join(self.models_dir, "model.onnx")
-        return os.path.isfile(model_file) and os.path.getsize(model_file) > 10 * 1024 * 1024
+        tok_file = os.path.join(self.models_dir, "tokenizer.json")
+        return (
+            os.path.isfile(model_file)
+            and os.path.getsize(model_file) > 10 * 1024 * 1024
+            and os.path.isfile(tok_file)
+            and os.path.getsize(tok_file) > 0
+        )
 
     def get_local_model_info(self) -> dict:
         is_avail = self.is_local_model_available()
@@ -447,34 +508,102 @@ class NexusEmbeddingsEngine:
             "description": "Русскоязычная квантованная ONNX-модель DeepPavlov/cointegrated (27.8 МБ, 312 dims).",
         }
 
+    @staticmethod
+    def _download_file(url: str, dest: str, timeout: int = 120, chunk_size: int = 65536) -> None:
+        import urllib.request
+
+        req = urllib.request.Request(url, headers={"User-Agent": "GeminiNexus/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+
+    def _publish_model_staging(self, staging_dir: str) -> None:
+        target = os.path.abspath(self.models_dir)
+        parent = os.path.dirname(target) or "."
+        backup_dir = ""
+        if os.path.exists(target):
+            backup_dir = tempfile.mkdtemp(prefix=".models-old-", dir=parent)
+            os.rmdir(backup_dir)
+            os.replace(target, backup_dir)
+        try:
+            os.replace(staging_dir, target)
+        except BaseException:
+            if backup_dir and os.path.exists(backup_dir) and not os.path.exists(target):
+                with contextlib.suppress(OSError):
+                    os.replace(backup_dir, target)
+            raise
+        if backup_dir and os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
     async def download_local_model(self, progress_callback: Optional[Callable[[str], Any]] = None) -> bool:
-        def _do_download():
-            import subprocess
-            import urllib.request
-            os.makedirs(self.models_dir, exist_ok=True)
+        import subprocess
+
+        async def _emit(stage: str) -> None:
+            if not progress_callback:
+                return
+            try:
+                res = progress_callback(stage)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.debug(f"progress_callback failed: {e}")
+
+        def _prepare_env() -> None:
             try:
                 import onnxruntime
                 import tokenizers
             except ImportError:
-                subprocess.run([sys.executable, "-m", "pip", "install", "onnxruntime", "tokenizers"], check=True)
-            model_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/resolve/main/onnx/rubert-tiny2-int8.onnx"
-            model_path = os.path.join(self.models_dir, "model.onnx")
-            urllib.request.urlretrieve(model_url, model_path)
-            tok_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/raw/main/tokenizer.json"
-            tok_path = os.path.join(self.models_dir, "tokenizer.json")
-            urllib.request.urlretrieve(tok_url, tok_path)
-            return True
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "onnxruntime", "tokenizers"],
+                    check=True,
+                    timeout=300,
+                )
 
-        return await asyncio.to_thread(_do_download)
+        def _download_and_publish_pair() -> None:
+            model_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/resolve/main/onnx/rubert-tiny2-int8.onnx"
+            tok_url = "https://huggingface.co/TrendHD/rubert-tiny2-int8/raw/main/tokenizer.json"
+            with self._model_lock:
+                target = os.path.abspath(self.models_dir)
+                parent = os.path.dirname(target) or "."
+                os.makedirs(parent, exist_ok=True)
+                staging_dir = tempfile.mkdtemp(prefix=".staging-", dir=parent)
+                try:
+                    model_tmp = os.path.join(staging_dir, "model.onnx")
+                    tok_tmp = os.path.join(staging_dir, "tokenizer.json")
+                    self._download_file(model_url, model_tmp)
+                    self._download_file(tok_url, tok_tmp)
+                    if not (os.path.isfile(model_tmp) and os.path.getsize(model_tmp) > 10 * 1024 * 1024):
+                        raise RuntimeError("Downloaded model.onnx is incomplete")
+                    if not (os.path.isfile(tok_tmp) and os.path.getsize(tok_tmp) > 0):
+                        raise RuntimeError("Downloaded tokenizer.json is empty")
+                    self._publish_model_staging(staging_dir)
+                    self._local_session = None
+                    self._local_tokenizer = None
+                finally:
+                    if os.path.exists(staging_dir):
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        await _emit("Checking dependencies (onnxruntime, tokenizers)...")
+        await asyncio.to_thread(_prepare_env)
+        await _emit("Downloading model.onnx and tokenizer.json...")
+        await asyncio.to_thread(_download_and_publish_pair)
+        await _emit("Local embedding model ready.")
+        return True
 
     def delete_local_model(self) -> bool:
-        self._local_session = None
-        self._local_tokenizer = None
-        if os.path.exists(self.models_dir):
-            import shutil
-            shutil.rmtree(self.models_dir, ignore_errors=True)
-            return True
-        return False
+        with self._model_lock:
+            self._local_session = None
+            self._local_tokenizer = None
+            if os.path.exists(self.models_dir):
+                try:
+                    shutil.rmtree(self.models_dir)
+                except OSError as e:
+                    logger.warning(f"Failed to delete local model directory {self.models_dir}: {e}")
+                return not os.path.exists(self.models_dir)
+            return False
 
     async def get_embedding(
         self,
@@ -483,41 +612,65 @@ class NexusEmbeddingsEngine:
         google_api_key: Optional[str] = None,
         openai_api_key: Optional[str] = None,
     ) -> List[float]:
+        emb, _ = await self.get_embedding_with_model(
+            text,
+            engine=engine,
+            google_api_key=google_api_key,
+            openai_api_key=openai_api_key,
+        )
+        return emb
+
+    async def get_embedding_with_model(
+        self,
+        text: str,
+        engine: str = "api",
+        google_api_key: Optional[str] = None,
+        openai_api_key: Optional[str] = None,
+    ) -> Tuple[List[float], str]:
         text = str(text or "").strip()
         if not text:
-            return []
+            return [], ""
 
-        if engine == "local" and self.is_local_model_available():
-            try:
-                return await self._get_local_embedding(text)
-            except Exception as e:
-                logger.warning(f"Local ONNX embedding failed: {e}, falling back to API")
+        if engine == "local":
+            if self.is_local_model_available():
+                try:
+                    emb = await self._get_local_embedding(text)
+                    if emb:
+                        return emb, self.LOCAL_MODEL_ID
+                except Exception as e:
+                    logger.warning(f"Local ONNX embedding failed: {e}")
+            return [], ""
+
+        if engine == "fts":
+            return [], ""
 
         if google_api_key:
             try:
-                emb = await self._get_google_embedding(text, google_api_key)
+                emb, model_id = await self._get_google_embedding_with_model(text, google_api_key)
                 if emb:
-                    return emb
+                    return emb, model_id
             except Exception as e:
                 logger.warning(f"Google GenAI embedding failed: {e}")
 
         if openai_api_key:
             try:
-                emb = await self._get_openai_embedding(text, openai_api_key)
+                emb, model_id = await self._get_openai_embedding_with_model(text, openai_api_key)
                 if emb:
-                    return emb
+                    return emb, model_id
             except Exception as e:
                 logger.warning(f"OpenAI embedding failed: {e}")
 
         if self.is_local_model_available():
             try:
-                return await self._get_local_embedding(text)
+                emb = await self._get_local_embedding(text)
+                if emb:
+                    return emb, self.LOCAL_MODEL_ID
             except Exception as e:
                 logger.warning(f"Fallback to local ONNX failed: {e}")
 
-        return []
+        return [], ""
 
-    async def _get_google_embedding(self, text: str, api_key: str) -> List[float]:
+    async def _get_google_embedding_with_model(self, text: str, api_key: str) -> Tuple[List[float], str]:
         def _call_sync():
             from google import genai
             client = genai.Client(api_key=api_key)
@@ -525,27 +678,31 @@ class NexusEmbeddingsEngine:
                 try:
                     res = client.models.embed_content(model=m, contents=text)
                     if hasattr(res, "embedding") and hasattr(res.embedding, "values"):
-                        return list(res.embedding.values)
+                        return list(res.embedding.values), f"google:{m}"
                     if hasattr(res, "embeddings") and res.embeddings:
-                        return list(res.embeddings[0].values)
+                        return list(res.embeddings[0].values), f"google:{m}"
                 except Exception:
                     continue
             raise RuntimeError("All Google embedding models failed")
 
         return await asyncio.to_thread(_call_sync)
 
-    async def _get_openai_embedding(self, text: str, api_key: str) -> List[float]:
+    async def _get_openai_embedding_with_model(self, text: str, api_key: str) -> Tuple[List[float], str]:
         def _call_sync():
             import requests
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-            url = "https://api.openai.com/v1/embeddings"
+            model_name = "text-embedding-3-small"
             if api_key.startswith("sk-or-"):
                 url = "https://openrouter.ai/api/v1/embeddings"
-            payload = {"input": text, "model": "text-embedding-3-small"}
+                provider = "openrouter"
+            else:
+                url = "https://api.openai.com/v1/embeddings"
+                provider = "openai"
+            payload = {"input": text, "model": model_name}
             r = requests.post(url, headers=headers, json=payload, timeout=10)
             r.raise_for_status()
             data = r.json()
-            return data["data"][0]["embedding"]
+            return data["data"][0]["embedding"], f"{provider}:{model_name}"
 
         return await asyncio.to_thread(_call_sync)
 
@@ -561,20 +718,20 @@ class NexusEmbeddingsEngine:
                 self._local_session = ort.InferenceSession(model_file, opts, providers=["CPUExecutionProvider"])
 
             tok_file = os.path.join(self.models_dir, "tokenizer.json")
-            if os.path.exists(tok_file) and self._local_tokenizer is None:
-                with contextlib.suppress(Exception):
+            if self._local_tokenizer is None:
+                if not os.path.isfile(tok_file) or os.path.getsize(tok_file) <= 0:
+                    raise RuntimeError("Local tokenizer.json unavailable or invalid")
+                try:
                     from tokenizers import Tokenizer
-                    self._local_tokenizer = Tokenizer.from_file(tok_file)
+                    tokenizer = Tokenizer.from_file(tok_file)
+                    tokenizer.enable_truncation(max_length=512)
+                    self._local_tokenizer = tokenizer
+                except Exception as e:
+                    raise RuntimeError("Local tokenizer.json unavailable or invalid") from e
 
-            if self._local_tokenizer:
-                enc = self._local_tokenizer.encode(text)
-                input_ids = np.array([enc.ids], dtype=np.int64)
-                attention_mask = np.array([enc.attention_mask], dtype=np.int64)
-            else:
-                words = text.lower().split()[:64]
-                ids = [101] + [abs(hash(w)) % 30000 + 1000 for w in words] + [102]
-                input_ids = np.array([ids], dtype=np.int64)
-                attention_mask = np.ones_like(input_ids, dtype=np.int64)
+            enc = self._local_tokenizer.encode(text)
+            input_ids = np.array([enc.ids], dtype=np.int64)
+            attention_mask = np.array([enc.attention_mask], dtype=np.int64)
 
             inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
             if "token_type_ids" in [inp.name for inp in self._local_session.get_inputs()]:
@@ -596,12 +753,11 @@ class NexusEmbeddingsEngine:
 
     @staticmethod
     def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
-        if not vec1 or not vec2:
+        if not vec1 or not vec2 or len(vec1) != len(vec2):
             return 0.0
-        n = min(len(vec1), len(vec2))
-        dot = sum(vec1[i] * vec2[i] for i in range(n))
-        norm1 = math.sqrt(sum(x * x for x in vec1[:n]))
-        norm2 = math.sqrt(sum(y * y for y in vec2[:n]))
+        dot = sum(a * b for a, b in zip(vec1, vec2))
+        norm1 = math.sqrt(sum(x * x for x in vec1))
+        norm2 = math.sqrt(sum(y * y for y in vec2))
         if norm1 <= 0.0 or norm2 <= 0.0:
             return 0.0
         return dot / (norm1 * norm2)
@@ -648,7 +804,9 @@ class NexusThemesEngine:
             synopsis = "Смысловой блок диалога"
             keywords = "память"
 
-        emb = await self._embed(title, synopsis, keywords, engine, google_api_key, openai_api_key)
+        emb, model_id = await self._embed_with_model(
+            title, synopsis, keywords, engine, google_api_key, openai_api_key
+        )
         if still_wanted and not still_wanted():
             return None
 
@@ -662,7 +820,8 @@ class NexusThemesEngine:
             synopsis=synopsis,
             keywords=keywords,
             embedding=emb,
-            engine=engine if emb else "fts",
+            engine=self._engine_for_model(emb, model_id, engine),
+            embedding_model=model_id if emb else "",
         )
         return self.db.get_theme(theme_id)
 
@@ -676,7 +835,7 @@ class NexusThemesEngine:
                 content = content[:200] + "..."
             dialog_lines.append(f"{role}: {content}")
 
-        dialog_sample = "\n".join(dialog_lines[-40:])
+        dialog_sample = "\n".join(dialog_lines)
         prompt = (
             "Ты - библиотекарь долгосрочной памяти. Проанализируй этот блок диалога из 25 пар реплик и верни СТРОГО один валидный JSON:\n"
             "{\n"
@@ -692,10 +851,7 @@ class NexusThemesEngine:
             raw_ai = await ask_ai_fn(prompt)
             clean_json = re.sub(r"^```(?:json)?\s*", "", str(raw_ai).strip(), flags=re.IGNORECASE)
             clean_json = re.sub(r"\s*```$", "", clean_json).strip()
-            m = re.search(r"(\{[\s\S]*?\})", clean_json)
-            if m:
-                clean_json = m.group(1)
-            data = json.loads(clean_json)
+            data = _extract_first_json_object(clean_json)
             if not (data.get("title") or data.get("synopsis")):
                 raise ValueError("no title or synopsis in the answer")
             return (
@@ -707,8 +863,17 @@ class NexusThemesEngine:
             logger.warning(f"Auto-theme AI generation failed: {e}")
             return None
 
-    async def _embed(self, title, synopsis, keywords, engine, google_api_key, openai_api_key):
-        return await self.embeddings.get_embedding(
+    def _engine_for_model(self, emb: List[float], model_id: str, requested_engine: str) -> str:
+        if not emb:
+            return "fts"
+        if model_id == self.embeddings.LOCAL_MODEL_ID:
+            return "local"
+        return "api" if requested_engine == "local" else requested_engine
+
+    async def _embed_with_model(
+        self, title, synopsis, keywords, engine, google_api_key, openai_api_key
+    ) -> Tuple[List[float], str]:
+        return await self.embeddings.get_embedding_with_model(
             f"{title}. {synopsis}. Ключевые слова: {keywords}",
             engine=engine,
             google_api_key=google_api_key,
@@ -747,7 +912,9 @@ class NexusThemesEngine:
                 continue
             title, synopsis, keywords = summary
             title = title or f"Диалог #{found[0][0]}-{found[-1][0]}"
-            emb = await self._embed(title, synopsis, keywords, engine, google_api_key, openai_api_key)
+            emb, model_id = await self._embed_with_model(
+                title, synopsis, keywords, engine, google_api_key, openai_api_key
+            )
             dates = [date for _, date, _ in _dated_pairs(messages) if date]
             self.db.rewrite_theme(
                 theme.id,
@@ -759,7 +926,8 @@ class NexusThemesEngine:
                 synopsis=synopsis,
                 keywords=keywords,
                 embedding=emb,
-                engine=engine if emb else "fts",
+                engine=self._engine_for_model(emb, model_id, engine),
+                embedding_model=model_id if emb else "",
             )
             rewritten += 1
         return rewritten, removed, failed
@@ -788,7 +956,7 @@ class NexusThemesEngine:
             return []
 
         limit = max(1, min(int(limit or 5), 20))
-        query_emb = await self.embeddings.get_embedding(
+        query_emb, query_model = await self.embeddings.get_embedding_with_model(
             query,
             engine=engine,
             google_api_key=google_api_key,
@@ -802,12 +970,17 @@ class NexusThemesEngine:
         scored: List[Tuple[ThemeRecord, float]] = []
         if query_emb:
             for t in themes:
-                if t.embedding:
-                    vec_score = self.embeddings.cosine_similarity(query_emb, t.embedding)
-                    boost = 0.15 if t.id == fts_top_id else (0.08 if t.id in fts_ids else 0.0)
-                    total_score = vec_score + boost
-                    if total_score >= threshold:
-                        scored.append((t, round(min(0.99, total_score), 3)))
+                if (
+                    not t.embedding
+                    or len(t.embedding) != len(query_emb)
+                    or t.embedding_model != query_model
+                ):
+                    continue
+                vec_score = self.embeddings.cosine_similarity(query_emb, t.embedding)
+                boost = 0.15 if t.id == fts_top_id else (0.08 if t.id in fts_ids else 0.0)
+                total_score = vec_score + boost
+                if total_score >= threshold:
+                    scored.append((t, round(min(0.99, total_score), 3)))
             if scored:
                 scored.sort(key=lambda item: item[1], reverse=True)
                 return scored[:limit]
@@ -856,18 +1029,46 @@ class NexusThemesEngine:
     ) -> int:
         themes = self.db.get_all_themes()
         updated = 0
+        target_model_id: Optional[str] = (
+            self.embeddings.LOCAL_MODEL_ID if engine == "local" else None
+        )
         for t in themes:
-            if force or not t.embedding or len(t.embedding) == 0:
-                text = f"{t.title}. {t.synopsis}. Ключевые слова: {t.keywords}"
-                emb = await self.embeddings.get_embedding(
-                    text,
-                    engine=engine,
-                    google_api_key=google_api_key,
-                    openai_api_key=openai_api_key,
-                )
-                if emb:
-                    self.db.update_theme_embedding(t.id, emb, engine=engine)
-                    updated += 1
+            needs_update = (
+                force
+                or not t.embedding
+                or t.engine != engine
+                or (target_model_id is not None and t.embedding_model != target_model_id)
+            )
+            if not needs_update and target_model_id is not None:
+                continue
+
+            text = f"{t.title}. {t.synopsis}. Ключевые слова: {t.keywords}"
+            emb, model_id = await self.embeddings.get_embedding_with_model(
+                text,
+                engine=engine,
+                google_api_key=google_api_key,
+                openai_api_key=openai_api_key,
+            )
+            if not emb:
+                if not needs_update:
+                    break
+                continue
+
+            effective_engine = self._engine_for_model(emb, model_id, engine)
+            if engine == "local" and model_id != self.embeddings.LOCAL_MODEL_ID:
+                continue
+            if target_model_id is None and effective_engine == engine:
+                if model_id:
+                    target_model_id = model_id
+                    if not needs_update and t.embedding_model == target_model_id:
+                        continue
+                elif not needs_update:
+                    break
+
+            if not force and t.engine == effective_engine and t.embedding_model == model_id and t.embedding:
+                continue
+            self.db.update_theme_embedding(t.id, emb, engine=effective_engine, embedding_model=model_id)
+            updated += 1
         return updated
 
     def next_chunk(self, chat_id: str, history: List[dict]) -> Optional[Tuple[int, int, List[dict]]]:

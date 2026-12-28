@@ -279,7 +279,7 @@ class UiStylesMixin:
             return None
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)
-            if not html_blocks or len(html_blocks) > 32000:
+            if not html_blocks or len(html_blocks.encode("utf-8")) > 32000:
                 return None
             kwargs = {"text": "⌛", "message": message, "silent": True}
             reply_to = self._rich_reply_to(message)
@@ -303,6 +303,32 @@ class UiStylesMixin:
                 await form.edit(str(text), reply_markup=reply_markup)
         return form
 
+    def _release_stale_unit_callbacks(self, unit, new_rows=None) -> None:
+        if not isinstance(unit, dict):
+            return
+        inline = getattr(self, "inline", None)
+        custom_map = getattr(inline, "_custom_map", None)
+        if not isinstance(custom_map, dict):
+            return
+        old_keys = {
+            btn.get("_callback_data")
+            for row in (unit.get("buttons") or [])
+            if isinstance(row, list)
+            for btn in row
+            if isinstance(btn, dict) and btn.get("_callback_data")
+        }
+        if not old_keys:
+            return
+        new_keys = {
+            btn.get("_callback_data")
+            for row in (new_rows or [])
+            if isinstance(row, list)
+            for btn in row
+            if isinstance(btn, dict) and btn.get("_callback_data")
+        }
+        for stale in old_keys - new_keys:
+            custom_map.pop(stale, None)
+
     async def _panel_try_rich(self, entity, text: str, reply_markup) -> bool:
         inline_id = self._inline_id_of(entity)
         bot_ref = None if inline_id else self._bot_chat_msg_of(entity)
@@ -311,11 +337,12 @@ class UiStylesMixin:
             return False
         try:
             html_blocks, rows = self._rich_panel_source(text, reply_markup)
-            if not html_blocks or len(html_blocks) > 32000:
+            if not html_blocks or len(html_blocks.encode("utf-8")) > 32000:
                 return False
             await self._rich_edit_inline(entity, html=html_blocks)
             unit = self.inline._units.get(getattr(entity, "unit_id", None))
             if unit is not None:
+                self._release_stale_unit_callbacks(unit, rows)
                 unit["buttons"] = rows
                 unit["text"] = str(text)
             return True

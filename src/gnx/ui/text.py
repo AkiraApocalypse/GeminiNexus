@@ -31,17 +31,17 @@ class UiTextMixin:
                 "<b>📊 gstat</b> <i>Сводки и диагностические статусы модуля.</i>",
                 self._help_block(
                     "1. Основное",
-                    "<code>.gstat</code> - статистика текущей сессии (запросы, токены, время).",
-                    "<code>.gstat build</code> / <code>.gstat info</code> - архитектура GeminiNexus (или <code>.ginfo</code>).",
-                    "<code>.gstat reset</code> - сбросить накопленную статистику сессии.",
-                    "<code>.gstat runtime</code> - runtime-состояние модуля.",
-                    "<code>.gstat config</code> - быстрый snapshot настроек.",
+                    "<code>.ggen stat</code> - статистика текущей сессии (запросы, токены, время).",
+                    "<code>.ggen stat build</code> / <code>.ggen stat info</code> - архитектура GeminiNexus (или <code>.ggen info</code>).",
+                    "<code>.ggen stat reset</code> - сбросить накопленную статистику сессии.",
+                    "<code>.ggen stat runtime</code> - runtime-состояние модуля.",
+                    "<code>.ggen stat config</code> - быстрый snapshot настроек.",
                 ),
                 self._help_block(
                     "2. Провайдеры и ключи",
-                    "<code>.gstat providers</code> - провайдеры, модели и возможности.",
-                    "<code>.gstat keys</code> - краткий статус ключей по провайдерам.",
-                    "<code>.gskey check ...</code> - полноценная проверка ключей.",
+                    "<code>.ggen stat providers</code> - провайдеры, модели и возможности.",
+                    "<code>.ggen stat keys</code> - краткий статус ключей по провайдерам.",
+                    "<code>.ggen skey check ...</code> - полноценная проверка ключей.",
                 ),
             ]
         )
@@ -73,11 +73,14 @@ class UiTextMixin:
                     "<i>Глобальная память как и раньше импортируется только в Saved Messages.</i>",
                 ),
                 self._help_block(
-                    "4. Личные заметки ИИ (память вне скользящего окна)",
-                    "<code>.gmem notes</code> (или <code>.gnotes</code>) - список заметок ИИ.",
-                    "<code>.gnotes del <номер></code> - удалить заметку.",
-                    "<code>.gnotes clear</code> - очистить все заметки чата.",
-                    "<code>.gnotes add <текст></code> - добавить заметку вручную.",
+                    "4. Заметки, окно, сжатие и промпты",
+                    "<code>.gmem notes [add/del/clear]</code> - заметки ИИ вне окна.",
+                    "<code>.gmem compact [keep=N]</code> - сжать рабочую сессию.",
+                    "<code>.gmem window [on/off/N]</code> - скользящее окно контекста.",
+                    "<code>.gmem themes [лист/cfg/reindex]</code> - векторные главы памяти.",
+                    "<code>.gmem kb &lt;add/list/forget&gt;</code> - база знаний.",
+                    "<code>.gmem prompt</code> / <code>.gmem presets</code> - системный промпт и пресеты.",
+                    "<code>.gmem ch [chat] &lt;N&gt; &lt;вопрос&gt;</code> - анализ истории чата.",
                 ),
             ]
         )
@@ -215,7 +218,14 @@ class UiTextMixin:
                         result_parts.append(stripped_part)
         return "\n\n".join(result_parts)
 
-    def _get_inline_buttons(self, chat_id, base_message_id, orch_trace_uid: str = None, orch_contrib_count: int = 0):
+    def _get_inline_buttons(
+        self,
+        chat_id,
+        base_message_id,
+        orch_trace_uid: str = None,
+        orch_contrib_count: int = 0,
+        think_uid: str = None,
+    ):
         if chat_id is None or base_message_id is None:
             return None
         try:
@@ -228,14 +238,20 @@ class UiTextMixin:
             clear_lbl = "× " + (re.sub(r"^[^\wА-Яа-яЁё\u3040-\u9fff]+\s*", "", self.strings["btn_clear"]) or "Очистить")
             regen_lbl = "↻ " + (re.sub(r"^[^\wА-Яа-яЁё\u3040-\u9fff]+\s*", "", self.strings["btn_regenerate"]) or "Другой ответ")
             orch_lbl = f"Ответы моделей ({orch_contrib_count})"
+            think_lbl = "Размышление"
         else:
             clear_lbl = self.strings["btn_clear"]
             regen_lbl = self.strings["btn_regenerate"]
             orch_lbl = f"👁 Ответы моделей ({orch_contrib_count})"
+            think_lbl = "🧠 Размышление"
         rows = [[
             {"text": clear_lbl, "callback": self._clear_callback, "args": (chat_id,)},
             {"text": regen_lbl, "data": f"gemini:regen:{chat_id}:{base_message_id}"},
         ]]
+        if think_uid:
+            rows.append([
+                {"text": think_lbl, "data": f"gemini:think:{think_uid}:0"}
+            ])
         if orch_trace_uid and orch_contrib_count > 0:
             rows.append([
                 {"text": orch_lbl, "data": f"gemini:orch:{orch_trace_uid}:0"}
@@ -383,6 +399,9 @@ class UiTextMixin:
             )
             if mem_rows:
                 rows.extend(mem_rows)
+        if data.get("think_uid"):
+            think_text = "Размышление" if is_min else "🧠 Размышление"
+            rows.append([{"text": think_text, "data": f"gemini:think:{data['think_uid']}:0:{page_num}"}])
         if data.get("orch_uid") and data.get("orch_count"):
             orch_text = f"{'' if is_min else '👁 '}Ответы моделей ({data['orch_count']})"
             rows.append([{"text": orch_text, "data": f"gemini:orch:{data['orch_uid']}:0"}])

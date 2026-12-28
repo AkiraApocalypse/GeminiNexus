@@ -12,7 +12,7 @@ from gnx.ui import (
     rich_media_upload as gnx_rich_media_upload,
     theme_engine as gnx_theme_engine,
 )
-from ..base import logger
+from ..base import _scrub_secrets, logger
 
 
 class UiRichMixin:
@@ -160,12 +160,24 @@ class UiRichMixin:
         rows = [list(row) for row in (rows or []) if row]
         if not rows:
             return ""
-        with contextlib.suppress(Exception):
-            self.inline.generate_markup(rows)
+        active_rows = [
+            r_act
+            for r_act in ([b for b in r if isinstance(b, dict) and not b.get("disabled")] for r in rows)
+            if r_act
+        ]
+        if active_rows:
+            with contextlib.suppress(Exception):
+                self.inline.generate_markup(active_rows)
         with contextlib.suppress(Exception):
             rows = [list(r) for r in (self._theme_buttons(rows) or rows)]
-        with contextlib.suppress(Exception):
-            self.inline.generate_markup(rows)
+        active_themed = [
+            r_act
+            for r_act in ([b for b in r if isinstance(b, dict) and not b.get("disabled")] for r in rows)
+            if r_act
+        ]
+        if active_themed:
+            with contextlib.suppress(Exception):
+                self.inline.generate_markup(active_themed)
         emoji_chars = {}
         with contextlib.suppress(Exception):
             try:
@@ -204,7 +216,7 @@ class UiRichMixin:
                     attrs = f'type="copy_text" text="{_attr(str(btn["copy"]))}"'
                 else:
                     continue
-                style = str(btn.get("style") or "")
+                style = "" if btn.get("disabled") else str(btn.get("style") or "")
                 if style in {"primary", "danger", "success"} or (style == "link" and 'type="callback_data"' in attrs):
                     attrs += f' style="{style}"'
                 cells.append(f"<tg-button {attrs}>{label}</tg-button>")
@@ -386,15 +398,39 @@ class UiRichMixin:
             text = cls._MODEL_HTML_MEDIA_TAG_RE.sub(html_repl, text)
         return text
 
-    @staticmethod
-    def _rich_close_live_blocks(body: str) -> str:
-        if body.count("```") % 2:
-            body += "\n```"
-        opened = len(re.findall(r"<details\b[^>]*>", body, flags=re.I))
-        closed = len(re.findall(r"</details\s*>", body, flags=re.I))
-        if opened > closed:
-            body += "\n" + ("</details>" * (opened - closed))
-        if body.count("$$") % 2:
+    _RICH_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+    _RICH_INLINE_CODE_RE = re.compile(r"(`+)((?:(?!\1).)*?)\1")
+
+    @classmethod
+    def _rich_close_unbalanced_blocks(cls, body: str) -> str:
+        open_fence = None
+        tags = ("pre", "blockquote", "details")
+        opened = {t: 0 for t in tags}
+        closed = {t: 0 for t in tags}
+        math_dollars = 0
+        for line in body.splitlines():
+            if open_fence is None:
+                m = cls._RICH_OPEN_FENCE_RE.match(line)
+                if m:
+                    fence, info = m.group(1), m.group(2)
+                    if fence[0] == "~" or "`" not in info:
+                        open_fence = (fence[0], len(fence))
+                        continue
+                clean_line = cls._RICH_INLINE_CODE_RE.sub("", line) if "`" in line else line
+                for t in tags:
+                    opened[t] += len(re.findall(rf"<{t}\b[^>]*>", clean_line, flags=re.I))
+                    closed[t] += len(re.findall(rf"</{t}\s*>", clean_line, flags=re.I))
+                math_dollars += clean_line.count("$$")
+            else:
+                fc, flen = open_fence
+                if re.match(rf"^[ ]{{0,3}}{re.escape(fc)}{{{flen},}}[ \t]*$", line):
+                    open_fence = None
+        if open_fence is not None:
+            body += "\n" + (open_fence[0] * open_fence[1])
+        for t in tags:
+            if opened[t] > closed[t]:
+                body += "\n" + (f"</{t}>" * (opened[t] - closed[t]))
+        if math_dollars % 2:
             body += "\n$$"
         return body
 
@@ -475,16 +511,44 @@ class UiRichMixin:
         has_code = "```" in text or "`" in text
         return bool(has_code and cls._RICH_NOAUTOLINK_PATH_RE.search(text))
 
+    def _rich_thinking_details(self, thinking_steps, *, truncated: bool | None = None) -> str:
+        if not thinking_steps or not self.config.get("thinking_preview", True):
+            return ""
+        cleaned = (
+            self._clean_thinking_steps(thinking_steps)
+            if hasattr(self, "_clean_thinking_steps")
+            else []
+        )
+        if not cleaned:
+            return ""
+        icon = self._rich_icon("5116599934203724812", "🧠")
+        n = len(cleaned)
+        word = self._steps_word_ru(n) if hasattr(self, "_steps_word_ru") else "шагов"
+        body_lines = []
+        for item in cleaned:
+            s_title = utils.escape_html(_scrub_secrets(str(item.get("title") or "анализ")))
+            s_text = "<br>".join(utils.escape_html(_scrub_secrets(ln)) for ln in str(item.get("text") or "").split("\n"))
+            body_lines.append(f"<b>{item['step']}. {s_title}</b><br>{s_text}")
+        is_trunc = (
+            bool(truncated)
+            if truncated is not None
+            else (hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps))
+        )
+        if is_trunc:
+            body_lines.append("<i>…обрезано (полный текст - по кнопке ниже)</i>")
+        return self._rich_details(f"{icon} <b>Размышление · {n} {word}</b>", body_lines)
+
     def _compose_rich_markdown(self, *, provider, model, request_text, result_text, mem_indicator, elapsed,
                                input_tokens, output_tokens, attempt, search_icon="", tool_trace=None,
                                extra_html="", buttons=None, live=False, ask=None, confirm=None, inline_buttons=None,
-                               inline_place="blocks", attachments=None, omit_empty_placeholder=False) -> str:
+                               inline_place="blocks", attachments=None, omit_empty_placeholder=False,
+                               usage_meta=None, thinking_steps=None) -> str:
         staged = [
             a for a in (attachments or [])
             if isinstance(a, dict) and gnx_rich_media_upload.RICH_MEDIA_ID_RE.fullmatch(str(a.get("id") or ""))
         ][:gnx_rich_media_upload.RICH_MAX_ATTACHMENTS]
         allowed_ids = {str(a["id"]) for a in staged}
-        body = self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip())
+        body = _scrub_secrets(self._rich_tame_model_buttons(str(result_text or "").replace("\r\n", "\n").strip()))
         body = self._rich_sanitize_model_media(body, allowed_ids=allowed_ids, live=live)
         if not body and not live and not staged:
             return ""
@@ -499,6 +563,7 @@ class UiRichMixin:
                 output_tokens=int(output_tokens or 0),
                 tool_count=tools_used,
                 memory_hint=re.sub(r"<[^>]+>", "", mem).strip() if self._is_minimal_layout() else "",
+                usage_meta=usage_meta,
             )
         except Exception:
             logger.debug("rich: title failed", exc_info=True)
@@ -518,14 +583,20 @@ class UiRichMixin:
         if inline_buttons and not live and inline_place == "title":
             title_button = self._rich_buttons_html(inline_buttons, bare=True)
         parts = [f"<p>{title} {title_button}</p>" if title_button else f"<p>{title}</p>"]
+        live_steps_block = ""
+        if live and not body and hasattr(self, "_format_live_steps_window"):
+            live_steps_block = self._format_live_steps_window(
+                tool_trace, thinking_steps, rich=True, provider=provider
+            )
+            if live_steps_block:
+                parts.append(live_steps_block)
         if body:
             body = self._rich_safe_emoji(body, live=live)
-            if live:
-                body = self._rich_close_live_blocks(body)
-            else:
+            if not live:
                 body = self._rich_sources_to_footnotes(body)
+            body = self._rich_close_unbalanced_blocks(body)
             parts.append(body)
-        elif not omit_empty_placeholder:
+        elif not omit_empty_placeholder and not live_steps_block:
             parts.append("<p><i>" + ("агент выполняет действия…" if tool_trace else "думаю…") + "</i></p>")
         if staged:
             if live:
@@ -558,7 +629,12 @@ class UiRichMixin:
             block = self._rich_memory_details(mem)
             if block:
                 parts.append(block)
-        if tool_trace:
+        if thinking_steps and not live:
+            is_trunc = (hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps))
+            think_block = self._rich_thinking_details(thinking_steps, truncated=is_trunc)
+            if think_block:
+                parts.append(think_block)
+        if tool_trace and not live:
             trace_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
             if self._is_ascii_layout():
                 trace_html = self._apply_ui_theme_text(trace_html)
@@ -606,6 +682,7 @@ class UiRichMixin:
                 mem_indicator=mem_indicator, elapsed=elapsed, input_tokens=input_tokens, output_tokens=output_tokens,
                 attempt=attempt, search_icon=search_icon, tool_trace=tool_trace, live=True, ask=ask, confirm=confirm,
                 attachments=staged, omit_empty_placeholder=omit_empty_placeholder,
+                usage_meta=usage_meta, thinking_steps=thinking_steps,
             )
         return markdown
 

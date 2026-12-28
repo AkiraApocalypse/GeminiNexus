@@ -115,8 +115,18 @@ class CliRunnerMixin:
 
         full_prompt = prompt
         if file_paths:
-            refs = " ".join(f"@{p}" for p in file_paths)
-            full_prompt = f"{refs}\n\n{prompt}"
+            seen_fp = set()
+            unique_fps = []
+            for fp in file_paths:
+                fp_s = str(fp)
+                if not fp_s or fp_s in seen_fp:
+                    continue
+                seen_fp.add(fp_s)
+                if f"@{fp_s}" not in str(prompt or ""):
+                    unique_fps.append(fp_s)
+            if unique_fps:
+                refs = " ".join(f"@{p}" for p in unique_fps)
+                full_prompt = f"{refs}\n\n{prompt}"
 
         is_agy = provider in {"agy", "antigravity"} or ("agy" in os.path.basename(cli).lower())
 
@@ -147,6 +157,7 @@ class CliRunnerMixin:
                 self._write_agy_history_file(active_conv, full_history)
 
             bridge_available = self._bridge_available()
+            ask_rule_line = "• Вопрос владельцу: встроенный ask_question здесь НЕ работает (сразу возвращает пусто). " + ASK_BY_BUTTONS_RU
             if is_orch_worker:
                 sys_parts = [
                     "[DIRECTIVES]",
@@ -161,12 +172,23 @@ class CliRunnerMixin:
                     "• Вывод: строго обычный текст (prose) - он идёт напрямую в чат. ЗАПРЕЩЕНЫ сырые JSON-вызовы моста и системные команды терминала/сканирование логов без явной просьбы.",
                     "• Встроенный ask_question здесь не работает: если нужно уточнение, задай вопрос в самом ответе.",
                 ]
+            elif self._is_heroku_eval_only_mode():
+                sys_parts = [
+                    "[DIRECTIVES]",
+                    "• Роль: ИИ-ассистент в Telegram (режим Heroku Eval: полный мост отключён).",
+                    "• Prose vs Eval: на обычные вопросы отвечай СРАЗУ обычным текстом (prose). Для задач в Telegram вызывай telegram_eval / session.command.eval(code, timeout=1..300).",
+                    "• Песочница eval: client, message, reply, chat_id, target, answer, resolve_peer, functions, types. Чтение сразу, изменения - по подтверждению владельца (в YOLO до 5 простых).",
+                    ask_rule_line,
+                    "• Вложения в Rich-ответ: telegram_rich_attach(path=...).",
+                    self._agy_media_directive(),
+                    "• Границы: ЗАПРЕЩЕНО запускать shell/логи/grep, читать TELEGRAM_BRIDGE_TOOLS.md или loaded_modules/* без явной просьбы владельца. В eval не выводи секреты/токены/auth_key.",
+                ]
             else:
                 sys_parts = [
                     "[DIRECTIVES]",
                     "• Роль: ИИ-ассистент в Telegram.",
                     "• Prose vs Tools: на обычные вопросы и беседу отвечай СРАЗУ обычным текстом (prose, без JSON и без session.chat.interact - бот сам отправит ответ в чат).",
-                    "• Вопрос владельцу: встроенный ask_question здесь НЕ работает (сразу возвращает пусто). " + ASK_BY_BUTTONS_RU,
+                    ask_rule_line,
                     "• Протокол действий: нативные MCP-тулы telegram-bridge вызывай напрямую; либо верни СТРОГО один чистый JSON {\"action\": \"...\", ...} БЕЗ предварительного текста. Финальный ответ пиши один раз без JSON.",
                     "• Границы: ЗАПРЕЩЕНО запускать shell/логи/grep, читать TELEGRAM_BRIDGE_TOOLS.md или loaded_modules/* без явной просьбы владельца. В eval не выводи секреты/токены/auth_key.",
                     "• Веб: для свежих фактов, цен, новостей и ссылок ОБЯЗАТЕЛЬНО используй web.search(query, limit) и web.fetch(url) - никогда не выдумывай поиск.",
@@ -175,7 +197,7 @@ class CliRunnerMixin:
                     "• Основные действия моста:",
                     "  - Чаттинг (только по просьбе пообщаться в чате, до 6-8 шагов): session.chat.interact(target, text?, reply_to?, limit?, wait_seconds=2..4)",
                     "  - Чтение: session.message.history(target, limit, from_user?) · session.message.search(target, query, limit) · session.message.get(target, message_ids) · session.dialogs.list(limit)",
-                    "  - Отправка/реплаи (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) - вызывай при явной просьбе написать отдельным сообщением или реплаем.",
+                    "  - Отправка/реплаи/кнопки (никогда через eval!): session.message.send(target, text?, path?, caption?, reply_to='reply'|'current'|id) · session.message.click(target, message_id?, text|row+col|index|data) - нажать инлайн-кнопку.",
                     self._agy_other_tools_directive(),
                 ]
             target_sys = str(target_sys or "").replace(SECRETS_DIRECTIVE_RU, "").strip()
@@ -224,7 +246,7 @@ class CliRunnerMixin:
                 cmd.extend(["--model", target_model])
             if reasoning_effort and reasoning_effort.lower() in {"low", "medium", "high", "xhigh", "max"}:
                 if (
-                    not any(target_model.endswith(sfx) for sfx in ("-high", "-medium", "-low", "-xhigh", "-thinking"))
+                    not any(target_model.endswith(sfx) for sfx in ("-high", "-medium", "-low", "-xhigh", "-max", "-thinking"))
                     and "claude" not in target_model
                     and "orchestrator" not in target_model
                 ):
@@ -466,7 +488,7 @@ class CliRunnerMixin:
                 self._request_sessions[matched_k]["proc"] = proc
             try:
                 if provider == "opencode":
-                    run = OpenCodeRun(self, model_name or target_model, trace_sink)
+                    run = OpenCodeRun(self, model_name or target_model, trace_sink, on_chunk=on_chunk)
                     return await asyncio.wait_for(run.stream(proc, gen_prompt.encode("utf-8"), on_step), timeout=cli_timeout)
                 stdout, stderr = await asyncio.wait_for(proc.communicate(gen_prompt.encode("utf-8")), timeout=cli_timeout)
             except asyncio.TimeoutError:

@@ -380,7 +380,7 @@ class CommandsStopAnswerMixin:
             with contextlib.suppress(Exception):
                 await m.delete()
 
-    @loader.command(alias="гответ", aliases=["гответ"])
+    @loader.command()
     async def gans(self, message: Message):
         """[текст] (+ медиа или реплай) - ответить на вопрос модели: текст, премиум-эмодзи, фото, файлы, голосовые, видео."""
         html_text = ""
@@ -443,9 +443,9 @@ class CommandsStopAnswerMixin:
             await self._terminate_request_session(entry, chat_key, notify_bot_pm=False)
         return lines, len(reg)
 
-    @loader.command(alias="гстоп", aliases=["гстоп", "stop", "стоп"])
+    @loader.command(alias="stop", aliases=["stop"])
     async def gstop(self, message: Message):
-        """[all] - остановить то, что выполняется в этом чате (запросы, .gresearch, .gimg, .gmusic); all - везде."""
+        """[all] - остановить то, что выполняется в этом чате (запросы, .ggen research/img/music); all - везде."""
         args = utils.get_args_raw(message).strip().lower()
         stop_all = args in ("all", "все", "всё")
         chat_ids = {utils.get_chat_id(message), getattr(message, "chat_id", None)}

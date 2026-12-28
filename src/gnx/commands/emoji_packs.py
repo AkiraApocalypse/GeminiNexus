@@ -3,7 +3,7 @@
 import re
 import random
 import html
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl import types as tg_types
 from herokutl.tl import functions as tl_functions
@@ -190,7 +190,7 @@ class CommandsEmojiPacksMixin:
 
         if not packs:
             if not saved:
-                return [self._own_prefix(f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.tgp add &lt;ссылка/реплай&gt;</code></blockquote>")]
+                return [self._own_prefix(f"{header}\n<blockquote expandable>Список пуст.\nДобавьте эмодзи-паки командой: <code>.ggen tgp add &lt;ссылка/реплай&gt;</code></blockquote>")]
             return [self._own_prefix(f"{header}\n<blockquote expandable>По запросу «{utils.escape_html(query)}» ничего не найдено.</blockquote>")]
 
         if show_titles:
@@ -240,27 +240,11 @@ class CommandsEmojiPacksMixin:
         for text in msgs:
             await self.client.send_message(call.chat_id, text)
 
-    @loader.command(
-        ru_doc="Управление и список кастомных эмодзи-паков Telegram Premium (TGP).\n"
-               "Использование:\n"
-               "• .tgp - показать список паков\n"
-               "• .tgp add <ссылка/название/reply> - добавить пак\n"
-               "• .tgp del <название/номер/reply> - удалить пак\n"
-               "• .tgp clear - очистить весь список паков",
-    )
-    async def tgp(self, message: Message):
-        """[add/del/clear/flags] [args] - управление и просмотр кастомных эмодзи-паков Telegram Premium."""
-        await self._tgp_handler(message)
+    async def tgp(self, message: Message, raw_args: str = None):
+        await self._tgp_handler(message, raw_args=raw_args)
 
-    @loader.command(
-        ru_doc="Алиас для .tgp - управление кастомными эмодзи-паками Telegram Premium.",
-    )
-    async def gtgp(self, message: Message):
-        """[add/del/clear/flags] [args] - алиас для .tgp."""
-        await self._tgp_handler(message)
-
-    async def _tgp_handler(self, message: Message):
-        raw_args = utils.get_args_raw(message) or ""
+    async def _tgp_handler(self, message: Message, raw_args: str = None):
+        raw_args = (raw_args if raw_args is not None else utils.get_args_raw(message)) or ""
         clean_args = raw_args.strip()
         tokens = clean_args.split()
         subcmd = tokens[0].lower() if tokens else ""
@@ -374,7 +358,7 @@ class CommandsEmojiPacksMixin:
             return await utils.answer(
                 message,
                 f"<tg-emoji emoji-id=5350477112677515642>⚠️</tg-emoji> <b>Укажите название, ссылку или номер для удаления:</b>\n"
-                f"<code>{self._hint('tgp del')} &lt;название/номер&gt;</code>\n\n"
+                f"<code>{self._hint('ggen tgp del')} &lt;название/номер&gt;</code>\n\n"
                 f"Сохранённые паки:\n" + "\n".join(lines)
             )
 

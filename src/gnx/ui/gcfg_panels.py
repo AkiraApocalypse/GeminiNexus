@@ -21,6 +21,7 @@ from ..base import (
     MODEL_PROFILE_CHOICES,
     PRIVACY_CLI_PROVIDERS,
     _parse_switch,
+    _scrub_secrets,
 )
 
 
@@ -99,8 +100,14 @@ class GcfgPanelsMixin:
                 "max_tokens": {"label": "Макс. токенов", "type": "int", "config_key": "max_tokens", "section": "gen"},
                 "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming", "section": "gen"},
                 "sys_instruction": {"label": "Системная инструкция", "type": "str", "config_key": "system_instruction", "section": "gen"},
-                "reasoning": {"label": "Глубина рассуждений", "type": "choice", "config_key": "reasoning_effort", "choices": ["none", "minimal", "low", "medium", "high"], "section": "gen"},
             })
+            if provider == "openai":
+                fields["reasoning"] = {
+                    "label": "Глубина рассуждений (только OpenAI)",
+                    "type": "peffort",
+                    "choices": ["default", "none", "minimal", "low", "medium", "high"],
+                    "section": "gen",
+                }
         if provider == "anthropic":
             fields.update({
                 "temperature": {"label": "Температура (только этот провайдер)", "type": "ptemp", "section": "gen"},
@@ -154,7 +161,7 @@ class GcfgPanelsMixin:
             "agent_log": {"label": "Лог агента", "type": "bool", "config_key": "show_agent_log"},
             "cmdlog": {"label": "Команды агента", "type": "bool", "config_key": "show_agent_commands"},
             "memory": {"label": "Общая память", "type": "bool", "config_key": "global_memory"},
-            "vector": {"label": f"Векторная память ({self._hint('gthemes', html=False)})", "type": "bool", "config_key": "vector_memory"},
+            "vector": {"label": f"Векторная память ({self._hint('gmem themes', html=False)})", "type": "bool", "config_key": "vector_memory"},
             "streaming": {"label": "Стриминг", "type": "bool", "config_key": "streaming"},
             "rich": {"label": "Rich-ответы", "type": "bool", "config_key": "rich_messages"},
             "botpm": {"label": f"Чат в ЛС бота (бета, без {self._hint('g', html=False)})", "type": "bool", "config_key": "bot_pm_chat"},
@@ -254,6 +261,8 @@ class GcfgPanelsMixin:
         if field_type == "ptemp":
             val = self._provider_temperature_overrides().get(self._normalize_provider_name(provider))
             return "" if val is None else val
+        if field_type == "peffort":
+            return self._openai_reasoning_effort()
         if field_type == "model":
             cli_key = self.CLI_MODEL_KEYS.get(provider)
             if cli_key and provider != "agy":
@@ -283,6 +292,8 @@ class GcfgPanelsMixin:
         if value is None or value == "":
             if field_type == "ptemp":
                 return f"<i>общая ({utils.escape_html(str(self.config.get('temperature')))})</i>"
+            if field_type == "peffort":
+                return "<i>default</i>"
             if field_type == "model":
                 return "<i>не задана</i>"
             if cfg_key.endswith("_base_url"):
@@ -312,6 +323,8 @@ class GcfgPanelsMixin:
                 raise ValueError("temperature")
             self._set_provider_temperature(provider, value)
             return value
+        if field_type == "peffort":
+            return self._set_provider_effort(provider, raw_value)
         if field_type == "bool":
             value = self._gcfg_parse_bool(raw_value)
         elif field_type == "float":
@@ -363,6 +376,8 @@ class GcfgPanelsMixin:
             self._cached_is_premium = None
         if cfg_key == "api_key":
             self._sync_google_keys_cache()
+        if cfg_key == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         return value
 
     def _gcfg_help_text(self) -> str:
@@ -389,10 +404,12 @@ class GcfgPanelsMixin:
                     "<i>\u0415\u0441\u043b\u0438 \u0443\u043a\u0430\u0437\u0430\u0442\u044c \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e\u043b\u0435 \u0431\u0435\u0437 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f, \u043c\u043e\u0434\u0443\u043b\u044c \u043f\u043e\u043a\u0430\u0436\u0435\u0442 \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0438 \u0434\u0430\u0441\u0442 \u043f\u0440\u0438\u043c\u0435\u0440.</i>",
                 ),
                 self._help_block(
-                    "3. \u0412\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u0435 \u0440\u0430\u0437\u0434\u0435\u043b\u044b",
-                    "<code>.gcfg profile</code> / <code>think</code> / <code>tools</code>",
-                    "<code>.gcfg model</code> / <code>perf</code>",
-                    "<code>.gcfg preview</code> / <code>log</code> / <code>cmdlog</code>",
+                    "3. Встроенные разделы",
+                    "<code>.gcfg profile</code> / <code>think</code> / <code>tools</code> / <code>model</code> / <code>perf</code>",
+                    "<code>.gcfg preview</code> / <code>log</code> / <code>cmdlog</code> / <code>window</code>",
+                    "<code>.gcfg auth</code> / <code>keys</code> / <code>proxy</code> / <code>theme</code> / <code>tgp</code>",
+                    "<code>.gcfg auto</code> / <code>mcp</code> / <code>skills</code> / <code>doctor</code> / <code>stat</code> / <code>info</code> / <code>map</code>",
+                    "<code>.ggen</code> - все расширенные команды и меню по разделам.",
                     "<code>.config Gemini telegram_bridge</code> - TG-мост: только команды владельца, рискованное - по кнопке",
                 ),
                 self._help_block(
@@ -446,16 +463,17 @@ class GcfgPanelsMixin:
             {"text": "🌐 Сеть", "callback": self._gcfg_net_home_cb},
         ]
         close_btn = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
+        ext_btn = {"text": "📦 Доп. команды", "callback": self._ggen_cb, "args": ("home",)}
         adv_btn = {"text": "🛠 Расширенные настройки", "callback": self._adv_home_cb}
         btns.append(section_btns)
         setup_row = self._setup_entry_row()
         btns.append(setup_row)
-        btns.append([adv_btn])
+        btns.append([ext_btn, adv_btn])
         btns.append([close_btn])
         text = self._apply_ui_theme_text(body, promote_leading=True)
         if self._rich_enabled():
             text = self._rich_panel_text(text, self._gcfg_home_rich_sections(
-                current_provider, txt_label, img_label, provider_btns, [*section_btns, adv_btn], close_btn, setup_row))
+                current_provider, txt_label, img_label, provider_btns, [*section_btns, ext_btn, adv_btn], close_btn, setup_row))
         return text, self._theme_buttons(btns)
 
     @staticmethod
@@ -518,7 +536,7 @@ class GcfgPanelsMixin:
             [setup_row, [close_btn]],
         ]
 
-    def _gcfg_image_home_view(self):
+    def _gcfg_image_home_view(self, back_section: str = ""):
         current = self._current_image_provider()
         lines = [
             f"{self._ui_icon('paint', '🎨')} <b>Генерация картинок</b>",
@@ -541,7 +559,12 @@ class GcfgPanelsMixin:
                 row = []
         if row:
             btns.append(row)
-        btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_home_cb}])
+        back_btn = (
+            {"text": "⬅️ Назад", "callback": self._ggen_cb, "args": (back_section,)}
+            if back_section
+            else {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        )
+        btns.append([back_btn])
         return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
 
     def _gcfg_eval_when_asked(self) -> str:
@@ -666,7 +689,7 @@ class GcfgPanelsMixin:
         lines.extend([
             "",
             "<b>Команды</b>",
-            f"<code>.gauth {provider}</code>",
+            f"<code>.gcfg auth {provider}</code>",
             f"<code>.gcfg {provider} model ...</code>",
         ])
         top_row = []
@@ -773,7 +796,7 @@ class GcfgPanelsMixin:
             out.append(groups["other"])
         out.append(
             "<details><summary>Команды</summary>\n\n"
-            f"<p><code>.gauth {esc(provider)}</code><br><code>.gcfg {esc(provider)} model ...</code></p>\n\n</details>"
+            f"<p><code>.gcfg auth {esc(provider)}</code><br><code>.gcfg {esc(provider)} model ...</code></p>\n\n</details>"
         )
         out.append(groups.get("nav") or [])
         return out
@@ -797,7 +820,7 @@ class GcfgPanelsMixin:
         lines.extend([
             "",
             "<b>Команды</b>",
-            f"<code>.gauth image {provider}</code>",
+            f"<code>.gcfg auth image {provider}</code>",
             f"<code>.gcfg image {provider} model ...</code>",
         ])
         top_row = []
@@ -827,10 +850,20 @@ class GcfgPanelsMixin:
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_close_cb(self, call: InlineCall):
+        unit_id = str(getattr(call, "unit_id", "") or "")
+        inline = getattr(self, "inline", None)
+        if unit_id and inline is not None:
+            unit = (getattr(inline, "_units", None) or {}).get(unit_id)
+            if unit is not None and hasattr(self, "_release_stale_unit_callbacks"):
+                self._release_stale_unit_callbacks(unit, None)
+            filters = getattr(self, "_gcfg_model_filters", None)
+            if isinstance(filters, dict):
+                for key in [k for k in filters if isinstance(k, tuple) and len(k) == 2 and k[1] == unit_id]:
+                    filters.pop(key, None)
         await call.delete()
 
-    async def _gcfg_image_home_cb(self, call: InlineCall):
-        text, btns = self._gcfg_image_home_view()
+    async def _gcfg_image_home_cb(self, call: InlineCall, back_section: str = ""):
+        text, btns = self._gcfg_image_home_view(back_section=back_section)
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_open_cb(self, call: InlineCall, provider: str):
@@ -893,7 +926,7 @@ class GcfgPanelsMixin:
         sec_main.extend([
             f"• Скользящее окно: <code>{'вкл' if win_on else 'выкл'}</code> (размер: <code>{win_size}</code> пар, авто: <code>{'вкл' if auto_win_on else 'выкл'}</code>)",
             f"• Заметки ИИ: <code>{'вкл' if notes_on else 'выкл'}</code> (макс: <code>{notes_max}</code>) · Подмешивать: <code>{'вкл' if inject_notes_on else 'выкл'}</code>",
-            f"• Векторная память: <code>{'вкл' if vec_on else 'выкл'}</code> (движок и модель - <code>.gthemes cfg</code>)",
+            f"• Векторная память: <code>{'вкл' if vec_on else 'выкл'}</code> (движок и модель - <code>.gmem themes cfg</code>)",
         ])
         sec_ui = [
             f"• Тема (UI): <code>{theme_mode}</code> · Шапка ({self._hint('g')}): {tpl_display}",
@@ -1122,6 +1155,12 @@ class GcfgPanelsMixin:
         fields["sliding_window"] = {"label": "Скользящее окно", "type": "bool", "config_key": "sliding_window", "section": "gen"}
         if cli_provider not in PRIVACY_CLI_PROVIDERS:
             fields["bridge_eval"] = {"label": "eval в мосте (песочница, все)", "type": "bool", "config_key": "bridge_eval", "section": "gen"}
+            fields["eval_standalone"] = {
+                "label": "eval без моста (все)",
+                "type": "bool",
+                "section": "gen",
+                "virtual": True,
+            }
         fields["bridge_script"] = {"label": "Скрипты в мосте (все)", "type": "bool", "config_key": "bridge_script", "section": "gen"}
         if cli_provider in self.CLI_EFFORT_CHOICES:
             fields["reasoning"] = {"label": "🧠 Рассуждения", "type": "choice", "config_key": f"{cli_provider}_reasoning_effort", "choices": list(self.CLI_EFFORT_CHOICES[cli_provider]), "section": "gen"}
@@ -1348,10 +1387,16 @@ class GcfgPanelsMixin:
         else:
             lines.append(f"🔒 {iso_status}")
         if "bridge_eval" in fields:
+            works_eval = (
+                "<b>eval без моста:</b> вкл - автономный Heroku eval (полный мост отключён); "
+                + self._gcfg_eval_when_asked() + "."
+                if self._is_heroku_eval_only_mode()
+                else "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
+                + self._gcfg_eval_when_asked() + "."
+            )
             lines.append("🐍 " + self._gcfg_eval_note(
                 cli_provider,
-                "<b>eval в мосте:</b> вкл - код в отдельной песочнице без сессии, ключей и сети; "
-                + self._gcfg_eval_when_asked() + ".",
+                works_eval,
                 "<b>eval в мосте:</b> <b>выключен</b> (переключатель ниже общий для всех провайдеров)."))
         if "bridge_script" in fields:
             lines.append("📜 " + self._gcfg_script_note(cli_provider))
@@ -1369,9 +1414,12 @@ class GcfgPanelsMixin:
             if not items:
                 continue
             for alias, meta in items:
-                value = self.config.get(meta.get("config_key", ""), "")
                 if meta.get("type") == "bool":
-                    toggles.append((alias, meta["label"], bool(value)))
+                    if alias == "eval_standalone":
+                        enabled = self._is_heroku_eval_only_mode()
+                    else:
+                        enabled = bool(self.config.get(meta.get("config_key", ""), ""))
+                    toggles.append((alias, meta["label"], enabled))
         if is_active:
             top_row = [{"text": "✓ Активен", "callback": self._gcfg_cli_open_cb, "args": (cli_provider,)}]
         else:
@@ -1531,7 +1579,7 @@ class GcfgPanelsMixin:
         else:
             notice = (
                 f"⚠️ {self._CLI_PLATFORM_NAMES[platform]} - не удалось установить или найти CLI. "
-                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('gdoctor')}</code>."
+                f"Проверь интернет и свободное место, затем запусти <code>{self._hint('ggen doctor')}</code>."
             )
         text, btns = self._gcfg_cli_provider_view(provider)
         await self._ui_edit(call, text + f"\n\n{notice}", reply_markup=btns)
@@ -1637,6 +1685,35 @@ class GcfgPanelsMixin:
         meta = fields.get(field_alias)
         if not meta or meta.get("type") != "bool":
             return await call.answer("Toggle unavailable")
+        if field_alias == "eval_standalone":
+            if sys.platform in ("win32", "cygwin"):
+                return await call.answer(
+                    "На чистой Windows eval не работает (нужен Linux/WSL).",
+                    show_alert=True,
+                )
+            if self._is_heroku_eval_only_mode():
+                self.config["bridge_eval"] = False
+                prev = getattr(self, "_eval_standalone_prev", None)
+                if isinstance(prev, tuple) and len(prev) == 2 and prev[1] != "eval":
+                    self.config["bridge_enabled"] = bool(prev[0])
+                    self.config["bridge_mode"] = str(prev[1])
+                else:
+                    self.config["bridge_mode"] = "lookup"
+                self._eval_standalone_prev = None
+                notice = "eval без моста выключен"
+            else:
+                cur_mode = self._get_codex_tg_bridge_mode()
+                if cur_mode != "eval":
+                    self._eval_standalone_prev = (bool(self.config.get("bridge_enabled", False)), cur_mode)
+                self.config["bridge_enabled"] = False
+                self.config["bridge_mode"] = "eval"
+                self.config["bridge_eval"] = True
+                notice = "🐍 eval без моста включён (bridge_mode=eval)"
+            text, btns = self._gcfg_cli_provider_view(provider)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer(notice)
+            return
         cfg_key = meta.get("config_key")
         if not cfg_key:
             return await call.answer("No config key")
@@ -1768,6 +1845,8 @@ class GcfgPanelsMixin:
         if not cfg_key:
             raise ValueError("field")
         self.config[cfg_key] = value
+        if cfg_key == "timezone" and hasattr(self, "_apply_timezone_env"):
+            self._apply_timezone_env()
         return value
 
     async def _gcfg_cmd_model(self, message: Message, raw_args: str = None):
@@ -1775,11 +1854,11 @@ class GcfgPanelsMixin:
         args = args_raw.lower()
         provider = self._normalize_provider_name()
         if args == '--s' or args.startswith('--s '):
-            status_msg = await self._ui_answer(message, self.strings["processing"])
+            query = args_raw[3:].strip()[:60] if args.startswith('--s ') else ""
             try:
-                await self._show_provider_model_catalog(status_msg, provider)
+                await self._show_provider_model_catalog(message, provider, query=query)
             except Exception as e:
-                await self._ui_answer(status_msg, self.strings["model_catalog_error"].format(utils.escape_html(str(e))))
+                await self._ui_answer(message, self.strings["model_catalog_error"].format(utils.escape_html(_scrub_secrets(str(e))[:200])))
             return
         args_raw = self._clean_model_name(args_raw)
         if not args_raw:
@@ -1820,11 +1899,9 @@ class GcfgPanelsMixin:
                 f"\n\n⚠️ <b>Возможно несовместимость!</b>\n"
                 f"Модель <code>{utils.escape_html(args_raw)}</code> может не поддерживаться провайдером <b>{self._provider_label(provider)}</b>.\n"
                 "Если не работает, смените провайдера командой:\n"
-                "<code>.gauth</code>"
+                "<code>.gcfg auth</code>"
             )
         await self._ui_answer(message, f"✅ Модель установлена: <code>{utils.escape_html(args_raw)}</code>\n🧭 Авто-подбор переключен в <code>manual</code>. Вернуть: <code>.gcfg profile auto</code>{warning}")
-
-    _GCFG_MODELS_PAGE = 10
 
     async def _gcfg_key_input(self, call: InlineCall, query: str = None, *args, provider: str = None, **kwargs):
         provider = self._normalize_provider_name(provider or kwargs.get("provider") or "")
@@ -1874,99 +1951,6 @@ class GcfgPanelsMixin:
         text, btns = self._gcfg_provider_view(provider)
         await self._ui_edit(call, text + "\n\n🗑 Ключи удалены.", reply_markup=btns)
 
-    def _forget_model_catalog(self, provider: str) -> None:
-        cache = getattr(self, "_model_catalog_cache", None)
-        if isinstance(cache, dict):
-            for k in [k for k in cache if str(k).split("@", 1)[0] == provider]:
-                cache.pop(k, None)
-
-    async def _gcfg_models_cb(self, call: InlineCall, provider: str, page: int = 0):
-        provider = self._normalize_provider_name(provider)
-        with contextlib.suppress(Exception):
-            await call.answer("Загружаю список моделей…")
-        try:
-            models = list(await self._get_provider_model_catalog(provider) or [])
-        except Exception as e:
-            text, btns = self._gcfg_provider_view(provider)
-            return await self._ui_edit(call, text + f"\n\n⚠️ Список моделей не загрузился: <code>{utils.escape_html(str(e)[:150])}</code>", reply_markup=btns)
-        text, btns = self._gcfg_models_view(provider, models, page)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    def _gcfg_models_view(self, provider: str, models: list, page: int = 0):
-        filt = str((getattr(self, "_gcfg_model_filters", None) or {}).get(provider, "") or "")
-        shown = [m for m in models if filt.lower() in str(m).lower()] if filt else list(models)
-        per = self._GCFG_MODELS_PAGE
-        pages = max(1, (len(shown) + per - 1) // per)
-        page = max(0, min(int(page or 0), pages - 1))
-        current = str(self._gcfg_current_value("provider", provider, "model", {"type": "model"}) or "")
-        live = bool(models) and list(models) != list(self._provider_curated_models(provider))
-        lines = [
-            f"📋 <b>Модели · {utils.escape_html(self._provider_label(provider))}</b>",
-            f"Сейчас: <code>{utils.escape_html(current)}</code>" if current else "Сейчас: <i>не задана</i>",
-            ("Список с сервера провайдера" if live else "Встроенный список (сервер не ответил или ключ не задан)")
-            + f" · всего <code>{len(models)}</code>"
-            + (f" · по «{utils.escape_html(filt)}»: <code>{len(shown)}</code>" if filt else ""),
-        ]
-        if not shown:
-            lines.append("<i>Ничего не найдено - измените поиск или введите модель вручную (✏️ Модель).</i>")
-        btns = [
-            [{
-                "text": ("✓ " if m == current else "") + (str(m) if len(str(m)) <= 48 else str(m)[:47] + "…"),
-                "callback": self._gcfg_model_pick_cb,
-                "args": (provider, str(m)),
-            }]
-            for m in shown[page * per:(page + 1) * per]
-        ]
-        if pages > 1:
-            nav = []
-            if page > 0:
-                nav.append({"text": "◀️", "callback": self._gcfg_models_page_cb, "args": (provider, page - 1)})
-            nav.append({"text": f"{page + 1}/{pages}", "callback": self._gcfg_models_page_cb, "args": (provider, page)})
-            if page < pages - 1:
-                nav.append({"text": "▶️", "callback": self._gcfg_models_page_cb, "args": (provider, page + 1)})
-            btns.append(nav)
-        tools = [{
-            "text": "🔍 Поиск",
-            "input": "Часть названия модели",
-            "handler": self._gcfg_models_search_input,
-            "kwargs": {"provider": provider},
-        }]
-        if filt:
-            tools.append({"text": "✖️ Сбросить поиск", "callback": self._gcfg_models_search_reset_cb, "args": (provider,)})
-        btns.append(tools)
-        btns.append([{"text": "⬅️ Назад", "callback": self._gcfg_open_cb, "args": (provider,)}])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
-
-    async def _gcfg_models_page_cb(self, call: InlineCall, provider: str, page: int):
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, page)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_models_search_input(self, call: InlineCall, query: str = None, *args, provider: str = None, **kwargs):
-        provider = self._normalize_provider_name(provider or kwargs.get("provider") or "")
-        filters = getattr(self, "_gcfg_model_filters", None)
-        if filters is None:
-            filters = self._gcfg_model_filters = {}
-        filters[provider] = str(query or kwargs.get("query") or "").strip()[:60]
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, 0)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_models_search_reset_cb(self, call: InlineCall, provider: str):
-        (getattr(self, "_gcfg_model_filters", None) or {}).pop(provider, None)
-        models = list(await self._get_provider_model_catalog(provider) or [])
-        text, btns = self._gcfg_models_view(provider, models, 0)
-        await self._ui_edit(call, text, reply_markup=btns)
-
-    async def _gcfg_model_pick_cb(self, call: InlineCall, provider: str, model: str):
-        provider = self._normalize_provider_name(provider)
-        try:
-            self._set_provider_model_direct(provider, model)
-        except Exception as e:
-            return await call.answer(str(e)[:150], show_alert=True)
-        text, btns = self._gcfg_provider_view(provider)
-        await self._ui_edit(call, text + f"\n\n✅ Модель: <code>{utils.escape_html(model)}</code>", reply_markup=btns)
-
     _NET_ROUTE_LABELS = {"auto": "авто", "direct": "напрямую", "unlocker": "анлокер", "own": "свой"}
     _NET_ROUTE_TITLES = {"agy": "agy", "api": "API (Gemini, OpenRouter…)",
                          "accounts": "Аккаунты (Claude, Codex, Copilot, Anthropic, OpenAI)"}
@@ -1995,7 +1979,7 @@ class GcfgPanelsMixin:
             eff = "напрямую"
         return f"авто → {eff}"
 
-    def _gcfg_net_view(self, notice: str = "") -> tuple:
+    def _gcfg_net_view(self, notice: str = "", back_section: str = "") -> tuple:
         from gnx import net_egress as eg
         try:
             from gnx import ag_unlocker as ul, xray_link as xl
@@ -2094,7 +2078,11 @@ class GcfgPanelsMixin:
         b["guard"] = {"text": f"🛡 Защита страны: {'вкл' if guard_on else 'выкл'}", "callback": self._gcfg_net_guard_cb}
         b["check"] = {"text": "🧪 Проверить", "callback": self._gcfg_net_check_cb}
         b["xray"] = {"text": "📦 Скачать xray", "callback": self._gcfg_net_xray_cb}
-        b["back"] = {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        b["back"] = (
+            {"text": "⬅️ Назад", "callback": self._ggen_cb, "args": (back_section,)}
+            if back_section
+            else {"text": "⬅️ Назад", "callback": self._gcfg_home_cb}
+        )
         b["close"] = {"text": "❌ Закрыть", "callback": self._gcfg_close_cb}
         rows = []
         if st.get("installed"):
@@ -2131,8 +2119,8 @@ class GcfgPanelsMixin:
             text = self._rich_panel_text(text, [s for s in sections if s != []])
         return text, self._theme_buttons(rows)
 
-    async def _gcfg_net_home_cb(self, call: InlineCall, notice: str = ""):
-        text, btns = self._gcfg_net_view(notice)
+    async def _gcfg_net_home_cb(self, call: InlineCall, notice: str = "", back_section: str = ""):
+        text, btns = self._gcfg_net_view(notice, back_section=back_section)
         await self._panel_edit(call, text, btns)
 
     async def _gcfg_net_unit_cb(self, call: InlineCall, which: str):

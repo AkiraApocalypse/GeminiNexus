@@ -3,8 +3,9 @@
 import re
 import time
 import asyncio
+import contextlib
 from urllib.parse import urlparse
-from ..base import GOOGLE_AVAILABLE, _USAGE_SINK, genai, logger, types
+from ..base import GOOGLE_AVAILABLE, _THINKING_SINK, _USAGE_SINK, _scrub_secrets, genai, logger, types
 
 
 class ProvidersGoogleMixin:
@@ -276,14 +277,15 @@ class ProvidersGoogleMixin:
                 blocks.append("<b>URL Context:</b>\n" + "\n".join(f"• {u}" for u in urls))
         return "\n\n".join(blocks)
 
-    def _extract_google_response_text(self, response) -> str:
+    def _split_google_parts(self, response) -> tuple[list[str], list[str], list[str]]:
         candidates = self._node_get(response, "candidates") or []
         candidate = candidates[0] if candidates else None
         content = self._node_get(candidate, "content") if candidate else None
         parts = self._node_get(content, "parts") or []
-        answer_parts = []
-        thought_parts = []
-        tool_parts = []
+        answer_parts: list[str] = []
+        thought_parts: list[str] = []
+        tool_parts: list[str] = []
+        show_summaries = bool(self.config.get("show_thought_summaries", False))
         for part in parts:
             text = self._node_get(part, "text")
             if text:
@@ -295,16 +297,30 @@ class ProvidersGoogleMixin:
             if executable:
                 code = self._node_get(executable, "code")
                 language = self._node_get(executable, "language") or "python"
-                if code and self.config.get("show_thought_summaries", False):
+                if code and show_summaries:
                     tool_parts.append(f"<b>Code Execution ({language}):</b>\n```python\n{code}\n```")
             code_result = self._node_get(part, "code_execution_result", "codeExecutionResult")
             if code_result:
                 output = self._node_get(code_result, "output")
-                if output and self.config.get("show_thought_summaries", False):
+                if output and show_summaries:
                     tool_parts.append(f"<b>Code Result:</b>\n```\n{output}\n```")
+        return answer_parts, thought_parts, tool_parts
+
+    def _extract_google_thought_texts(self, response) -> list[str]:
+        return self._split_google_parts(response)[1]
+
+    def _extract_google_response_text(self, response, *, record_thoughts: bool = True) -> str:
+        answer_parts, thought_parts, tool_parts = self._split_google_parts(response)
         result_text = "".join(answer_parts)
         if not result_text:
             result_text = str(getattr(response, "text", "") or "")
+        if record_thoughts and thought_parts:
+            sink = _THINKING_SINK.get()
+            if isinstance(sink, list):
+                for t_txt in thought_parts:
+                    t_clean = _scrub_secrets(str(t_txt or "").strip())[:60000]
+                    if t_clean:
+                        sink.append({"step": len(sink) + 1, "title": "анализ", "text": t_clean})
         if thought_parts and self.config.get("show_thought_summaries", False):
             result_text = "<b>Thought summary:</b>\n" + "\n\n".join(thought_parts) + ("\n\n" + result_text if result_text else "")
         if tool_parts and self.config.get("show_thought_summaries", False):
@@ -343,6 +359,17 @@ class ProvidersGoogleMixin:
                 stream = False
             else:
                 aggregated_text_parts: list = []
+                raw_thought_buf = ""
+                raw_prior = (
+                    list(on_chunk.state.get("thinking_steps") or [])
+                    if isinstance(getattr(on_chunk, "state", None), dict)
+                    else []
+                )
+                if not raw_prior:
+                    cur_sink = _THINKING_SINK.get()
+                    if isinstance(cur_sink, list):
+                        raw_prior = list(cur_sink)
+                prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
                 tokens_in_last = 0
                 tokens_out_last = 0
                 started_at = time.time()
@@ -357,7 +384,23 @@ class ProvidersGoogleMixin:
                             on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), int(tokens_in_last))
                         if tokens_out_last:
                             on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), int(tokens_out_last))
-                    chunk_text = self._extract_google_response_text(chunk)
+                    chunk_thoughts = self._extract_google_thought_texts(chunk)
+                    if chunk_thoughts and len(raw_thought_buf) < 240000:
+                        raw_thought_buf = (raw_thought_buf + "".join(chunk_thoughts))[:240000]
+                        scrubbed_th = _scrub_secrets(raw_thought_buf)[:60000].strip()
+                        if scrubbed_th:
+                            merged_th = [dict(s) for s in prior_thinking]
+                            merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_th})
+                            t_sink = _THINKING_SINK.get()
+                            if isinstance(t_sink, list):
+                                t_sink[:] = list(merged_th)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                on_chunk.state["thinking_steps"] = merged_th
+                                _runner = on_chunk.state.get("_runner")
+                                if callable(_runner):
+                                    with contextlib.suppress(Exception):
+                                        await _runner()
+                    chunk_text = self._extract_google_response_text(chunk, record_thoughts=False)
                     if chunk_text:
                         aggregated_text_parts.append(chunk_text)
                         if callable(on_chunk):
@@ -371,7 +414,7 @@ class ProvidersGoogleMixin:
                                 pass
                 full_text = "".join(aggregated_text_parts).strip()
                 if not full_text and final_response is not None:
-                    full_text = self._extract_google_response_text(final_response)
+                    full_text = self._extract_google_response_text(final_response, record_thoughts=not raw_thought_buf)
                 if not full_text:
                     raise ValueError("Empty response")
                 full_text = self._clean_model_output_prefixes(full_text)

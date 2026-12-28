@@ -4,19 +4,20 @@ import re
 import io
 import time
 import uuid
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from ..base import GOOGLE_AVAILABLE, genai
 
 
 class CommandsGenerationMixin:
-    @loader.command()
-    async def gresearch(self, message: Message):
-        '''[--max] [--plan] [--viz] запрос - Gemini Deep Research Agent.'''
-        return await self._run_stoppable("research", "🔬 Deep Research", message, self._gresearch_impl)
+    async def gresearch(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "research", "🔬 Deep Research", message,
+            lambda m: self._gresearch_impl(m, raw_args=raw_args),
+        )
 
-    async def _gresearch_impl(self, message: Message):
-        raw = utils.get_args_raw(message).strip()
+    async def _gresearch_impl(self, message: Message, raw_args: str = None):
+        raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if not raw:
             return await self._ui_answer(message, self.strings["gresearch_usage"])
         flags = set(re.findall(r"(?<!\S)--[a-zA-Z0-9_-]+", raw))
@@ -88,17 +89,18 @@ class CommandsGenerationMixin:
                 break
         await self._ui_answer(status_msg, self._handle_error(last_error or RuntimeError("Deep Research failed")))
 
-    @loader.command()
-    async def gmusic(self, message: Message):
-        """<промпт> - сгенерировать музыку/аудио через Gemini (Lyria)."""
-        return await self._run_stoppable("music", "🎵 Музыка", message, self._gmusic_impl)
+    async def gmusic(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "music", "🎵 Музыка", message,
+            lambda m: self._gmusic_impl(m, raw_args=raw_args),
+        )
 
-    async def _gmusic_impl(self, message: Message):
+    async def _gmusic_impl(self, message: Message, raw_args: str = None):
         if not GOOGLE_AVAILABLE:
             return await self._ui_answer(message, self.strings["new_sdk_missing"])
-        args = utils.get_args_raw(message)
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if not args:
-            return await self._ui_answer(message, "🎵 <b>Введите промпт для генерации музыки.</b>\nПример: <code>.gmusic веселая мелодия на гитаре</code>")
+            return await self._ui_answer(message, "🎵 <b>Введите промпт для генерации музыки.</b>\nПример: <code>.ggen music веселая мелодия на гитаре</code>")
         m = await self._ui_answer(message, "🎵 <b>Генерация аудио...</b>")
         self._stop_attach_status(m)
         keys = self._get_sorted_keys()
@@ -148,10 +150,8 @@ class CommandsGenerationMixin:
         )
         await m.delete()
 
-    @loader.command()
-    async def gcode(self, message: Message):
-        """[текст/reply] [--py/--md/--txt/--js] - отправить ответ Gemini как скачиваемый файл кода."""
-        args_raw = utils.get_args_raw(message).strip()
+    async def gcode(self, message: Message, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         ext_map = {"--py": "py", "--python": "py", "--md": "md", "--markdown": "md",
                    "--js": "js", "--ts": "ts", "--json": "json", "--txt": "txt",
                    "--html": "html", "--css": "css", "--sh": "sh", "--bash": "sh"}
@@ -241,13 +241,14 @@ class CommandsGenerationMixin:
         except Exception as e:
             await self._ui_answer(status_msg, self.strings.get("generic_error", "❗ Ошибка:\n<code>{}</code>").format(utils.escape_html(str(e))))
 
-    @loader.command()
-    async def gimg(self, message: Message):
-        """<промпт> [реплай на фото] - генерация и редактирование изображений через Gemini."""
-        return await self._run_stoppable("image", "🎨 Картинка", message, self._gimg_impl)
+    async def gimg(self, message: Message, raw_args: str = None):
+        return await self._run_stoppable(
+            "image", "🎨 Картинка", message,
+            lambda m: self._gimg_impl(m, raw_args=raw_args),
+        )
 
-    async def _gimg_impl(self, message: Message):
-        args = utils.get_args_raw(message) or ""
+    async def _gimg_impl(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)) or ""
         reply = await message.get_reply_message()
         chat_id = utils.get_chat_id(message)
         retry_entry = None
@@ -296,7 +297,7 @@ class CommandsGenerationMixin:
                     if b:
                         input_imgs.append(b)
         if not args and not input_imgs:
-            return await self._ui_answer(message, "🎨 <b>Введите промпт.</b>\nПример: <code>.gimg кот в космосе</code>")
+            return await self._ui_answer(message, "🎨 <b>Введите промпт.</b>\nПример: <code>.ggen img кот в космосе</code>")
         prompt = args if args else "Describe/Modify this image"
         image_provider = self._normalize_image_provider_name((retry_entry or {}).get("provider")) or self._current_image_provider()
         model = self._image_provider_model_name(image_provider, (retry_entry or {}).get("model"))
@@ -376,9 +377,7 @@ class CommandsGenerationMixin:
             await self._ui_answer(message, err_text)
 
 
-    @loader.command()
-    async def g3d(self, message: Message):
-        """[текст/reply image] - генерация 3D модели через NVIDIA TRELLIS"""
+    async def g3d(self, message: Message, raw_args: str = None):
         if not self._get_provider_keys("nvidia"):
             return await self._ui_answer(
                 message,
@@ -386,7 +385,7 @@ class CommandsGenerationMixin:
                 "<code>.cfg gemini Nvidia_api_key КЛЮЧ</code>\n"
                 "Получить: https://build.nvidia.com/explore/discover",
             )
-        args = utils.get_args_raw(message)
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         status_msg = await self._ui_answer(message, self.strings["processing"])
         parts, warnings = await self._prepare_parts(message, custom_text=args)
         prompt = self._extract_request_text_for_display(parts, args) if parts else args

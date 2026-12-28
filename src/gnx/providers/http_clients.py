@@ -32,7 +32,43 @@ OPENAI_PROVIDER_SPECS: Dict[str, Dict[str, Any]] = {
     "custom": {"key_cfg": "Custom_api_key", "url_suffix": "/chat/completions"},
 }
 
-_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o\d|gpt-5)")
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o\d|gpt-5|gpt-6)", re.I)
+
+
+def is_openai_reasoning_model(model: str) -> bool:
+    return bool(_OPENAI_REASONING_MODEL_RE.match(str(model or "").strip().lower()))
+
+
+def safe_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value)) if value == value and value not in (float("inf"), float("-inf")) else 0
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return 0
+        try:
+            return max(0, int(s))
+        except ValueError:
+            return 0
+    return 0
+
+
+def hidden_reasoning_step(provider: str, reasoning_tokens: int) -> Optional[Dict[str, Any]]:
+    r_tok = safe_nonneg_int(reasoning_tokens)
+    if str(provider or "").strip().lower() != "openai" or r_tok <= 0:
+        return None
+    return {
+        "step": 1,
+        "title": "скрыто API",
+        "text": (
+            f"Модель использовала {r_tok} токенов размышления - "
+            "OpenAI Chat Completions API не возвращает текст размышлений."
+        ),
+    }
 
 _QUOTA_EXHAUSTED_MARKERS = ("insufficient_quota", "exceeded your current quota", "billing", "credit balance")
 
@@ -145,7 +181,8 @@ def prepare_openai_payload(
         "model": model,
         "messages": msgs,
     }
-    if not (provider == "openai" and re.match(r"^(gpt-5|o\d)", model_low)):
+    is_reasoning_model = is_openai_reasoning_model(model_low)
+    if not (provider == "openai" and is_reasoning_model):
         payload["temperature"] = min(float(temperature), 2.0)
     if provider == "openai":
         payload["store"] = False
@@ -157,7 +194,6 @@ def prepare_openai_payload(
             if msg.get("role") == "system":
                 msg["role"] = "user"
                 msg["content"] = f"[System]: {msg['content']}"
-    is_reasoning_model = bool(_OPENAI_REASONING_MODEL_RE.match(model_low))
     if provider in {"openai", "openrouter"} and is_reasoning_model:
         for msg in payload["messages"]:
             if msg.get("role") == "system":
@@ -243,6 +279,17 @@ async def send_anthropic_messages(
     endpoint = f"{base_url.rstrip('/')}/v1/messages"
     timeout_cfg = aiohttp_module.ClientTimeout(total=timeout_seconds)
 
+    from ..base import _THINKING_SINK
+    raw_prior = (
+        list(on_chunk.state.get("thinking_steps") or [])
+        if isinstance(getattr(on_chunk, "state", None), dict)
+        else []
+    )
+    if not raw_prior:
+        cur_sink = _THINKING_SINK.get()
+        if isinstance(cur_sink, list):
+            raw_prior = list(cur_sink)
+    prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
     async with session_factory() as session:
         for api_key in keys:
             cd_key = f"anthropic:{api_key}"
@@ -257,7 +304,16 @@ async def send_anthropic_messages(
             try:
                 if stream:
                     accumulated = ""
+                    raw_thinking_buf = ""
                     started = time.time()
+                    if isinstance(getattr(on_chunk, "state", None), dict):
+                        if prior_thinking:
+                            on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                        else:
+                            on_chunk.state.pop("thinking_steps", None)
+                    t_sink_init = _THINKING_SINK.get()
+                    if isinstance(t_sink_init, list):
+                        t_sink_init[:] = [dict(s) for s in prior_thinking]
                     async with session.post(
                         endpoint, headers=headers, json=payload, timeout=timeout_cfg
                     ) as resp:
@@ -288,15 +344,33 @@ async def send_anthropic_messages(
                                         on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
                             elif etype == "content_block_delta":
                                 delta_obj = evt.get("delta") or {}
-                                if delta_obj.get("type") == "input_json_delta":
+                                if delta_obj.get("type") == "thinking_delta":
+                                    th_delta = delta_obj.get("thinking") or ""
+                                    if th_delta and len(raw_thinking_buf) < 240000:
+                                        raw_thinking_buf = (raw_thinking_buf + str(th_delta))[:240000]
+                                        scrubbed_th = scrub_fn(raw_thinking_buf)[:60000].strip()
+                                        if scrubbed_th:
+                                            merged_th = [dict(s) for s in prior_thinking]
+                                            merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_th})
+                                            t_sink = _THINKING_SINK.get()
+                                            if isinstance(t_sink, list):
+                                                t_sink[:] = list(merged_th)
+                                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                                on_chunk.state["thinking_steps"] = merged_th
+                                                _runner = on_chunk.state.get("_runner")
+                                                if callable(_runner):
+                                                    with contextlib.suppress(Exception):
+                                                        await _runner()
+                                elif delta_obj.get("type") == "input_json_delta":
                                     accumulated += delta_obj.get("partial_json") or ""
+                                    if delta_obj.get("partial_json") and on_chunk:
+                                        with contextlib.suppress(Exception):
+                                            await on_chunk(accumulated, time.time() - started)
                                 else:
                                     accumulated += delta_obj.get("text") or ""
-                                if (
-                                    delta_obj.get("text") or delta_obj.get("partial_json")
-                                ) and on_chunk:
-                                    with contextlib.suppress(Exception):
-                                        await on_chunk(accumulated, time.time() - started)
+                                    if delta_obj.get("text") and on_chunk:
+                                        with contextlib.suppress(Exception):
+                                            await on_chunk(accumulated, time.time() - started)
                             elif etype == "message_delta":
                                 usage = evt.get("usage") or {}
                                 if usage:
@@ -340,6 +414,19 @@ async def send_anthropic_messages(
                             )
                         raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
                     remember_usage_fn("anthropic", model, result.get("usage") or {})
+                    t_sink = _THINKING_SINK.get()
+                    for block in result.get("content", []) or []:
+                        if isinstance(block, dict) and block.get("type") == "thinking":
+                            th_txt = str(block.get("thinking") or "").strip()
+                            if th_txt:
+                                entry = {"step": 1, "title": "анализ", "text": scrub_fn(th_txt)[:60000]}
+                                if isinstance(t_sink, list):
+                                    entry["step"] = len(t_sink) + 1
+                                    t_sink.append(entry)
+                                if isinstance(getattr(on_chunk, "state", None), dict):
+                                    cur_th = list(on_chunk.state.get("thinking_steps") or [])
+                                    cur_th.append({**entry, "step": len(cur_th) + 1})
+                                    on_chunk.state["thinking_steps"] = cur_th
                     if tools:
                         return result
                     parts = [
@@ -404,6 +491,17 @@ async def send_openai_compatible(
     )
     timeout_cfg = aiohttp_module.ClientTimeout(total=timeout_seconds)
 
+    from ..base import _THINKING_SINK
+    raw_prior = (
+        list(on_chunk.state.get("thinking_steps") or [])
+        if isinstance(getattr(on_chunk, "state", None), dict)
+        else []
+    )
+    if not raw_prior:
+        cur_sink = _THINKING_SINK.get()
+        if isinstance(cur_sink, list):
+            raw_prior = list(cur_sink)
+    prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
     async with session_factory() as session:
         for api_key in keys:
             cd_key = f"{provider}:{api_key}"
@@ -417,8 +515,18 @@ async def send_openai_compatible(
             try:
                 if stream:
                     accumulated = ""
+                    raw_reasoning_buf = ""
                     started = time.time()
                     usage_dict: Dict[str, Any] = {}
+                    if isinstance(getattr(on_chunk, "state", None), dict):
+                        if prior_thinking:
+                            on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                        else:
+                            on_chunk.state.pop("thinking_steps", None)
+                        on_chunk.state.pop("_reasoning_buf", None)
+                    t_sink_init = _THINKING_SINK.get()
+                    if isinstance(t_sink_init, list):
+                        t_sink_init[:] = [dict(s) for s in prior_thinking]
                     async with session.post(
                         url, headers=headers, json=payload, timeout=timeout_cfg
                     ) as resp:
@@ -437,7 +545,24 @@ async def send_openai_compatible(
                             continue
                         async for chunk in iter_sse_json_events(resp):
                             for ch in chunk.get("choices") or []:
-                                delta_text = (ch.get("delta") or {}).get("content") or ""
+                                delta_obj = ch.get("delta") or {}
+                                delta_reas = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
+                                if delta_reas and (isinstance(getattr(on_chunk, "state", None), dict) or isinstance(_THINKING_SINK.get(), list)):
+                                    if len(raw_reasoning_buf) < 240000:
+                                        raw_reasoning_buf = (raw_reasoning_buf + str(delta_reas))[:240000]
+                                        scrubbed_buf = scrub_fn(raw_reasoning_buf)[:60000]
+                                        merged_th = [dict(s) for s in prior_thinking]
+                                        merged_th.append({"step": len(merged_th) + 1, "title": "анализ", "text": scrubbed_buf})
+                                        t_sink = _THINKING_SINK.get()
+                                        if isinstance(t_sink, list):
+                                            t_sink[:] = list(merged_th)
+                                        if isinstance(getattr(on_chunk, "state", None), dict):
+                                            on_chunk.state["thinking_steps"] = merged_th
+                                            _runner = on_chunk.state.get("_runner")
+                                            if callable(_runner):
+                                                with contextlib.suppress(Exception):
+                                                    await _runner()
+                                delta_text = delta_obj.get("content") or ""
                                 if delta_text:
                                     accumulated += delta_text
                                     if on_chunk:
@@ -447,13 +572,37 @@ async def send_openai_compatible(
                                             )
                             if chunk.get("usage"):
                                 usage_dict = chunk["usage"]
-                                if isinstance(getattr(on_chunk, "state", None), dict) and isinstance(usage_dict, dict):
-                                    p_tok = int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens") or 0)
-                                    c_tok = int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens") or 0)
-                                    if p_tok:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), p_tok)
-                                    if c_tok:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), c_tok)
+                                if isinstance(usage_dict, dict):
+                                    comp_details = usage_dict.get("completion_tokens_details")
+                                    comp_details = comp_details if isinstance(comp_details, dict) else {}
+                                    r_tok = safe_nonneg_int(comp_details.get("reasoning_tokens"))
+                                    if r_tok > 0:
+                                        usage_dict["reasoning_tokens"] = r_tok
+                                    state_dict = on_chunk.state if isinstance(getattr(on_chunk, "state", None), dict) else None
+                                    if state_dict is not None:
+                                        p_tok = safe_nonneg_int(usage_dict.get("prompt_tokens") or usage_dict.get("input_tokens"))
+                                        c_tok = safe_nonneg_int(usage_dict.get("completion_tokens") or usage_dict.get("output_tokens"))
+                                        if p_tok:
+                                            state_dict["input_tokens"] = max(safe_nonneg_int(state_dict.get("input_tokens")), p_tok)
+                                        if c_tok:
+                                            state_dict["output_tokens"] = max(safe_nonneg_int(state_dict.get("output_tokens")), c_tok)
+                                    hidden = hidden_reasoning_step(provider, r_tok)
+                                    if hidden:
+                                        t_sink = _THINKING_SINK.get()
+                                        cur_steps = (
+                                            state_dict.get("thinking_steps") or []
+                                            if state_dict is not None
+                                            else (t_sink if isinstance(t_sink, list) else [])
+                                        )
+                                        if len(cur_steps) == len(prior_thinking):
+                                            merged_th = [dict(s) for s in prior_thinking]
+                                            hidden_entry = dict(hidden)
+                                            hidden_entry["step"] = len(merged_th) + 1
+                                            merged_th.append(hidden_entry)
+                                            if state_dict is not None:
+                                                state_dict["thinking_steps"] = merged_th
+                                            if isinstance(t_sink, list):
+                                                t_sink[:] = list(merged_th)
                         if usage_dict:
                             remember_usage_fn(provider, model, usage_dict)
                     if accumulated:
@@ -499,13 +648,37 @@ async def send_openai_compatible(
                                     f"{provider} Error: {scrub_fn(str(result['error']))[:300]}"
                                 )
                             raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
+                        msg_obj = ((result.get("choices") or [{}])[0] or {}).get("message") or {}
+                        reas_txt = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
+                        usage_obj = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+                        comp_details = usage_obj.get("completion_tokens_details")
+                        comp_details = comp_details if isinstance(comp_details, dict) else {}
+                        r_tok = safe_nonneg_int(comp_details.get("reasoning_tokens"))
+                        if r_tok > 0:
+                            usage_obj["reasoning_tokens"] = r_tok
+                        t_sink = _THINKING_SINK.get()
+                        if reas_txt:
+                            entry = {"step": 1, "title": "анализ", "text": scrub_fn(reas_txt)[:60000]}
+                            if isinstance(t_sink, list):
+                                entry["step"] = len(t_sink) + 1
+                                t_sink.append(entry)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                cur_th = list(on_chunk.state.get("thinking_steps") or [])
+                                cur_th.append({**entry, "step": len(cur_th) + 1})
+                                on_chunk.state["thinking_steps"] = cur_th
+                        else:
+                            hidden = hidden_reasoning_step(provider, r_tok)
+                            if hidden:
+                                if isinstance(t_sink, list) and not t_sink:
+                                    t_sink.append(dict(hidden))
+                                if isinstance(getattr(on_chunk, "state", None), dict) and not on_chunk.state.get("thinking_steps"):
+                                    on_chunk.state["thinking_steps"] = [dict(hidden)]
+                        remember_usage_fn(provider, model, usage_obj)
                         if tools:
-                            remember_usage_fn(provider, model, result.get("usage") or {})
                             return result
                         reply_text = extract_text_fn(result)
                         if not reply_text:
                             raise ValueError(f"Пустой ответ. Raw: {scrub_fn(text)[:200]}")
-                        remember_usage_fn(provider, model, result.get("usage") or {})
                         return reply_text
                 if last_error:
                     continue

@@ -119,9 +119,9 @@ class CliModelsMixin:
     def _sanitize_agy_model(self, model_name: str, effort: str = "") -> str:
         m = self._clean_model_name(model_name).lower().replace("_", "-")
         raw_eff = str(effort or "").strip().lower()
-        eff_x = raw_eff if raw_eff in {"low", "medium", "high", "xhigh"} else "medium"
+        eff_x = raw_eff if raw_eff in {"low", "medium", "high", "xhigh"} else ("xhigh" if raw_eff == "max" else "medium")
         eff_3 = "high" if eff_x == "xhigh" else eff_x
-        has_explicit_eff = raw_eff in {"low", "medium", "high", "xhigh"}
+        has_explicit_eff = raw_eff in {"low", "medium", "high", "xhigh", "max"}
 
         valid_models = {
             "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
@@ -139,7 +139,9 @@ class CliModelsMixin:
             "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low",
             "claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium",
         }
-        cached_agy = (self._model_catalog_cache.get("agy") or (0, []))[1] if hasattr(self, "_model_catalog_cache") else []
+        cache_map = getattr(self, "_model_catalog_cache", None) or {}
+        cache_key = self._model_catalog_cache_key("agy") if hasattr(self, "_model_catalog_cache_key") else "agy"
+        cached_agy = (cache_map.get(cache_key) or (0, []))[1]
         if cached_agy:
             valid_models.update(str(x).strip().lower() for x in cached_agy if x)
         if getattr(self, "agy_pool", None):
@@ -148,6 +150,17 @@ class CliModelsMixin:
 
         if m in valid_models:
             if has_explicit_eff:
+                base_m = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", m)
+                if base_m != m and not any(t in base_m for t in ("claude", "orchestrator")):
+                    exact = f"{base_m}-{raw_eff}"
+                    if exact in valid_models:
+                        return exact
+                    avail = [lvl for lvl in ("low", "medium", "high", "xhigh", "max") if f"{base_m}-{lvl}" in valid_models]
+                    if avail:
+                        order = ("low", "medium", "high", "xhigh", "max")
+                        target_idx = order.index(raw_eff)
+                        best = min(avail, key=lambda c: (abs(order.index(c) - target_idx), -order.index(c)))
+                        return f"{base_m}-{best}"
                 for xbase in ("gemini-4-hydrogen", "gemini-4-neon"):
                     if m.startswith(xbase):
                         return f"{xbase}-{eff_x}"

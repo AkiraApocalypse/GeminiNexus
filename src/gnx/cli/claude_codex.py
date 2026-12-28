@@ -8,9 +8,19 @@ import asyncio
 import json
 import contextlib
 from typing import Optional
-from gnx import paths as gnx_paths
+from gnx import paths as gnx_paths, timezone_utils as gnx_tz
+from gnx.cli.codex_app_server import (
+    _extract_reasoning_text,
+    _item_duration_s,
+    _item_is_error,
+    _safe_image_label,
+    _split_reasoning_title,
+    run_app_server,
+)
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, _owned_pgid
 from gnx.providers import cli_subs_pool as gnx_cli_subs_pool
-from ..base import (ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _kill_process_tree, _scrub_secrets,
+from gnx.providers.http_clients import safe_nonneg_int
+from ..base import (ASK_BY_BUTTONS_RU, CLI_LINE_LIMIT, _ORCH_TURN, _THINKING_SINK, _kill_process_tree, _scrub_secrets,
                     logger)
 
 
@@ -224,15 +234,22 @@ class CliClaudeCodexMixin:
             access_note = self._cli_access_note("claude_code", yolo, workdir)
             sys_text = (sys_text + "\n\n" + access_note).strip() if sys_text else access_note
             if mcp_json:
-                sys_text = (
-                    (sys_text + "\n\n") if sys_text else ""
-                ) + (
-                    "Инструменты Telegram доступны тебе нативно как MCP-инструменты сервера telegram-bridge "
-                    "(mcp__telegram-bridge__telegram_send, ..._telegram_chat_interact и др.) - вызывай их напрямую. "
-                    "JSON-действия моста в тексте ответа тоже поддерживаются, но нативный вызов предпочтительнее. "
-                    "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
-                    "Вопрос владельцу - только через mcp__telegram-bridge__telegram_ask_user. " + ASK_BY_BUTTONS_RU
-                )
+                if self._is_heroku_eval_only_mode():
+                    mcp_note = (
+                        "Включён автономный режим Heroku Eval (полный Telegram-мост отключён). "
+                        "Доступен mcp__telegram-bridge__telegram_eval (client, message, reply, chat_id, target, answer, resolve_peer, functions, types), "
+                        "а также mcp__telegram-bridge__telegram_ask_user и mcp__telegram-bridge__telegram_rich_attach. "
+                        "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
+                    )
+                else:
+                    mcp_note = (
+                        "Инструменты Telegram доступны тебе нативно как MCP-инструменты сервера telegram-bridge "
+                        "(mcp__telegram-bridge__telegram_send, ..._telegram_chat_interact, ..._telegram_message_click и др.) - вызывай их напрямую. "
+                        "JSON-действия моста в тексте ответа тоже поддерживаются, но нативный вызов предпочтительнее. "
+                        "Итоговый ответ пиши обычным текстом: он сам уйдёт в чат. "
+                        "Вопрос владельцу - только через mcp__telegram-bridge__telegram_ask_user. "
+                    )
+                sys_text = ((sys_text + "\n\n") if sys_text else "") + mcp_note + ASK_BY_BUTTONS_RU
             if sys_text:
                 cmd.extend(["--append-system-prompt", sys_text])
         else:
@@ -240,15 +257,21 @@ class CliClaudeCodexMixin:
             if target_model:
                 cmd.extend(["-m", target_model])
             codex_eff = str(self.config.get("codex_reasoning_effort") or "default").strip().lower()
-            if codex_eff in {"minimal", "low", "medium", "high", "xhigh"}:
+            if codex_eff in {"minimal", "low", "medium", "high", "xhigh", "max"}:
                 cmd.extend(["-c", f'model_reasoning_effort="{codex_eff}"'])
+            else:
+                codex_eff = None
             if yolo:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             else:
                 cmd.append("--approve-for-me")
+            if self.config.get("thinking_preview", True):
+                cmd.extend(["-c", 'model_reasoning_summary="detailed"'])
             cmd.append("-")
+            images = []
             for fp in (file_paths or ()):
                 if str(fp).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+                    images.append(str(fp))
                     cmd.extend(["-i", str(fp)])
 
         auth_kind = self._cli_pool_auth_kind(provider)
@@ -269,6 +292,30 @@ class CliClaudeCodexMixin:
         last_pool_err = ""
         matched_k = self._match_session_key(chat_id)
         sess_obj = self._request_sessions.get(matched_k) if matched_k else None
+        _live_th_placeholder = "Модель размышляет…"
+        _raw_prior = (
+            list(on_chunk.state.get("thinking_steps") or [])
+            if isinstance(getattr(on_chunk, "state", None), dict)
+            else []
+        )
+        if not _raw_prior:
+            _cur_sink = _THINKING_SINK.get()
+            if isinstance(_cur_sink, list):
+                _raw_prior = list(_cur_sink)
+        prior_thinking = [
+            dict(s) for s in _raw_prior
+            if isinstance(s, dict) and str(s.get("text") or "").strip() not in {"", _live_th_placeholder}
+        ]
+
+        def _combine_with_prior(steps: list) -> list:
+            merged = []
+            for item in (*prior_thinking, *steps):
+                if not isinstance(item, dict):
+                    continue
+                entry = dict(item)
+                entry["step"] = len(merged) + 1
+                merged.append(entry)
+            return self._sanitize_full_thinking_steps(merged)
 
         for attempt_idx in range(max_attempts):
             pool_acc = (
@@ -286,33 +333,77 @@ class CliClaudeCodexMixin:
             if pool_acc:
                 tried_ids.add(pool_acc.id)
 
-            run_cmd, run_env, run_dir = await self._cli_isolate(cmd, attempt_env, provider, workdir, chat_id, file_paths,
-                                                                *self._cli_orch_roots())
-            proc = await asyncio.create_subprocess_exec(
-                *run_cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=run_env,
-                cwd=run_dir,
-                start_new_session=True,
-                limit=CLI_LINE_LIMIT,
-            )
-            if matched_k and matched_k in self._request_sessions:
-                self._request_sessions[matched_k]["proc"] = proc
+            async def _spawn(command, *, server=False):
+                env = gnx_tz.cli_env(dict(attempt_env))
+                run_cmd, run_env, run_dir = await self._cli_isolate(
+                    command, env, provider, workdir, chat_id, file_paths, *self._cli_orch_roots(),
+                )
+                child = await asyncio.create_subprocess_exec(
+                    *run_cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL if server else asyncio.subprocess.PIPE,
+                    env=gnx_tz.cli_env(run_env),
+                    cwd=run_dir,
+                    limit=CLI_LINE_LIMIT,
+                    **SUBPROCESS_GROUP_KWARGS,
+                )
+                if sess_obj is not None:
+                    sess_obj["proc"] = child
+                return child, run_dir, _owned_pgid(child.pid)
 
             streamed_text = ""
             assistant_text = ""
             final_result_text = ""
             codex_items: dict = {}
             codex_order: list = []
+            exec_used_tools = False
             stdout_plain = []
             stderr_lines = []
             err_from_events = ""
             last_usage = None
             rate_info_holder: dict = {}
             claude_tool_items: dict = {}
+            claude_first_cache = None
+            claude_latest_ctx = 0
+            claude_latest_cache = 0
+            claude_out_sum = 0
+            claude_cur_msg_out = 0
+            thinking_items: list = []
+            reasoning_idx_by_id: dict = {}
+            live_thinking_buf = ""
             t_start = time.time()
+            if isinstance(getattr(on_chunk, "state", None), dict):
+                if prior_thinking:
+                    on_chunk.state["thinking_steps"] = [dict(s) for s in prior_thinking]
+                else:
+                    on_chunk.state.pop("thinking_steps", None)
+            _init_sink = _THINKING_SINK.get()
+            if isinstance(_init_sink, list):
+                _init_sink[:] = [dict(s) for s in prior_thinking]
+
+            def _push_thinking_state():
+                if not thinking_items and not live_thinking_buf.strip():
+                    return
+                raw_steps = list(thinking_items)
+                if live_thinking_buf.strip():
+                    raw_steps.append({"step": len(raw_steps) + 1, "title": "анализ", "text": live_thinking_buf.strip()})
+                sanitized = _combine_with_prior(raw_steps)
+                if isinstance(getattr(on_chunk, "state", None), dict):
+                    on_chunk.state["thinking_steps"] = sanitized
+                t_sink = _THINKING_SINK.get()
+                if isinstance(t_sink, list):
+                    t_sink[:] = list(sanitized)
+
+            async def _notify_thinking_runner():
+                if isinstance(getattr(on_chunk, "state", None), dict):
+                    _runner = on_chunk.state.get("_runner")
+                    if callable(_runner):
+                        with contextlib.suppress(Exception):
+                            await _runner()
+
+            codex_tool_items: dict = {}
+            show_cmds = bool(self.config.get("show_agent_commands", False))
 
             async def _write_stdin():
                 try:
@@ -323,10 +414,10 @@ class CliClaudeCodexMixin:
                 finally:
                     with contextlib.suppress(Exception):
                         proc.stdin.close()
-                        await proc.stdin.wait_closed()
 
             async def _read_stdout():
-                nonlocal streamed_text, assistant_text, final_result_text, err_from_events, last_usage
+                nonlocal streamed_text, assistant_text, final_result_text, err_from_events, last_usage, exec_used_tools
+                nonlocal claude_first_cache, claude_latest_ctx, claude_latest_cache, claude_out_sum, claude_cur_msg_out, live_thinking_buf
                 while True:
                     line = await proc.stdout.readline()
                     if not line:
@@ -357,27 +448,55 @@ class CliClaudeCodexMixin:
                         if ev_type == "stream_event":
                             inner = ev.get("event") or {}
                             if inner.get("type") == "message_start":
+                                if claude_cur_msg_out:
+                                    claude_out_sum += claude_cur_msg_out
+                                    claude_cur_msg_out = 0
                                 mu = (inner.get("message") or {}).get("usage")
-                                if isinstance(mu, dict) and isinstance(getattr(on_chunk, "state", None), dict):
-                                    u_in = (
-                                        int(mu.get("input_tokens") or 0)
-                                        + int(mu.get("cache_read_input_tokens") or 0)
-                                        + int(mu.get("cache_creation_input_tokens") or 0)
-                                    )
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
+                                if isinstance(mu, dict):
+                                    m_in = int(mu.get("input_tokens") or 0)
+                                    m_cr = int(mu.get("cache_read_input_tokens") or 0)
+                                    m_cc = int(mu.get("cache_creation_input_tokens") or 0)
+                                    u_in = m_in + m_cr + m_cc
+                                    if claude_first_cache is None and u_in > 0:
+                                        claude_first_cache = m_cr
+                                    if u_in > 0:
+                                        claude_latest_ctx = u_in
+                                        claude_latest_cache = m_cr
+                                    if isinstance(getattr(on_chunk, "state", None), dict) and u_in:
+                                        prior_ctx = min(claude_latest_ctx, int(claude_first_cache or 0))
+                                        on_chunk.state["input_tokens"] = claude_latest_ctx
+                                        on_chunk.state["usage_meta"] = {
+                                            "input_tokens": claude_latest_ctx,
+                                            "output_tokens": claude_out_sum,
+                                            "cached_tokens": claude_latest_cache,
+                                            "context_tokens": claude_latest_ctx,
+                                            "prior_context_tokens": prior_ctx,
+                                            "fresh_input_tokens": max(0, claude_latest_ctx - prior_ctx),
+                                            "total_tokens": claude_latest_ctx + claude_out_sum,
+                                        }
                                 if streamed_text and not streamed_text.endswith("\n\n"):
                                     streamed_text = streamed_text.rstrip() + "\n\n"
                             elif inner.get("type") == "message_delta":
                                 du = inner.get("usage")
-                                if isinstance(du, dict) and isinstance(getattr(on_chunk, "state", None), dict) and du.get("output_tokens"):
-                                    on_chunk.state["output_tokens"] = max(
-                                        int(on_chunk.state.get("output_tokens") or 0),
-                                        int(du.get("output_tokens") or 0),
-                                    )
+                                if isinstance(du, dict) and du.get("output_tokens"):
+                                    claude_cur_msg_out = max(claude_cur_msg_out, int(du.get("output_tokens") or 0))
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        agg_out = claude_out_sum + claude_cur_msg_out
+                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), agg_out)
                             if inner.get("type") == "content_block_delta":
                                 delta = inner.get("delta") or {}
-                                if delta.get("type") == "text_delta" and delta.get("text"):
+                                if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                                    used_th = sum(len(str(x.get("text") or "")) for x in thinking_items) + len(live_thinking_buf)
+                                    room_th = max(0, 60000 - used_th)
+                                    if room_th > 0 and len(thinking_items) < 32:
+                                        live_thinking_buf += str(delta["thinking"])[:room_th]
+                                        _push_thinking_state()
+                                        await _notify_thinking_runner()
+                                elif delta.get("type") == "text_delta" and delta.get("text"):
+                                    if live_thinking_buf.strip():
+                                        thinking_items.append({"step": len(thinking_items) + 1, "title": "анализ", "text": live_thinking_buf.strip()})
+                                        live_thinking_buf = ""
+                                        _push_thinking_state()
                                     streamed_text += str(delta["text"])
                                     if on_chunk:
                                         with contextlib.suppress(Exception):
@@ -385,6 +504,14 @@ class CliClaudeCodexMixin:
                         elif ev_type == "assistant":
                             msg_obj = ev.get("message") or {}
                             blocks = msg_obj.get("content") or []
+                            for b in blocks:
+                                if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking"):
+                                    t_txt = str(b["thinking"]).strip()
+                                    if t_txt and not any(x.get("text") == t_txt for x in thinking_items):
+                                        thinking_items.append({"step": len(thinking_items) + 1, "title": "анализ", "text": t_txt})
+                                        live_thinking_buf = ""
+                                        _push_thinking_state()
+                                        await _notify_thinking_runner()
                             txt_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
                             if txt_parts:
                                 assistant_text = "\n".join(txt_parts)
@@ -393,33 +520,154 @@ class CliClaudeCodexMixin:
                                         await on_chunk(assistant_text, time.time() - t_start)
                             u = msg_obj.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                                m_in = int(u.get("input_tokens") or 0)
+                                m_cr = int(u.get("cache_read_input_tokens") or 0)
+                                m_cc = int(u.get("cache_creation_input_tokens") or 0)
+                                u_in = m_in + m_cr + m_cc
                                 u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                if claude_first_cache is None and u_in > 0:
+                                    claude_first_cache = m_cr
+                                if u_in > 0:
+                                    claude_latest_ctx = u_in
+                                    claude_latest_cache = m_cr
+                                claude_cur_msg_out = max(claude_cur_msg_out, u_out)
+                                agg_out = claude_out_sum + claude_cur_msg_out
+                                prior_ctx = min(claude_latest_ctx, int(claude_first_cache or 0))
+                                last_usage = {
+                                    "input_tokens": claude_latest_ctx,
+                                    "output_tokens": agg_out,
+                                    "cached_tokens": claude_latest_cache,
+                                    "context_tokens": claude_latest_ctx,
+                                    "prior_context_tokens": prior_ctx,
+                                    "fresh_input_tokens": max(0, claude_latest_ctx - prior_ctx),
+                                    "total_tokens": claude_latest_ctx + agg_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = claude_latest_ctx
+                                    on_chunk.state["output_tokens"] = agg_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
                         elif ev_type == "result":
                             u = ev.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                                m_in = int(u.get("input_tokens") or 0)
+                                m_cr = int(u.get("cache_read_input_tokens") or 0)
+                                m_cc = int(u.get("cache_creation_input_tokens") or 0)
+                                raw_in = m_in + m_cr + m_cc
                                 u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                eff_ctx = claude_latest_ctx if claude_latest_ctx > 0 else raw_in
+                                eff_cache = claude_latest_cache if claude_latest_ctx > 0 else m_cr
+                                eff_prior = min(eff_ctx, int(claude_first_cache if claude_first_cache is not None else m_cr))
+                                eff_out = max(claude_out_sum + claude_cur_msg_out, u_out)
+                                last_usage = {
+                                    "input_tokens": eff_ctx,
+                                    "output_tokens": eff_out,
+                                    "cached_tokens": eff_cache,
+                                    "context_tokens": eff_ctx,
+                                    "prior_context_tokens": eff_prior,
+                                    "fresh_input_tokens": max(0, eff_ctx - eff_prior),
+                                    "total_tokens": eff_ctx + eff_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = eff_ctx
+                                    on_chunk.state["output_tokens"] = eff_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
                             if ev.get("is_error"):
                                 err_from_events = str(ev.get("result") or ev.get("error") or err_from_events)
                             elif ev.get("result"):
                                 final_result_text = str(ev.get("result"))
                     else:
-                        if ev_type in {"item.updated", "item.completed"}:
+                        if ev_type in {"item.started", "item.updated", "item.completed"}:
                             item = ev.get("item") or {}
-                            if isinstance(item, dict) and item.get("type") in {"agent_message", "message"}:
+                            item_type = item.get("type") if isinstance(item, dict) else ""
+                            if item_type and item_type not in {"agent_message", "message", "reasoning", "todo_list"}:
+                                exec_used_tools = True
+                                if trace_sink is not None and item_type in {
+                                    "command_execution", "mcp_tool_call", "web_search",
+                                    "file_change", "tool_call",
+                                }:
+                                    tk = str(item.get("id") or f"cx_{len(codex_tool_items)}")
+                                    prev_raw = ""
+                                    action_raw = str(item.get("tool") or item.get("name") or item_type)
+                                    if item_type == "command_execution" and show_cmds:
+                                        prev_raw = str(item.get("command") or "")
+                                    elif item_type == "web_search":
+                                        prev_raw = str(item.get("query") or "")
+                                    elif item_type == "file_change":
+                                        c_names = []
+                                        for ch in (item.get("changes") or ()):
+                                            pv = ch.get("path") if isinstance(ch, dict) else (ch if isinstance(ch, str) else "")
+                                            bn = os.path.basename(str(pv or "").strip())
+                                            if bn and bn not in c_names:
+                                                c_names.append(bn)
+                                            if len(c_names) >= 3:
+                                                break
+                                        prev_raw = ", ".join(c_names)
+                                    elif item_type == "tool_call":
+                                        args_obj = item.get("arguments")
+                                        if isinstance(args_obj, dict):
+                                            if args_obj.get("path"):
+                                                prev_raw = _safe_image_label(args_obj["path"])
+                                            else:
+                                                for k in ("query", "question", "file"):
+                                                    if isinstance(args_obj.get(k), str) and args_obj[k].strip():
+                                                        prev_raw = args_obj[k].strip()
+                                                        break
+                                    if tk not in codex_tool_items:
+                                        tool_num = sum(
+                                            1 for e in trace_sink
+                                            if isinstance(e, dict) and e.get("cycle") not in {"cli", "attachment"}
+                                        ) + 1
+                                        entry = {
+                                            "cycle": f"tool #{tool_num}",
+                                            "action": _scrub_secrets(action_raw)[:80],
+                                            "preview": _scrub_secrets(prev_raw)[:160],
+                                            "status": "running",
+                                        }
+                                        codex_tool_items[tk] = entry
+                                        trace_sink.append(entry)
+                                    elif not codex_tool_items[tk].get("preview") and prev_raw:
+                                        codex_tool_items[tk]["preview"] = _scrub_secrets(prev_raw)[:160]
+                                    if ev_type == "item.completed":
+                                        failed = _item_is_error(item)
+                                        codex_tool_items[tk]["status"] = "error" if failed else "success"
+                                        dur = _item_duration_s(item)
+                                        if dur is not None and not codex_tool_items[tk].get("preview"):
+                                            codex_tool_items[tk]["elapsed"] = f"{dur}s"
+                                    if on_step:
+                                        with contextlib.suppress(Exception):
+                                            await on_step(list(trace_sink))
+                            if isinstance(item, dict) and item_type == "reasoning":
+                                r_txt = _extract_reasoning_text(item)
+                                if r_txt:
+                                    scrubbed_r = _scrub_secrets(r_txt)
+                                    title, body = _split_reasoning_title(scrubbed_r)
+                                    if ev_type == "item.completed":
+                                        rid = str(item.get("id") or "")
+                                        if rid and rid in reasoning_idx_by_id:
+                                            idx_existing = reasoning_idx_by_id[rid]
+                                            thinking_items[idx_existing] = {
+                                                "step": idx_existing + 1,
+                                                "title": title,
+                                                "text": body,
+                                            }
+                                        else:
+                                            if rid:
+                                                reasoning_idx_by_id[rid] = len(thinking_items)
+                                            thinking_items.append({
+                                                "step": len(thinking_items) + 1,
+                                                "title": title,
+                                                "text": body,
+                                            })
+                                        live_thinking_buf = ""
+                                    else:
+                                        live_thinking_buf = scrubbed_r
+                                    _push_thinking_state()
+                                    if isinstance(getattr(on_chunk, "state", None), dict):
+                                        _runner = on_chunk.state.get("_runner")
+                                        if callable(_runner):
+                                            with contextlib.suppress(Exception):
+                                                await _runner()
+                            if isinstance(item, dict) and item_type in {"agent_message", "message"}:
                                 item_id = str(item.get("id") or f"_anon_{len(codex_order)}")
                                 txt = str(item.get("text") or "").strip()
                                 if not txt and isinstance(item.get("content"), list):
@@ -437,14 +685,35 @@ class CliClaudeCodexMixin:
                         elif ev_type == "turn.completed":
                             u = ev.get("usage")
                             if isinstance(u, dict):
-                                u_in = int(u.get("input_tokens") or 0)
-                                u_out = int(u.get("output_tokens") or 0)
-                                last_usage = {"input_tokens": u_in, "output_tokens": u_out, "total_tokens": u_in + u_out}
+                                u_in = safe_nonneg_int(u.get("input_tokens"))
+                                u_cached = safe_nonneg_int(u.get("cached_input_tokens"))
+                                u_out = safe_nonneg_int(u.get("output_tokens"))
+                                u_think = safe_nonneg_int(u.get("reasoning_output_tokens") or u.get("reasoning_tokens"))
+                                prior_ctx = min(u_in, u_cached)
+                                last_usage = {
+                                    "input_tokens": u_in,
+                                    "output_tokens": u_out,
+                                    "cached_tokens": u_cached,
+                                    "context_tokens": u_in,
+                                    "prior_context_tokens": prior_ctx,
+                                    "fresh_input_tokens": max(0, u_in - prior_ctx),
+                                    "reasoning_tokens": u_think,
+                                    "total_tokens": u_in + u_out,
+                                }
                                 if isinstance(getattr(on_chunk, "state", None), dict):
-                                    if u_in:
-                                        on_chunk.state["input_tokens"] = max(int(on_chunk.state.get("input_tokens") or 0), u_in)
-                                    if u_out:
-                                        on_chunk.state["output_tokens"] = max(int(on_chunk.state.get("output_tokens") or 0), u_out)
+                                    on_chunk.state["input_tokens"] = u_in
+                                    on_chunk.state["output_tokens"] = u_out
+                                    on_chunk.state["usage_meta"] = dict(last_usage)
+                                if u_think > 0 and not thinking_items and not live_thinking_buf.strip():
+                                    thinking_items.append({
+                                        "step": 1,
+                                        "title": "скрыто сервером",
+                                        "text": (
+                                            f"Модель размышляла ({u_think} ток.) - сервер OpenAI "
+                                            "не передал текст summary для этой модели."
+                                        ),
+                                    })
+                                    _push_thinking_state()
                         elif ev_type in {"error", "turn.failed"}:
                             err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
                             err_msg = str(ev.get("message") or err_obj.get("message") or "").strip()
@@ -460,40 +729,75 @@ class CliClaudeCodexMixin:
                     if t:
                         stderr_lines.append(t)
 
+            cancel_event = sess_obj.get("cancel_event") if sess_obj else None
+
+            async def _attempt():
+                nonlocal proc
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError
+                if sub_prov == "codex":
+                    proc, cwd, server_pgid = await _spawn([cli, "app-server", "--listen", "stdio://"], server=True)
+                    turn = await run_app_server(
+                        proc, pgid=server_pgid, timeout=cli_timeout, cwd=cwd, prompt=actual_prompt, images=images,
+                        model=target_model, effort=codex_eff, yolo=yolo, on_chunk=on_chunk, trace_sink=trace_sink,
+                        on_step=on_step, show_commands=show_cmds,
+                        request_summary=bool(self.config.get("thinking_preview", True)),
+                        prior_thinking=prior_thinking,
+                    )
+                    if turn is not None:
+                        if turn.thinking_steps:
+                            sanitized_th = _combine_with_prior(turn.thinking_steps)
+                            if isinstance(getattr(on_chunk, "state", None), dict):
+                                on_chunk.state["thinking_steps"] = sanitized_th
+                            t_sink = _THINKING_SINK.get()
+                            if isinstance(t_sink, list):
+                                t_sink[:] = list(sanitized_th)
+                        return turn
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError
+                proc, _, exec_pgid = await _spawn(cmd)
+                try:
+                    await asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr(), proc.wait())
+                except BaseException:
+                    _kill_process_tree(proc, pgid=exec_pgid)
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    raise
+
+            proc = None
+            attempt = asyncio.create_task(_attempt())
             cancel_task = None
-            if sess_obj and sess_obj.get("cancel_event"):
+            if cancel_event:
                 async def _watch_cancel():
-                    ev = sess_obj.get("cancel_event")
-                    if ev:
-                        await ev.wait()
-                        _kill_process_tree(proc)
+                    await cancel_event.wait()
+                    attempt.cancel()
                 cancel_task = asyncio.create_task(_watch_cancel())
 
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr(), proc.wait()),
-                    timeout=cli_timeout,
-                )
+                turn = await asyncio.wait_for(attempt, timeout=cli_timeout)
             except asyncio.TimeoutError:
                 raise asyncio.TimeoutError(f"{provider} CLI timeout ({cli_timeout}s)")
             finally:
-                if cancel_task and not cancel_task.done():
+                if cancel_task:
                     cancel_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await cancel_task
-                if proc and proc.returncode is None:
-                    _kill_process_tree(proc)
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                if sess_obj and sess_obj.get("proc") is proc:
+                    sess_obj.pop("proc", None)
 
-            if sess_obj and sess_obj.get("cancel_event") and sess_obj["cancel_event"].is_set():
+            if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Request cancelled by user (.gstop)")
 
-            codex_text = "\n\n".join(codex_items[k] for k in codex_order if codex_items.get(k))
-            result_text = (final_result_text or streamed_text or assistant_text or codex_text or "\n".join(stdout_plain)).strip()
-            err_report = err_from_events or "\n".join(stderr_lines).strip()
+            if turn is not None:
+                result_text, last_usage, err_report = turn.text.strip(), turn.usage, turn.error
+                exit_code = 1 if err_report else 0
+            else:
+                codex_text = "\n\n".join(codex_items[k] for k in codex_order if codex_items.get(k))
+                result_text = (final_result_text or streamed_text or assistant_text or codex_text or "\n".join(stdout_plain)).strip()
+                err_report = err_from_events or "\n".join(stderr_lines).strip()
+                exit_code = proc.returncode
 
-            if result_text and proc.returncode == 0:
+            if result_text and exit_code == 0:
                 if pool and pool_acc:
                     pool.mark_success(sub_prov, pool_acc.id)
                 if not last_usage:
@@ -503,8 +807,8 @@ class CliClaudeCodexMixin:
                 self._remember_provider_usage(provider, target_model, last_usage)
                 return _scrub_secrets(result_text)
 
-            combined_err = (err_report or result_text or f"exit={proc.returncode}").strip()
-            had_tools = bool(trace_sink and self._has_executed_tools(trace_sink))
+            combined_err = (err_report or result_text or f"exit={exit_code}").strip()
+            had_tools = bool(exec_used_tools or (turn and turn.used_tools) or (trace_sink and self._has_executed_tools(trace_sink)))
             limit_reset_ts = 0.0
             if sub_prov == "claude" and gnx_cli_subs_pool and rate_info_holder.get("info"):
                 with contextlib.suppress(Exception):
@@ -519,6 +823,6 @@ class CliClaudeCodexMixin:
                 if attempt_idx + 1 < max_attempts:
                     continue
 
-            raise RuntimeError(f"{provider} exit {proc.returncode}: {_scrub_secrets(combined_err)[:500]}")
+            raise RuntimeError(f"{provider} exit {exit_code}: {_scrub_secrets(combined_err)[:500]}")
 
         raise RuntimeError(f"{provider}: {last_pool_err[:300] or 'all accounts failed'}")

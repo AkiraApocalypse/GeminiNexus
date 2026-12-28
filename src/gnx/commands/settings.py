@@ -6,7 +6,7 @@ from heroku import loader, utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, logger
+from ..base import DB_AUTO_MODEL_OPTIN_KEY, GEMINI_THINKING_CHOICES, MODEL_PROFILE_CHOICES, _parse_switch, _scrub_secrets, logger
 
 
 class CommandsSettingsMixin:
@@ -116,19 +116,9 @@ class CommandsSettingsMixin:
         parts = args.split(maxsplit=1)
         sub = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
-        if sub in {"profile", "think", "tools", "model", "perf", "preview", "log", "cmdlog", "window"}:
-            command_map = {
-                "profile": self.gprofile,
-                "think": self.gthink,
-                "tools": self.gtools,
-                "model": self._gcfg_cmd_model,
-                "perf": self.gperf,
-                "preview": self.gpreview,
-                "log": self.glog,
-                "cmdlog": self.gcmdlog,
-                "window": self.gwindow,
-            }
-            return await command_map[sub](message, rest)
+        handler = self._resolve_subcommand("gcfg", sub)
+        if handler is not None:
+            return await handler(message, rest)
 
         parts = args.split(maxsplit=3)
         if parts[0].strip().lower() in {"image", "img"}:
@@ -275,12 +265,13 @@ class CommandsSettingsMixin:
             )
 
         raw_value = parts[2]
-        if meta.get("type") == "model" and raw_value.strip().lower() in {"--s", "--list", "-s", "list"}:
-            status_msg = await self._ui_answer(message, self.strings["processing"])
+        raw_tokens = raw_value.strip().split(None, 1)
+        if meta.get("type") == "model" and raw_tokens and raw_tokens[0].lower() in {"--s", "--list", "-s", "list"}:
+            query = raw_tokens[1].strip()[:60] if len(raw_tokens) > 1 else ""
             try:
-                await self._show_provider_model_catalog(status_msg, provider)
+                await self._show_provider_model_catalog(message, provider, query=query)
             except Exception as e:
-                await self._ui_answer(status_msg, self.strings["model_catalog_error"].format(utils.escape_html(str(e))))
+                await self._ui_answer(message, self.strings["model_catalog_error"].format(utils.escape_html(_scrub_secrets(str(e))[:200])))
             return
         try:
             self._gcfg_apply_field(scope, provider, field_alias, meta, raw_value)

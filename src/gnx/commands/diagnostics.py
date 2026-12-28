@@ -4,9 +4,10 @@ import os
 import time
 import asyncio
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx import timezone_utils as gnx_tz, xray_link as gnx_xray
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS
 from ..base import (
     DOCX_AVAILABLE,
     GOOGLE_AVAILABLE,
@@ -15,6 +16,7 @@ from ..base import (
     ProxyConnector,
     _parse_switch,
     _scrub_secrets,
+    communicate_or_kill,
     genai,
     types,
 )
@@ -91,9 +93,7 @@ class CommandsDiagnosticsMixin:
         ]
         await self._ui_answer(message, "\n".join(lines))
 
-    @loader.command(ru_doc="Диагностика: ключи, CLI-агенты, прокси.")
     async def gdoctor(self, message: Message, raw_args: str = ""):
-        """- глубокая диагностика: окружение, SDK, ping всех настроенных провайдеров, проверка CLI."""
         status = await utils.answer(message, self._apply_ui_theme_text(f"{self._ui_icon('wait', '⏳')} <b>Запускаю диагностику…</b>"))
         lines = [f"{self._ui_icon('med', '🩺')} <b>Gemini Doctor</b>"]
 
@@ -139,9 +139,10 @@ class CommandsDiagnosticsMixin:
         )
         try:
             ff_v = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                "ffmpeg", "-version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            ffmpeg_out, _ = await ff_v.communicate()
+            ffmpeg_out, _ = await communicate_or_kill(ff_v, 8)
             ffmpeg_v = ffmpeg_out.decode("utf-8", errors="replace").splitlines()[0] if ffmpeg_out else "?"
             lines.append(f"• <b>ffmpeg:</b> <code>{utils.escape_html(ffmpeg_v[:80])}</code>")
         except FileNotFoundError:
@@ -214,8 +215,9 @@ class CommandsDiagnosticsMixin:
                     cli_bin, "--version",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     env=gnx_tz.cli_env(os.environ.copy()),
+                    **SUBPROCESS_GROUP_KWARGS,
                 )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=8)
+                out, err = await communicate_or_kill(proc, 8)
                 version_line = (out.decode("utf-8", errors="replace") or err.decode("utf-8", errors="replace") or "").splitlines()
                 version_line = (version_line[0] if version_line else "?")[:80]
                 if proc.returncode == 0:

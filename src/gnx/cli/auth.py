@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 from heroku.inline.types import InlineCall
 from gnx import paths as gnx_paths
-from ..base import _reported
+from ..base import _reported, communicate_or_kill
 
 
 class CliAuthMixin:
@@ -65,15 +65,7 @@ class CliAuthMixin:
 
     @staticmethod
     async def _communicate_or_kill(proc, timeout: float):
-        try:
-            return await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except BaseException:
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-            raise
+        return await communicate_or_kill(proc, timeout)
 
     def _get_cli_binary(self, provider: str) -> str:
         spec = self.CLI_BOOTSTRAP_SPECS.get(provider, {})

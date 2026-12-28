@@ -377,7 +377,7 @@ class MemoryHistoryMixin:
             return False
         return any(
             isinstance(item, dict)
-            and item.get("cycle") != "cli"
+            and item.get("cycle") not in {"cli", "attachment"}
             and str(item.get("status") or "").lower() != "error"
             for item in tool_trace
         )

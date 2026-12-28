@@ -25,7 +25,7 @@ from gnx.bridge.catalog import (
     _BRIDGE_REQUEST,
 )
 from ..base import (_PictureB64, _gnx_secret_reason_with, _has_secret_shape, _scrub_secrets, _set_secret_source,
-                    logger)
+                    _shape_views, logger)
 
 
 
@@ -534,7 +534,7 @@ class BridgeGuardsMixin:
                 )
             text = str(getattr(message, "message", None) or getattr(message, "text", None) or "")
             plain = self._rich_plain_text(message)
-            if (known and any(k in text or k in plain for k in known)) or _has_secret_shape(text) or _has_secret_shape(plain):
+            if self._bridge_text_is_secret(text, known) or self._bridge_text_is_secret(plain, known):
                 raise BridgeActionError(
                     "SECRET_TEXT",
                     "Refused: this message carries a secret of this userbot (API key, token). It never leaves through "
@@ -564,7 +564,7 @@ class BridgeGuardsMixin:
             if isinstance(value, (bytes, bytearray)):
                 if any(k.encode() in value for k in known):
                     return True
-            elif isinstance(value, str) and any(k in value for k in known):
+            elif isinstance(value, str) and any(k in view for view in _shape_views(value) for k in known):
                 return True
         return _has_secret_shape(value)
 
@@ -643,11 +643,23 @@ class BridgeGuardsMixin:
         "telegram_skill_clear",
     })
 
+    _EXPLICIT_DEST_KEYS = ("deliver_target", "send_to", "deliver_to", "forward_to")
+
     async def _bridge_critical_reason(self, ctx, action_name: str, action: dict) -> str:
         action = action or {}
         reason = BRIDGE_CRITICAL_ACTIONS.get(action_name, "")
-        refs = [getattr(ctx, "target_peer", None), *(getattr(ctx, "send_targets", None) or [])]
+        refs = [*(getattr(ctx, "send_targets", None) or [])]
+        has_explicit_dest = any(
+            str(action.get(k) or "").strip() and str(action.get(k) or "").strip().lower() not in {"current_chat", "this_chat", "here", "current"}
+            for k in self._EXPLICIT_DEST_KEYS
+        )
+        raw_target = str(action.get("target") or action.get("peer") or action.get("chat") or "").strip().lower()
+        target_is_implicit_current = raw_target in {"", "current_chat", "this_chat", "here", "current"}
+        if not (has_explicit_dest and target_is_implicit_current and getattr(ctx, "is_current_chat", False)):
+            refs.append(getattr(ctx, "target_peer", None))
         for key in (*BRIDGE_CHAT_REF_KEYS, *self._BRIDGE_BOT_REF_KEYS):
+            if has_explicit_dest and target_is_implicit_current and key in {"target", "peer", "chat"}:
+                continue
             value = action.get(key)
             refs.extend(value if isinstance(value, list) else [value])
         if action_name == "telegram_inline_query" and not any(action.get(k) for k in self._BRIDGE_BOT_REF_KEYS):

@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from gnx import timezone_utils as gnx_tz
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, communicate_or_kill
 
 logger = logging.getLogger("gnx.providers.cli_subs_pool")
 
@@ -1379,13 +1380,12 @@ class NexusCliSubsPool:
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
                 cwd=cwd,
+                **SUBPROCESS_GROUP_KWARGS,
             )
             try:
-                _out, _err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                await communicate_or_kill(proc, timeout)
                 return proc.returncode
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 return None
 
         def _check_result() -> Optional[Tuple[bool, str]]:
@@ -1659,8 +1659,9 @@ class NexusCliSubsPool:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await communicate_or_kill(proc, timeout)
             raw_out = (stdout or stderr).decode("utf-8", errors="replace").strip()
             status_data = {}
             with contextlib.suppress(Exception):
@@ -1739,8 +1740,9 @@ class NexusCliSubsPool:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            **SUBPROCESS_GROUP_KWARGS,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await communicate_or_kill(proc, timeout)
         status_txt = _ANSIESC_RE.sub("", (stdout + stderr).decode("utf-8", errors="replace")).strip()
         logged_in = proc.returncode == 0
         info["logged_in"] = logged_in

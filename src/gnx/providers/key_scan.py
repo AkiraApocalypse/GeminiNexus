@@ -6,9 +6,10 @@ import random
 import asyncio
 import aiohttp
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from herokutl.tl.types import Message
 from gnx import net_egress as gnx_net_egress
+from gnx.ui import theme_engine as gnx_theme_engine
 from ..base import (
     CHECK_MODEL,
     DB_GSKEY_INVALID_KEY,
@@ -203,81 +204,319 @@ class ProvidersKeyScanMixin:
         masked = gnx_net_egress.mask_proxy(proxy) if gnx_net_egress else "•••"
         return f"<code>{utils.escape_html(masked)}</code>"
 
-    def _gskey_stats_text(self) -> str:
-        api_key_str = self.config["api_key"]
+    def _gskey_scan_in_progress(self) -> bool:
+        lock = getattr(self, "_gskey_scan_lock", None)
+        return bool(lock is not None and lock.locked())
+
+    def _get_gskey_scan_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_gskey_scan_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._gskey_scan_lock = lock
+        return lock
+    def _gskey_counts(self) -> dict:
+        api_key_str = str(self.config.get("api_key", "") or "")
         self.api_keys = [k.strip() for k in api_key_str.split(",") if k.strip()] if api_key_str else []
-        current_map = list(self.key_model_map.keys())
-        for k in current_map:
+        for k in list(self.key_model_map.keys()):
             if k not in self.api_keys:
                 del self.key_model_map[k]
         invalid_set = set(self.gskey_invalid_keys or [])
-        premium = sum(1 for k, v in self.key_model_map.items() if v == 1 and k in self.api_keys and k not in invalid_set)
-        free = sum(1 for k, v in self.key_model_map.items() if v == 0 and k in self.api_keys and k not in invalid_set)
+        active = sum(1 for k in self.api_keys if self.key_model_map.get(k) == 1 and k not in invalid_set)
+        limited = sum(1 for k in self.api_keys if self.key_model_map.get(k) == 0 and k not in invalid_set)
         unknown = sum(1 for k in self.api_keys if k not in self.key_model_map and k not in invalid_set)
-        report = (
-            f"{self.strings['gskey_status_cache']}\n"
-            f"{self.strings['gskey_premium'].format(premium)}\n"
-            f"{self.strings['gskey_free'].format(free)}\n"
-            f"❔ <b>Unknown:</b> {unknown}\n"
-            f"🗑 <b>Invalid cache:</b> {len(invalid_set)}\n"
-            f"{self.strings['gskey_total_active'].format(len(self.api_keys))}\n"
-            f"🌐 <b>Check proxy:</b> {self._masked_proxy_text()}"
-        )
-        provider_lines = []
+        dead = sum(1 for k in self.api_keys if k in invalid_set)
+        external = []
         for provider, keys in self._provider_scan_key_map().items():
             if provider == "google":
                 continue
-            cached = self.gskey_provider_status.get(provider, {})
+            cached = (self.gskey_provider_status or {}).get(provider) or {}
+            key_set = set(keys)
+            if cached and any(k in cached for k in ("active_keys", "limited_keys", "dead_keys")):
+                norm_cached = {
+                    "active": sum(1 for k in cached.get("active_keys", []) if k in key_set),
+                    "limited": sum(1 for k in cached.get("limited_keys", []) if k in key_set),
+                    "dead": sum(1 for k in cached.get("dead_keys", []) if k in key_set),
+                }
+            elif cached:
+                norm_cached = {
+                    "active": min(int(cached.get("active", 0) or 0), len(keys)),
+                    "limited": min(int(cached.get("limited", 0) or 0), len(keys)),
+                    "dead": min(int(cached.get("dead", 0) or 0), len(keys)),
+                }
+            else:
+                norm_cached = {}
+            external.append((provider, self._provider_label(provider), len(keys), norm_cached))
+        return {
+            "total": len(self.api_keys),
+            "active": active,
+            "limited": limited,
+            "unknown": unknown,
+            "dead": dead,
+            "invalid_total": len(invalid_set),
+            "proxy": self._masked_proxy_text(),
+            "external": external,
+        }
+
+    _GSKEY_PROVIDER_FALLBACK_EMOJIS = {
+        "google": "✨",
+        "openai": "🧠",
+        "openrouter": "🌐",
+        "deepseek": "🔷",
+        "anthropic": "🔮",
+        "huggingface": "⭐",
+        "qwen": "🌊",
+        "perplexity": "🔍",
+        "groq": "⚡",
+        "xai": "🚀",
+    }
+
+    def _gskey_provider_icon(self, provider: str) -> str:
+        key = str(provider or "").strip().lower()
+        fallback = self._GSKEY_PROVIDER_FALLBACK_EMOJIS.get(key, "🔑")
+        mode = self._ui_theme_mode()
+        is_prem = self._user_is_premium()
+        if mode == "minimal" and not is_prem:
+            return "·"
+        icon_mode = "premium" if (mode == "minimal" and is_prem) else mode
+        return gnx_theme_engine.resolve_provider_icon(key, fallback, icon_mode, is_premium=is_prem)
+
+    def _gskey_rich_providers_table(self, counts: dict, *, limit: int | None = None) -> tuple:
+        ic_ok = self._ui_icon("ok", "✅")
+        ic_wait = self._ui_icon("wait", "⏳")
+        ic_dead = self._ui_icon("trash", "🗑️")
+        rows = [
+            f'<tr><th>Провайдер</th><th align="center">Всего</th>'
+            f'<th align="center">{ic_ok}</th><th align="center">{ic_wait}</th>'
+            f'<th align="center">{ic_dead}</th></tr>'
+        ]
+        g_icon = self._gskey_provider_icon("google")
+        if counts["total"] == 0 and counts["dead"] == 0:
+            rows.append(
+                f'<tr><td>{g_icon} <b>Google</b></td><td align="center"><code>0</code></td>'
+                f'<td align="center" colspan="3"><i>нет ключей</i></td></tr>'
+            )
+        else:
+            rows.append(
+                f'<tr><td>{g_icon} <b>Google</b></td><td align="center"><code>{counts["total"]}</code></td>'
+                f'<td align="center"><b>{counts["active"]}</b></td>'
+                f'<td align="center">{counts["limited"]}</td>'
+                f'<td align="center">{counts["dead"]}</td></tr>'
+            )
+        ext = counts["external"]
+        shown = ext if limit is None else ext[:limit]
+        hidden = max(0, len(ext) - len(shown))
+        for prov, label, total, cached in shown:
+            p_icon = self._gskey_provider_icon(prov)
+            safe_label = utils.escape_html(label)
             if cached:
-                provider_lines.append(
-                    f"• <b>{self._provider_label(provider)}:</b> "
-                    f"✅ <code>{cached.get('active', 0)}</code> · "
-                    f"⏳ <code>{cached.get('limited', 0)}</code> · "
-                    f"🗑 <code>{cached.get('dead', 0)}</code> / <code>{len(keys)}</code>"
+                rows.append(
+                    f'<tr><td>{p_icon} <b>{safe_label}</b></td><td align="center"><code>{total}</code></td>'
+                    f'<td align="center"><b>{cached.get("active", 0)}</b></td>'
+                    f'<td align="center">{cached.get("limited", 0)}</td>'
+                    f'<td align="center">{cached.get("dead", 0)}</td></tr>'
                 )
             else:
-                provider_lines.append(f"• <b>{self._provider_label(provider)}:</b> <code>{len(keys)}</code> · not scanned")
-        if provider_lines:
-            report += "\n\n🌐 <b>Другие провайдеры:</b>\n" + "\n".join(provider_lines)
-        return report
+                rows.append(
+                    f'<tr><td>{p_icon} <b>{safe_label}</b></td><td align="center"><code>{total}</code></td>'
+                    f'<td align="center" colspan="3"><i>не проверен</i></td></tr>'
+                )
+        return f'<table bordered striped compact>{"".join(rows)}</table>', hidden
 
-    def _gskey_help_text(self) -> str:
-        return "\n\n".join(
-            [
-                self._help_block(
-                    "Как пользоваться gskey",
-                    "<code>.gskey</code> - полный скан Gemini-ключей.",
-                    "<code>.gskey -h</code> - статистика и панель управления.",
-                    "<code>.gskey check all</code> - быстрая проверка по провайдерам.",
-                    "<code>.gskey check openrouter</code> - проверить только один провайдер.",
-                ),
-                self._help_block(
-                    "Доп. действия",
-                    "<code>.gskey -add</code> - импорт ключей из reply-файла.",
-                    "<code>.gskey export</code> - выгрузить валидные ключи из кеша.",
-                    "<code>.gskey delinvalid</code> - удалить невалидные ключи из конфига.",
-                    "<code>.gproxy ...</code> - отдельная настройка proxy для key-check.",
-                ),
-                self._help_block(
-                    "Важно",
-                    "<i>Панель работает с кешем последнего скана. Сами ключи не удаляются, пока вы явно не жмете удаление.</i>",
-                ),
-            ]
-        )
+    def _gskey_format_ext_line(self, prov: str, label: str, total: int, cached: dict) -> str:
+        safe_label = utils.escape_html(label)
+        p_icon = self._gskey_provider_icon(prov)
+        if cached:
+            ic_ok = self._ui_icon("ok", "✅")
+            ic_wait = self._ui_icon("wait", "⏳")
+            ic_dead = self._ui_icon("trash", "🗑️")
+            return (
+                f"• {p_icon} <b>{safe_label}:</b> "
+                f"{ic_ok} <code>{cached.get('active', 0)}</code> · "
+                f"{ic_wait} <code>{cached.get('limited', 0)}</code> · "
+                f"{ic_dead} <code>{cached.get('dead', 0)}</code> / <code>{total}</code>"
+            )
+        return f"• {p_icon} <b>{safe_label}:</b> <code>{total}</code> · не проверялись"
 
-    def _gskey_panel_text(self, extra: str = "") -> str:
-        text = self._gskey_stats_text() + "\n\n" + self._gskey_help_text()
-        if extra:
-            text += "\n\n" + extra
-        return self._apply_ui_theme_text(text, promote_leading=True)
-
-    def _gskey_control_buttons(self) -> list:
+    def _gskey_buttons(self, tab: str = "overview") -> list:
+        active_tab = tab if tab in {"overview", "providers", "help"} else "overview"
         invalid_count = len(self.gskey_invalid_keys or [])
-        return self._theme_buttons([
-            [{"text": "🔄 Скан", "data": "gemini:gskey_scan"}, {"text": "📤 Валидные", "data": "gemini:gskey_export_valid"}],
-            [{"text": f"🗑 Удалить невалид ({invalid_count})", "data": "gemini:gskey_delete_invalid"}],
-            [{"text": "✖️ Закрыть", "data": "gemini:gskey_close"}],
-        ])
+        del_btn = {"text": f"🗑 Удалить невалид ({invalid_count})", "data": "gemini:gskey_delete_invalid"}
+        if invalid_count:
+            del_btn["style"] = "danger"
+
+        def _tab_btn(tab_id: str, label: str) -> dict:
+            mark = "✓ " if tab_id == active_tab else ""
+            return {"text": f"{mark}{label}", "data": f"gemini:gskey_tab:{tab_id}"}
+
+        return [
+            [
+                {"text": "🔄 Скан", "data": "gemini:gskey_scan", "style": "primary"},
+                {"text": "📤 Валидные", "data": "gemini:gskey_export_valid"},
+            ],
+            [del_btn],
+            [
+                _tab_btn("overview", "📊 Обзор"),
+                _tab_btn("providers", "🌐 Провайдеры"),
+                _tab_btn("help", "❓ Команды"),
+            ],
+            [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+                {"text": "✖️ Закрыть", "data": "gemini:gskey_close"},
+            ],
+        ]
+
+    def _gskey_view(self, tab: str = "overview", notice: str = "", scan_summary: str = "") -> tuple:
+        active_tab = tab if tab in {"overview", "providers", "help"} else "overview"
+        counts = self._gskey_counts()
+        ext = counts["external"]
+        raw_btns = self._gskey_buttons(active_tab)
+        rich_on = self._rich_enabled()
+        rich_blocks = []
+
+        ic_ok = self._ui_icon("ok", "✅")
+        ic_wait = self._ui_icon("wait", "⏳")
+        ic_dead = self._ui_icon("trash", "🗑️")
+        ic_globe = self._ui_icon("globe", "🌐")
+        ic_question = self._ui_icon("question", "?")
+        ic_stats = self._ui_icon("stats", "📊")
+
+        google_summary = (
+            f"• {self._gskey_provider_icon('google')} <b>Google (Gemini):</b> не добавлены"
+            if counts["total"] == 0
+            else (
+                f"• {self._gskey_provider_icon('google')} <b>Google (Gemini):</b> <code>{counts['total']}</code> шт. · "
+                f"{ic_ok} <code>{counts['active']}</code> · "
+                f"{ic_wait} <code>{counts['limited']}</code> · "
+                f"{ic_question} <code>{counts['unknown']}</code>"
+            )
+        )
+        proxy_line = f"• {ic_globe} <b>Прокси проверки:</b> {counts['proxy']}"
+
+        if active_tab == "providers":
+            title_icon = ic_globe
+            title_plain = "Ключи по провайдерам"
+            items = [google_summary]
+            if counts["dead"] or counts["invalid_total"]:
+                items.append(f"• {ic_dead} <b>Невалид в кеше:</b> <code>{counts['invalid_total']}</code>")
+            if ext:
+                for prov, label, total, cached in ext:
+                    items.append(self._gskey_format_ext_line(prov, label, total, cached))
+            else:
+                items.append("<i>Другие провайдеры не добавлены. Импорт: <code>.gcfg</code> или <code>.ggen skey -add</code> реплаем на файл.</i>")
+            items.append(proxy_line)
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(items)]
+            if rich_on:
+                full_table, _ = self._gskey_rich_providers_table(counts, limit=None)
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    full_table,
+                ]
+                if not ext:
+                    rich_blocks.append("<p><i>Другие провайдеры не добавлены. Импорт: <code>.gcfg</code> или <code>.ggen skey -add</code> реплаем на файл.</i></p>")
+                rich_blocks.append(f"<p>{ic_globe} <b>Прокси проверки:</b> {counts['proxy']}</p>")
+            ascii_sections = [items]
+        elif active_tab == "help":
+            title_icon = self._ui_icon("info", "❓")
+            title_plain = "Команды skey"
+            cmd_pairs = [
+                ("<code>.ggen skey</code>", "полный скан всех ключей (или <code>.gcfg keys</code>)"),
+                ("<code>.ggen skey -h</code>", "открыть панель без скана"),
+                ("<code>.ggen skey check all</code>", "точечная проверка по провайдерам"),
+                ("<code>.ggen skey check openrouter</code>", "проверить один провайдер"),
+                ("<code>.ggen skey -add</code>", "импорт ключей из reply-файла"),
+                ("<code>.ggen skey export</code>", "выгрузить валидные ключи в Избранное"),
+                ("<code>.ggen skey delinvalid</code>", "удалить невалидные ключи из конфига"),
+                ("<code>.ggen proxy &lt;url|off&gt;</code>", "отдельный прокси для проверки"),
+            ]
+            cmd_lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            note_line = "<i>Панель показывает кеш последнего скана. Ключи не удаляются сами - только по кнопке или команде.</i>"
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(cmd_lines), "", note_line]
+            if rich_on:
+                cmd_rows = ['<tr><th>Команда</th><th>Действие</th></tr>'] + [
+                    f"<tr><td>{cmd}</td><td>{desc}</td></tr>" for cmd, desc in cmd_pairs
+                ]
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    f'<table bordered striped compact>{"".join(cmd_rows)}</table>',
+                    f"<blockquote>{note_line}</blockquote>",
+                ]
+            ascii_sections = [cmd_lines, [note_line]]
+        else:
+            title_icon = self._ui_icon("keys", "🔑")
+            title_plain = "Ключи API"
+            summary_lines = [google_summary]
+            if counts["dead"] or counts["invalid_total"]:
+                summary_lines.append(f"• {ic_dead} <b>Невалид в кеше:</b> <code>{counts['invalid_total']}</code>")
+            if ext:
+                if len(ext) <= 3:
+                    for prov, label, total, cached in ext:
+                        summary_lines.append(self._gskey_format_ext_line(prov, label, total, cached))
+                else:
+                    ext_keys = sum(total for _prov, _label, total, _cached in ext)
+                    summary_lines.append(
+                        f"• <b>Другие провайдеры:</b> <code>{len(ext)}</code> · "
+                        f"ключей <code>{ext_keys}</code> (подробнее во вкладке «Провайдеры»)"
+                    )
+            summary_lines.append(proxy_line)
+            plain_blocks = [f"{title_icon} <b>{title_plain}</b>", "", "\n".join(summary_lines)]
+            if rich_on:
+                preview_table, hidden = self._gskey_rich_providers_table(counts, limit=4)
+                meta_rows = [
+                    f"<tr><td>{ic_globe} Прокси</td><td>{counts['proxy']}</td></tr>",
+                    f"<tr><td>{ic_dead} Невалид в кеше</td><td><code>{counts['invalid_total']}</code></td></tr>",
+                ]
+                if counts["unknown"] > 0:
+                    meta_rows.append(
+                        f"<tr><td>{ic_question} Не проверено (Google)</td><td><code>{counts['unknown']}</code></td></tr>"
+                    )
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    preview_table,
+                ]
+                if hidden > 0:
+                    rich_blocks.append(f"<p><i>И ещё {hidden} провайдеров во вкладке «Провайдеры».</i></p>")
+                rich_blocks.append(f'<table bordered compact>{"".join(meta_rows)}</table>')
+            ascii_sections = [summary_lines]
+
+        if scan_summary:
+            clean_scan = str(scan_summary).strip()
+            plain_blocks.extend(["", clean_scan])
+            if rich_on:
+                rich_blocks.append(f"<h4>{ic_stats} Результат скана</h4>")
+                rich_blocks.append(f"<blockquote>{clean_scan.replace(chr(10), '<br>')}</blockquote>")
+            ascii_sections.append(clean_scan.splitlines())
+        if notice:
+            clean_notice = str(notice).strip()
+            plain_blocks.extend(["", clean_notice])
+            if rich_on:
+                rich_blocks.append(f"<blockquote>{clean_notice.replace(chr(10), '<br>')}</blockquote>")
+            ascii_sections.append([clean_notice])
+
+        if self._is_ascii_layout():
+            body = self._ui_ascii_panel("A P I  •  K E Y S", ascii_sections)
+        else:
+            body = "\n".join(plain_blocks)
+
+        text = self._apply_ui_theme_text(body, promote_leading=True)
+        if rich_on:
+            themed_rich_blocks = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections = themed_rich_blocks + [
+                [raw_btns[0], raw_btns[1]],
+                [raw_btns[2]],
+                [raw_btns[3]],
+            ]
+            if active_tab == "overview":
+                quick_cmds = (
+                    "<details><summary>Быстрые команды</summary>\n\n"
+                    "<p><code>.ggen skey</code> · <code>.ggen skey -h</code> · "
+                    "<code>.ggen skey check all</code> · <code>.ggen skey -add</code> · "
+                    "<code>.ggen proxy ...</code></p>\n\n</details>"
+                )
+                rich_sections.append(self._apply_ui_theme_text(quick_cmds, promote_leading=False))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(raw_btns)
 
     def _collect_gskey_valid_export(self) -> tuple:
         api_key_str = self.config["api_key"]
@@ -294,8 +533,8 @@ class ProvidersKeyScanMixin:
         if not sections:
             return "", 0
         lines = [
-            "# Senko Gemini valid keys export",
-            "# Только active/валидные по последнему .gskey скану.",
+            "# GeminiNexus valid keys export",
+            "# Только active/валидные по последнему .ggen skey скану.",
             "",
         ]
         total = 0
@@ -309,7 +548,7 @@ class ProvidersKeyScanMixin:
     async def _send_gskey_valid_export(self, entity):
         text, total = self._collect_gskey_valid_export()
         if not total:
-            notice = "ℹ️ <b>В кеше нет active/валидных ключей.</b>\nЗапусти <code>.gskey</code>, потом выгружай."
+            notice = "ℹ️ <b>В кеше нет active/валидных ключей.</b>\nЗапусти <code>.ggen skey</code>, потом выгружай."
             if hasattr(entity, "answer"):
                 try:
                     return await entity.answer("Нет active/валидных ключей в кеше.", show_alert=True)
@@ -318,27 +557,27 @@ class ProvidersKeyScanMixin:
             return await self._ui_answer(entity, notice)
         file = io.BytesIO(text.encode("utf-8"))
         file.name = "gemini_valid_keys.txt"
-        target = getattr(entity, "chat_id", None) or "me"
-        await self.client.send_file(target, file, caption=f"📤 <b>Валидные ключи:</b> <code>{total}</code>")
+        await self.client.send_file("me", file, caption=f"📤 <b>Валидные ключи:</b> <code>{total}</code>")
         if hasattr(entity, "answer"):
             with contextlib.suppress(Exception):
-                await entity.answer(f"Выгружено валидных ключей: {total}")
+                await entity.answer(f"Валидные ключи ({total}) отправлены в Избранное.")
+        else:
+            await self._ui_answer(entity, f"📤 <b>Валидные ключи ({total}) отправлены в Избранное.</b>")
 
     def _remove_gskey_invalid_keys(self) -> int:
         doomed = set(self.gskey_invalid_keys or [])
         if not doomed:
             return 0
         removed = 0
-        cfg_names = (
-            "api_key",
-            "Openrouter_api_key",
-            "Openai_api_key",
-            "Deepseek_api_key",
-            "Huggingface_api_key",
-            "Anthropic_api_key",
-            "Chatgpt_api_key",
-            "Qwen_api_key",
+        providers = (
+            "google", "openai", "deepseek", "openrouter", "huggingface",
+            "anthropic", "qwen", "perplexity", "groq", "xai",
         )
+        cfg_names = list(dict.fromkeys(
+            cfg_name
+            for provider in providers
+            for cfg_name in self._provider_key_candidates(provider)
+        ))
         for cfg_name in cfg_names:
             current = [k.strip() for k in str(self.config.get(cfg_name, "") or "").split(",") if k.strip()]
             if not current:
@@ -351,8 +590,9 @@ class ProvidersKeyScanMixin:
         for key in doomed:
             self.key_model_map.pop(key, None)
             self.key_cooldowns.pop(key, None)
-            for provider in ("openai", "deepseek", "openrouter", "huggingface", "anthropic", "qwen"):
-                self.key_cooldowns.pop(f"{provider}:{key}", None)
+            for provider in providers:
+                if provider != "google":
+                    self.key_cooldowns.pop(f"{provider}:{key}", None)
         for data in (self.gskey_provider_status or {}).values():
             for state in ("active", "limited", "dead"):
                 key_name = f"{state}_keys"
@@ -367,19 +607,18 @@ class ProvidersKeyScanMixin:
         return removed
 
     async def _show_gskey_stats_inline(self, message):
+        text, btns = self._gskey_view("overview")
         try:
             await self._panel_form(
-                text=self._gskey_panel_text(),
+                text=text,
                 message=message,
-                reply_markup=self._gskey_control_buttons(),
+                reply_markup=btns,
             )
         except Exception:
-            await self._ui_answer(message, self._gskey_panel_text())
+            await self._ui_answer(message, str(text))
 
-    @loader.command()
-    async def gskey(self, message: Message):
-        """[-h/-add/check] - сканировать, проверить или добавить API ключи."""
-        args = utils.get_args_raw(message).strip()
+    async def gskey(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         args_lower = args.lower()
         if args_lower in {"help", "--help", "-help"}:
             return await self._show_gskey_stats_inline(message)
@@ -389,7 +628,7 @@ class ProvidersKeyScanMixin:
         if args.startswith("-add"):
             reply = await self._rich_file_reply(await message.get_reply_message())
             if not reply or not reply.file:
-                return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.gskey -add</code></b>")
+                return await self._ui_answer(message, "❗️ <b>Ответьте на текстовый файл с ключами командой <code>.ggen skey -add</code></b>")
             if reply.file.size > 2 * 1024 * 1024:
                 return await self._ui_answer(message, "❗️ <b>Файл слишком большой</b>")
             try:
@@ -453,10 +692,18 @@ class ProvidersKeyScanMixin:
             return await self._ui_answer(message, f"🗑 <b>Удалено невалидных ключей:</b> <code>{removed}</code>")
         api_key_str = self.config["api_key"]
         self.api_keys = [k.strip() for k in api_key_str.split(",") if k.strip()] if api_key_str else []
-        if args in ["-h", "--having", "having"]:
+        if args_lower in {"-h", "--having", "having", "panel", "menu", "status"}:
             return await self._show_gskey_stats_inline(message)
+        if self._gskey_scan_in_progress():
+            return await self._ui_answer(message, "⏳ <b>Скан ключей уже выполняется, подождите.</b>")
         await self._ui_answer(message, '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>\n<i>Это может занять время.</i>')
-        report, invalid_keys = await self._scan_keys(force=True)
+        async with self._get_gskey_scan_lock():
+            try:
+                report, invalid_keys = await self._scan_keys(force=True)
+            except Exception as exc:
+                logger.warning("gskey scan failed: %s", type(exc).__name__)
+                text, btns = self._gskey_view("overview", notice=f"⚠️ <b>Ошибка скана:</b> <code>{type(exc).__name__}</code>")
+                return await self._open_fast_panel(message, text, btns)
         if invalid_keys:
             txt_keys = "\n".join(invalid_keys)
             try:
@@ -464,7 +711,8 @@ class ProvidersKeyScanMixin:
                 report += "\n\n⚠️ <b>Невалидные ключи отправлены в Избранное!</b>"
             except Exception:
                 report += "\n\n⚠️ <b>Найдены невалидные ключи.</b>"
-        await self._open_fast_panel(message, report, self._gskey_control_buttons())
+        text, btns = self._gskey_view("overview", scan_summary=report)
+        await self._open_fast_panel(message, text, btns)
 
     async def _scan_keys(self, force=False):
         if not GOOGLE_AVAILABLE: return "Library 'google-genai' missing", []

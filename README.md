@@ -25,10 +25,11 @@ GeminiNexus - модуль для юзербота Heroku. Отвечает на
 - **Память.** История диалогов, скользящее окно, заметки ИИ, база знаний, темы.
   В Rich-ответе, сразу под свёрнутыми блоками памяти и Agent Log, - маленькая кнопка на случай, если авто-окно не
   спасло: «🖱️ Окно 15» (окно включено: тот же вопрос ещё раз с окном на ступень меньше, 25 → 15 → 10 → 5 → 3 пар) или
-  «🗜 Сжать память» (окно выключено: старые реплики в одну сводку, то же, что `.gcompact`).
+  «🗜 Сжать память» (окно выключено: старые реплики в одну сводку, то же, что `.gmem compact`).
 - **Чат в ЛС бота (бета)** (опция `bot_pm_chat`, по умолчанию выключен, строго только для владельца). Можно писать прямо
   в личку инлайн-бота без `.g`: с Rich-ответами работает живой draft-стриминг с `<tg-thinking>`, метриками токенов и
   кнопкой остановки (`/stop`, `/gstop`; при включении `/stop` добавляется в меню команд бота только для владельца).
+- **Живые шаги, размышление и метрики токенов.** Во время работы агента показывается живое окно шагов (инструменты и текущий фрагмент размышления), которое скрывается с началом ответа; в метриках учитывается контекст (`in (+ctx) / out / total`). Выбор моделей и режимов `thinking` (`low`..`max`) - через Rich-пикер `.gcfg model --s`.
 - **Как устроен код** - объяснение простыми словами: [docs/](docs/README.md). Изменения по версиям:
   [CHANGELOG.md](CHANGELOG.md).
 
@@ -63,18 +64,13 @@ Python-зависимости Heroku поставит сам при загруз
 |---|---|
 | `.g [текст]` | спросить модель (можно ответом на сообщение или с медиа) |
 | `.gask [текст]` | быстрый вопрос без сохранения в память |
-| `.gcfg` | все настройки: провайдер, модель, мост, память, вид |
-| `.gauth` | быстро сменить провайдера |
+| `.gans [текст]` | ответить на вопрос, который задала модель (можно с фото, файлами, голосовым) |
+| `.gstop` | остановить то, что выполняется (алиас `.stop`) |
+| `.gcfg` | все настройки: провайдер, модель (`.gcfg model --s`), мост, сеть, CLI, вид |
 | `.gsubs` | подписки agy / Claude / Codex: вход, несколько аккаунтов, лимиты |
 | `.gorch` | оркестратор из нескольких моделей |
-| `.gans [текст]` | ответить на вопрос, который задала модель (можно с фото, файлами, голосовым) |
-| `.gmcp` | MCP-сервер и свои инструменты |
-| `.gimg [промпт]` | картинки: создать или изменить выбранным провайдером картинок (`.gauth image`) |
-| `.gmusic`, `.gresearch` | музыка и глубокое исследование (Gemini) |
-| `.gmem`, `.gwindow`, `.gnotes`, `.gkb` | память, окно контекста, заметки, база знаний |
-| `.gstop` | остановить то, что выполняется |
-| `.gdoctor` | диагностика: окружение, ключи, CLI |
-| `.gsh` | карта всех команд |
+| `.gmem` | память и контекст: `show`, `find`, `clear`, `reset`, `del`, `export`, `import`, `on`/`off`, `window`, `compact`, `notes`, `themes`, `kb`, `prompt`, `presets`, `ch` |
+| `.ggen` | расширенные команды: `img`, `music`, `3d`, `code`, `research`, `mcp`, `skills`, `skey`, `auto`, `tgp`, `theme`, `proxy`, `auth`, `doctor`, `stat`, `info`, `map` |
 
 ### Слабый сервер (мало RAM)
 
@@ -106,7 +102,7 @@ Python-зависимости Heroku поставит сам при загруз
   локальная модель эмбеддингов скачивается с Hugging Face, xray - с GitHub (только когда вы это включаете).
 - Мост в Telegram работает только из ваших команд. Для Custom-провайдера (чужой сервер) мост выключен по умолчанию.
 - **Файлы с сервера** - только после кнопки подтверждения, даже в YOLO; в форме видно, что, куда и чем грозит.
-- **eval моста выключен по умолчанию** (`.gcfg` → «eval в мосте»). Включённый - **в отдельном
+- **eval моста выключен по умолчанию** (`.gcfg` → «eval в мосте»; доступен и автономный режим Heroku Eval без полного моста в настройках CLI). Включённый - **в отдельном
   процессе**, читает сразу, а первое изменение в Telegram (отправить, изменить, удалить, нажать кнопку, открыть ссылку)
   идёт по кнопке с кодом; без Landlock в ядре кнопка до запуска, как раньше. Исключение - YOLO (у agy он включён по
   умолчанию): до 5 простых изменений за запуск идут без карточки (обычное сообщение или ответ в любой открытый чат,
@@ -187,7 +183,7 @@ Telegram. Статичный IP и защита страны снижают ри
 
 ### Если что-то не работает
 
-1. `.gdoctor` - проверка окружения, ключей и CLI.
+1. `.ggen doctor` - проверка окружения, ключей и CLI.
 2. Провайдер и модель - `.gcfg`; вход CLI - `.gsubs`; маршрут сети - `.gcfg` → 🌐 Сеть.
 3. Ошибки модуля - в `.logs` Heroku.
 4. Сообщить об ошибке - в Issues этого репозитория: версии Heroku и Python, ОС, команда и текст ошибки из `.logs`.
@@ -252,7 +248,8 @@ GeminiNexus is a module for the Heroku userbot. It answers your questions with A
 - **Memory.** Chat history, sliding window, AI notes, knowledge base, topics.
   A small button sits in a rich answer right under the folded memory and Agent Log blocks, for when the auto-window did
   not save the day: "🖱️ Окно 15" (window on: the same question again with the window one step smaller, 25 → 15 → 10 →
-  5 → 3 pairs) or "🗜 Сжать память" (window off: the old turns become one summary, the same as `.gcompact`).
+  5 → 3 pairs) or "🗜 Сжать память" (window off: the old turns become one summary, the same as `.gmem compact`).
+- **Live steps, thinking and token metrics.** While an agent works, a live steps window shows active tool calls and the latest thought, hiding once the answer starts; token metrics account for context (`in (+ctx) / out / total`). `.gcfg model --s` opens an interactive Rich picker for models and `thinking` levels (`low`..`max`).
 - **Bot DM chat (beta)** (`bot_pm_chat`, off by default, strictly owner-only). Message your inline bot directly without `.g`:
   with Rich answers it uses live draft streaming with `<tg-thinking>`, token metrics and a Stop button (`/stop`, `/gstop`; when enabled, `/stop` is registered in the bot command menu for the owner only).
 
@@ -289,18 +286,13 @@ Heroku installs the Python dependencies when the module loads.
 |---|---|
 | `.g [text]` | ask the model (also as a reply or with media) |
 | `.gask [text]` | quick question, not saved to memory |
-| `.gcfg` | all settings: provider, model, bridge, memory, look |
-| `.gauth` | switch provider quickly |
+| `.gans [text]` | answer a question the model asked (text, photos, files, voice) |
+| `.gstop` | stop what is running (alias `.stop`) |
+| `.gcfg` | all settings: provider, model (`.gcfg model --s`), bridge, network, CLI, look |
 | `.gsubs` | agy / Claude / Codex subscriptions: login, several accounts, limits |
 | `.gorch` | multi-model orchestrator |
-| `.gans [text]` | answer a question the model asked (text, photos, files, voice) |
-| `.gmcp` | MCP server and custom tools |
-| `.gimg [prompt]` | images: create or edit with the selected image provider (`.gauth image`) |
-| `.gmusic`, `.gresearch` | music and deep research (Gemini) |
-| `.gmem`, `.gwindow`, `.gnotes`, `.gkb` | memory, context window, notes, knowledge base |
-| `.gstop` | stop what is running |
-| `.gdoctor` | diagnostics: environment, keys, CLIs |
-| `.gsh` | map of all commands |
+| `.gmem` | memory and context: `show`, `find`, `clear`, `reset`, `del`, `export`, `import`, `on`/`off`, `window`, `compact`, `notes`, `themes`, `kb`, `prompt`, `presets`, `ch` |
+| `.ggen` | extended commands: `img`, `music`, `3d`, `code`, `research`, `mcp`, `skills`, `skey`, `auto`, `tgp`, `theme`, `proxy`, `auth`, `doctor`, `stat`, `info`, `map` |
 
 ### Low-RAM servers
 
@@ -334,7 +326,7 @@ On a ~700 MB server prefer an API provider (key) over a CLI agent.
 - The Telegram bridge works only from your own commands. For the Custom provider (someone else's server) it is off
   by default.
 - **Server files** - only after a confirmation button, even with YOLO; the form shows what, where and the risk.
-- **The bridge's eval is off by default** (`.gcfg` → «eval в мосте»). When on - **in a
+- **The bridge's eval is off by default** (`.gcfg` → «eval в мосте»; a standalone Heroku Eval mode without the full bridge is also available in CLI settings). When on - **in a
   separate process**: it reads at once, and the first change in Telegram (send, edit, delete, press a button, open a
   link) asks with a button that shows the code; without Landlock in the kernel the button comes before the run, as
   before. The exception is YOLO (on by default for agy): up to 5 simple changes per run need no card (a plain message
@@ -416,7 +408,7 @@ risk.
 
 ### Troubleshooting
 
-1. `.gdoctor` - checks the environment, keys and CLIs.
+1. `.ggen doctor` - checks the environment, keys and CLIs.
 2. Provider and model - `.gcfg`; CLI login - `.gsubs`; network route - `.gcfg` → 🌐 Сеть.
 3. Module errors - Heroku's `.logs`.
 4. Report a bug - in this repository's Issues: Heroku and Python versions, OS, the command and the error text from

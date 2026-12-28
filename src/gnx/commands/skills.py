@@ -5,7 +5,7 @@ import io
 import time
 import json
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from typing import Any
@@ -96,15 +96,21 @@ class CommandsSkillsMixin:
             text = (
                 f"{self._ui_icon('skills', '🧩')} <b>Библиотека кастомных навыков ИИ</b>\n\n"
                 "<i>Пока пуста. Добавьте навык вручную или импортируйте из файла:</i>\n"
-                "• <code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
-                "• <code>.gskills import</code> <i>(ответом на .json / .md)</i>"
+                "• <code>.gcfg skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
+                "• <code>.gcfg skills import</code> <i>(ответом на .json / .md)</i>"
             )
             if notice:
                 text += f"\n\n{self._ui_icon('info', 'ℹ️')} {notice}"
-            btns = [[
-                {"text": "🔄 Обновить", "data": "gemini:gskills_page:1"},
-                {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
-            ], [{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}]]
+            btns = [
+                [
+                    {"text": "🔄 Обновить", "data": "gemini:gskills_page:1"},
+                    {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
+                ],
+                [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+                    {"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"},
+                ],
+            ]
             return self._apply_ui_theme_text(text, promote_leading=True), self._theme_buttons(btns)
 
         active_cnt = sum(1 for s in skills if s.get("enabled", True))
@@ -142,7 +148,7 @@ class CommandsSkillsMixin:
 
         if notice:
             lines.append(f"\nℹ️ {notice}")
-        lines.append("\n<i>Команды:</i> <code>.gskills add</code> · <code>.gskills edit</code> · <code>.gskills export [№|имя]</code> · <code>.gskills import</code>")
+        lines.append("\n<i>Команды:</i> <code>.gcfg skills add</code> · <code>.gcfg skills edit</code> · <code>.gcfg skills export [№|имя]</code> · <code>.gcfg skills import</code>")
 
         nav = []
         if page > 1:
@@ -159,8 +165,40 @@ class CommandsSkillsMixin:
             {"text": "🔄 Обновить", "data": f"gemini:gskills_page:{page}"},
             {"text": "✖️ Закрыть", "callback": self._gskills_close_cb},
         ])
-        btns.append([{"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"}])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        btns.append([
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
+            {"text": "🔌 Панель MCP", "data": "gemini:gmcp_home"},
+        ])
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Навык</th><th>Описание</th></tr>']
+            for offset, s in enumerate(chunk):
+                idx = start + offset + 1
+                st = "✓" if s.get("enabled", True) else "⏸"
+                name = utils.escape_html(s.get("name", f"skill_{idx}"))
+                desc = utils.escape_html(str(s.get("description", "") or "")[:60])
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td align="center">{st}</td>'
+                    f'<td><code>{name}</code></td>'
+                    f'<td><i>{desc or "-"}</i></td></tr>'
+                )
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{self._ui_icon('skills', '🧩')} Навыки ИИ</h3>", promote_leading=False),
+                f"<p>Активно <b>{active_cnt}/{total}</b> · стр. <code>{page}/{total_pages}</code></p>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды</summary>\n\n"
+                "<p><code>.gcfg skills add</code> · <code>.gcfg skills edit</code> · "
+                "<code>.gcfg skills export [№|имя]</code> · <code>.gcfg skills import</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gskills_detail_view(self, idx: int, page: int = 1, notice: str = "") -> tuple:
         skills = self._get_ai_skills()
@@ -251,7 +289,7 @@ class CommandsSkillsMixin:
                 buf,
                 caption=(
                     f"📤 <b>Экспорт навыка:</b> <code>{utils.escape_html(skill.get('name', ''))}</code>\n"
-                    f"<i>Импорт у другого пользователя:</i> <code>.gskills import</code> <i>реплаем на файл.</i>"
+                    f"<i>Импорт у другого пользователя:</i> <code>.ggen skills import</code> <i>реплаем на файл.</i>"
                 ),
             )
             with contextlib.suppress(Exception):
@@ -276,20 +314,18 @@ class CommandsSkillsMixin:
                 buf,
                 caption=(
                     f"📦 <b>Экспорт всех кастомных навыков ({len(skills)})</b>\n"
-                    f"<i>Без перезаписи настроек моста. Импорт:</i> <code>.gskills import</code> <i>реплаем.</i>"
+                    f"<i>Без перезаписи настроек моста. Импорт:</i> <code>.ggen skills import</code> <i>реплаем.</i>"
                 ),
             )
             with contextlib.suppress(Exception):
                 await call.answer("📦 Файл отправлен")
             return
 
-    @loader.command()
-    async def gskills(self, message: Message):
-        """[list/show/add/edit/toggle/del/clear/export/import] [args] - модульная библиотека навыков ИИ."""
-        await self._gskills_handler(message)
+    async def gskills(self, message: Message, raw_args: str = None):
+        await self._gskills_handler(message, raw_args=raw_args)
 
-    async def _gskills_handler(self, message: Message, forced_action: str = None):
-        args_raw = utils.get_args_raw(message).strip()
+    async def _gskills_handler(self, message: Message, forced_action: str = None, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if forced_action:
             action = forced_action
             rest = args_raw
@@ -327,7 +363,7 @@ class CommandsSkillsMixin:
 
         elif action in ("show", "view", "get"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка: <code>.gskills show &lt;номер/имя&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка: <code>.ggen skills show &lt;номер/имя&gt;</code>")
             skill = self._get_ai_skill(rest)
             if not skill:
                 return await self._ui_answer(message, f"🚫 Навык <code>{utils.escape_html(rest)}</code> не найден.")
@@ -343,7 +379,7 @@ class CommandsSkillsMixin:
 
         elif action in ("toggle", "on", "off"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя: <code>.gskills toggle 1</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя: <code>.ggen skills toggle 1</code>")
             toggled = self._toggle_ai_skill(rest)
             if not toggled:
                 return await self._ui_answer(message, f"🚫 Навык <code>{utils.escape_html(rest)}</code> не найден.")
@@ -358,10 +394,10 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Формат редактирования навыка:\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; desc &lt;новое описание&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; content &lt;новая инструкция&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; name &lt;новое_имя&gt;</code>\n"
-                    "• <code>.gskills edit &lt;№|имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>",
+                    "• <code>.ggen skills edit &lt;№|имя&gt; desc &lt;новое описание&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; content &lt;новая инструкция&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; name &lt;новое_имя&gt;</code>\n"
+                    "• <code>.ggen skills edit &lt;№|имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>",
                 )
             p = rest.split(maxsplit=1)
             ident = p[0]
@@ -391,7 +427,7 @@ class CommandsSkillsMixin:
 
         elif action in ("del", "delete", "rm", "remove"):
             if not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка для удаления: <code>.gskills del &lt;номер/имя&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите номер или имя навыка для удаления: <code>.ggen skills del &lt;номер/имя&gt;</code>")
             removed = self._delete_ai_skill(rest)
             if removed:
                 return await self._ui_answer(
@@ -406,7 +442,7 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ Формат добавления навыка:\n"
-                    "<code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>"
+                    "<code>.ggen skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>"
                 )
             if "|" in rest:
                 header_part, content_part = rest.split("|", 1)
@@ -452,7 +488,7 @@ class CommandsSkillsMixin:
                 caption = (
                     f"📤 <b>Экспорт кастомного навыка:</b> <code>{utils.escape_html(skill.get('name', ''))}</code>\n"
                     f"• <b>Описание:</b> {utils.escape_html(skill.get('description') or 'нет')}\n\n"
-                    f"<i>Для импорта отправьте</i> <code>.gskills import</code> <i>в ответ на этот файл.</i>"
+                    f"<i>Для импорта отправьте</i> <code>.ggen skills import</code> <i>в ответ на этот файл.</i>"
                 )
                 return await self.client.send_file(chat_id, file_buf, caption=caption, reply_to=message.id)
 
@@ -475,7 +511,7 @@ class CommandsSkillsMixin:
             caption = (
                 f"📦 <b>Экспорт кастомных навыков ({len(skills)})</b>\n"
                 + (f"• Включены настройки моста (<code>--bridge</code>)\n" if with_bridge else "• Чистый пакет навыков (без чужих настроек моста)\n")
-                + "\n<i>Для импорта отправьте</i> <code>.gskills import</code> <i>реплаем на этот файл.</i>"
+                + "\n<i>Для импорта отправьте</i> <code>.ggen skills import</code> <i>реплаем на этот файл.</i>"
             )
             return await self.client.send_file(chat_id, file_buf, caption=caption, reply_to=message.id)
 
@@ -502,8 +538,8 @@ class CommandsSkillsMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ <b>Как импортировать навыки:</b>\n"
-                    "1. Отправьте <code>.gskills import</code> в ответ на <code>.json</code> (1 навык или пакет) или <code>.md</code> файл.\n"
-                    "2. Или передайте JSON текстом: <code>.gskills import {...}</code>.\n"
+                    "1. Отправьте <code>.ggen skills import</code> в ответ на <code>.json</code> (1 навык или пакет) или <code>.md</code> файл.\n"
+                    "2. Или передайте JSON текстом: <code>.ggen skills import {...}</code>.\n"
                     "<i>Флаг</i> <code>--bridge</code> <i>добавляется только если нужно применить настройки моста из файла.</i>"
                 )
 
@@ -567,12 +603,12 @@ class CommandsSkillsMixin:
             return await self._ui_answer(
                 message,
                 "ℹ️ <b>Управление навыками ИИ:</b>\n"
-                "• <code>.gskills</code> - инлайн-панель навыков\n"
-                "• <code>.gskills show &lt;номер/имя&gt;</code> - просмотр и кнопки\n"
-                "• <code>.gskills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
-                "• <code>.gskills edit &lt;№|имя&gt; &lt;desc|content|name&gt; &lt;значение&gt;</code>\n"
-                "• <code>.gskills toggle &lt;№|имя&gt;</code> - вкл/выкл\n"
-                "• <code>.gskills export [№|имя|all]</code> - выгрузить 1 навык или все\n"
-                "• <code>.gskills import [--bridge]</code> - импорт (ответом на .json / .md)\n"
-                "• <code>.gskills del &lt;№|имя&gt;</code> / <code>.gskills clear</code>"
+                "• <code>.ggen skills</code> - инлайн-панель навыков\n"
+                "• <code>.ggen skills show &lt;номер/имя&gt;</code> - просмотр и кнопки\n"
+                "• <code>.ggen skills add &lt;имя&gt; &lt;описание&gt; | &lt;инструкция&gt;</code>\n"
+                "• <code>.ggen skills edit &lt;№|имя&gt; &lt;desc|content|name&gt; &lt;значение&gt;</code>\n"
+                "• <code>.ggen skills toggle &lt;№|имя&gt;</code> - вкл/выкл\n"
+                "• <code>.ggen skills export [№|имя|all]</code> - выгрузить 1 навык или все\n"
+                "• <code>.ggen skills import [--bridge]</code> - импорт (ответом на .json / .md)\n"
+                "• <code>.ggen skills del &lt;№|имя&gt;</code> / <code>.ggen skills clear</code>"
             )

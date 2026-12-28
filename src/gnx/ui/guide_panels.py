@@ -20,14 +20,14 @@ _GUIDE_PAGES = {
         "<code>.gask вопрос</code> - спросить без записи в память.",
         "<code>.gans ответ</code> - ответить, если модель сама задала вопрос и ждёт.",
         "<code>.gstop</code> - остановить то, что выполняется.",
-        "<code>.gsh</code> - карта всех команд.",
+        "<code>.gcfg map</code> - карта всех команд.",
     )),
     "model": ("🔑 Модель и ключ", (
         "Проще всего - бесплатный ключ Gemini: aistudio.google.com/apikey → Create API key.",
         "<code>.gcfg</code> - настройки: открой Gemini и вставь ключ кнопкой.",
         "Без ключа и подписки можно начать с бесплатного CLI-агента OpenCode - см. раздел «🖥 CLI-агенты».",
         "<code>.gsubs</code> - если есть подписка Antigravity, Claude или Codex.",
-        "<code>.gauth</code> - быстро сменить провайдера.",
+        "<code>.gcfg auth</code> - быстро сменить провайдера.",
         "CLI-агенты берут около 400 МБ памяти на запрос: на слабом сервере лучше ключ.",
     )),
     "cli": ("🖥 CLI-агенты", (
@@ -48,7 +48,7 @@ _GUIDE_PAGES = {
         f"<code>{_OC_TERMINAL_INSTALL}</code>",
         "",
         "После установки открой <code>.gcfg</code> → «CLI» → «OpenCode» → «Выбрать».",
-        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gdoctor</code>.",
+        "Попробуй <code>.g привет</code>. Проверить установку поможет <code>.gcfg doctor</code>.",
         "Подписки Antigravity (agy), Claude Code и Codex подключаются через <code>.gsubs</code>.",
         "На запрос нужно около 400 МБ RAM. На телефоне лучше начать с бесплатного API-ключа Gemini.",
     )),
@@ -70,21 +70,21 @@ _GUIDE_PAGES = {
         "<code>.gmem del</code> - убрать последний вопрос с ответом.",
         "<code>.gmem clear</code> - забыть разговор этого чата.",
         "<code>.gmem reset</code> - забыть всё во всех чатах.",
-        "<code>.gwindow on</code> - помнить только последние сообщения: дешевле и быстрее.",
-        "<code>.gnotes add текст</code> - постоянная заметка, которую модель всегда видит.",
-        "<code>.gprompt текст</code> - задать характер и правила ответов.",
+        "<code>.gmem window on</code> - помнить только последние сообщения: дешевле и быстрее.",
+        "<code>.gmem notes add текст</code> - постоянная заметка, которую модель всегда видит.",
+        "<code>.gmem prompt текст</code> - задать характер и правила ответов.",
     )),
     "tools": ("🧰 Что ещё умеет", (
-        "<code>.gimg описание</code> - нарисовать или изменить картинку.",
-        "<code>.gmusic описание</code> - музыка (ключ Gemini).",
-        "<code>.gresearch тема</code> - долгое подробное исследование (ключ Gemini).",
-        "<code>.gch 100 о чём спорили?</code> - разбор последних сообщений чата.",
+        "<code>.ggen img описание</code> - нарисовать или изменить картинку.",
+        "<code>.ggen music описание</code> - музыка (ключ Gemini).",
+        "<code>.ggen research тема</code> - долгое подробное исследование (ключ Gemini).",
+        "<code>.ggen ch 100 о чём спорили?</code> - разбор последних сообщений чата.",
         "<code>.gorch</code> - несколько моделей работают вместе.",
-        "<code>.gauto on</code> - автоответ: отвечает людям от твоего имени, включай осторожно.",
-        "<code>.gmcp</code> - свои инструменты.",
+        "<code>.gcfg auto on</code> - автоответ: отвечает людям от твоего имени, включай осторожно.",
+        "<code>.gcfg mcp</code> - свои инструменты.",
     )),
     "problems": ("🩺 Если не работает", (
-        "<code>.gdoctor</code> - проверит ключи, CLI-агентов и окружение.",
+        "<code>.gcfg doctor</code> - проверит ключи, CLI-агентов и окружение.",
         "Ошибка модели или пустой ответ - выбери другую модель в настройках.",
         "<code>.gstop all</code> - если запрос завис.",
         "<code>.gsubs</code> - если подписка не отвечает: проверь вход и лимиты.",
@@ -285,6 +285,8 @@ class GuideMixin:
         if step == "timezone":
             if value:
                 self.config["timezone"] = value
+                if hasattr(self, "_apply_timezone_env"):
+                    self._apply_timezone_env()
             return await self._setup_cb(call, "cli")
         await self._setup_cb(call, "done")
 
@@ -292,6 +294,8 @@ class GuideMixin:
         zone = str(query or "").strip()
         if zone in pytz.all_timezones_set:
             self.config["timezone"] = zone
+            if hasattr(self, "_apply_timezone_env"):
+                self._apply_timezone_env()
             return await self._setup_cb(call, "cli")
         await self._adv_show(call, self._setup_view(
             "timezone", f"⚠️ Такого пояса нет: <code>{utils.escape_html(zone[:60])}</code>. Пример: Europe/Minsk."))

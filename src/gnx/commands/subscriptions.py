@@ -153,7 +153,7 @@ class CommandsSubscriptionsMixin:
             out.append(f"{indent}<i>ост. квоты · обновлено {utils.escape_html(age)}</i>")
         return out + err_line
 
-    @loader.command(alias="гсабы", aliases=["гсабы", "gclilimits"])
+    @loader.command(alias="gclilimits", aliases=["gclilimits"])
     async def gsubs(self, message: Message, raw_args: str = None):
         """[agy|claude|codex] [sync|check [№]|auto [on|off]|use <№>|mode <failover|rr>|toggle <№>|add|del <№>|login|import|keys|purge] - подписки Antigravity / Claude Code / Codex."""
         args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()

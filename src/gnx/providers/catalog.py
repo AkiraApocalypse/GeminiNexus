@@ -13,9 +13,20 @@ import json
 import contextlib
 from heroku import utils
 from gnx import paths as gnx_paths, timezone_utils as gnx_tz
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS
 from gnx.opencode_run import OpenCodeRun
 from gnx.providers import orchestrator as gnx_orchestrator
-from ..base import WINDOWS_CLI_ENV, genai, logger
+from gnx.providers.http_clients import is_openai_reasoning_model
+from ..base import WINDOWS_CLI_ENV, _scrub_secrets, communicate_or_kill, genai, logger
+
+
+MODEL_THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.I)
+_THINKING_DEFAULT_ORDER = ("medium", "high", "low", "xhigh", "max")
+_GOOGLE_NO_THINKING_TOKENS = (
+    "imagen", "veo", "lyria", "-image", "-live", "gemini-2.0", "gemini-1.5", "embedding", "aqa",
+)
+_GOOGLE_THINKING_TOKENS = ("gemini-2.5", "gemini-3", "gemini-4", "thinking")
 
 
 class ProvidersCatalogMixin:
@@ -118,13 +129,28 @@ class ProvidersCatalogMixin:
                 raise RuntimeError("Не удалось определить версию OpenCode. Проверьте путь к CLI и команду opencode --version.")
         return known[key]
 
+    def _set_model_catalog_source(self, cache_key: str, is_live: bool) -> None:
+        sources = getattr(self, "_model_catalog_sources", None)
+        if not isinstance(sources, dict):
+            sources = self._model_catalog_sources = {}
+        sources[cache_key] = bool(is_live)
+
+    def _model_catalog_is_live(self, provider: str) -> bool:
+        provider = self._normalize_provider_name(provider)
+        cache_key = self._model_catalog_cache_key(provider)
+        sources = getattr(self, "_model_catalog_sources", None)
+        if isinstance(sources, dict) and cache_key in sources:
+            return bool(sources[cache_key])
+        return False
+
     def _opencode_run_args(self, major: int, *, model: str, effort: str, yolo: bool, files, workdir: str) -> list:
         args = ["run", "--format", "json"]
         effort = effort if effort in {"minimal", "low", "medium", "high", "max"} else ""
         if major >= 2:
             args.append("--standalone")
             if model:
-                args.extend(["-m", f"{model}#{effort}" if effort and "#" not in model else model])
+                base_m = model.split("#", 1)[0]
+                args.extend(["-m", f"{base_m}#{effort}" if effort else model])
         else:
             if model:
                 args.extend(["-m", model])
@@ -183,43 +209,62 @@ class ProvidersCatalogMixin:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=env,
+                **SUBPROCESS_GROUP_KWARGS,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            out, _ = await communicate_or_kill(proc, 20)
             data = json.loads(out.decode("utf-8", errors="replace") or "[]")
         except Exception as e:
             logger.debug("codex debug models failed: %s", e)
+            self._codex_model_efforts = {}
             return []
         items = data.get("models", []) if isinstance(data, dict) else data
         rows = []
+        efforts_map = {}
         for it in items if isinstance(items, list) else []:
             if not isinstance(it, dict) or not it.get("slug"):
                 continue
             if str(it.get("visibility") or "list") == "hide":
                 continue
-            rows.append((int(it.get("priority") or 999), str(it["slug"])))
+            slug = str(it["slug"])
+            rows.append((int(it.get("priority") or 999), slug))
+            raw_levels = it.get("supported_reasoning_levels")
+            if isinstance(raw_levels, list):
+                raw_efforts = {
+                    str(lvl.get("effort") if isinstance(lvl, dict) else lvl).strip().lower()
+                    for lvl in raw_levels
+                    if lvl
+                }
+                efforts_map[slug] = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in raw_efforts)
+        self._codex_model_efforts = efforts_map
         return [slug for _, slug in sorted(rows)]
 
     async def _fetch_provider_model_catalog(self, provider: str):
         provider = self._normalize_provider_name(provider)
+        cache_key = self._model_catalog_cache_key(provider)
         if provider == "opencode":
             live = await self._fetch_opencode_model_catalog()
             per = str(self.config.get("opencode_model") or "").strip()
             if live:
+                self._set_model_catalog_source(cache_key, True)
                 free = [m for m in live if m.startswith("opencode/")]
                 rest = [m for m in live if not m.startswith("opencode/")]
                 return list(dict.fromkeys(["default"] + ([per] if per else []) + free + rest))
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider == "codex":
             live = await self._fetch_codex_model_catalog()
             per = str(self.config.get("codex_model") or "").strip()
             if live:
+                self._set_model_catalog_source(cache_key, True)
                 return list(dict.fromkeys(["default"] + ([per] if per else []) + live))
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider == "google":
             models = set()
             try:
                 http_opts = self._google_http_options()
             except self.NetRouteError:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             for api_key in self._get_sorted_keys():
                 try:
@@ -234,10 +279,15 @@ class ProvidersCatalogMixin:
                             models.add(name.split("/")[-1])
                 except Exception:
                     continue
-            return sorted(models) if models else self._provider_curated_models(provider)
+            if models:
+                self._set_model_catalog_source(cache_key, True)
+                return sorted(models)
+            self._set_model_catalog_source(cache_key, False)
+            return self._provider_curated_models(provider)
         if provider == "openrouter":
             api_key = self._provider_api_key(provider)
             if not api_key:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             try:
                 async with self._aiohttp_session(self._net_proxy(self._net_route_for(provider))) as session:
@@ -250,14 +300,17 @@ class ProvidersCatalogMixin:
                             raise ValueError(f"HTTP {resp.status}")
                         data = await resp.json()
                 models = sorted({item.get("id") for item in data.get("data", []) if item.get("id")})
+                self._set_model_catalog_source(cache_key, bool(models))
                 return models or self._provider_curated_models(provider)
             except Exception:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
         if provider in {"openai", "deepseek", "huggingface", "qwen", "custom", "nvidia", "cohere", "groq", "xai", "perplexity"}:
             api_key = self._provider_api_key(provider)
             base_url = self._provider_base_url(provider)
             keyless_custom = provider == "custom" and bool(base_url)
             if not base_url or not (api_key or keyless_custom):
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             try:
                 async with self._aiohttp_session(self._net_proxy(self._net_route_for(provider))) as session:
@@ -271,8 +324,10 @@ class ProvidersCatalogMixin:
                         data = await resp.json()
                 raw_items = data.get("data", []) if isinstance(data, dict) else []
                 models = sorted({item.get("id") for item in raw_items if isinstance(item, dict) and item.get("id")})
+                self._set_model_catalog_source(cache_key, bool(models))
                 return models or self._provider_curated_models(provider)
             except Exception:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
         if provider == "anthropic":
             api_key = self._provider_api_key(provider)
@@ -293,9 +348,11 @@ class ProvidersCatalogMixin:
                             data = await resp.json()
                     models = sorted({item.get("id") for item in data.get("data", []) if item.get("id")})
                     if models:
+                        self._set_model_catalog_source(cache_key, True)
                         return models
                 except Exception:
                     pass
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
         if provider in {"agy", "antigravity"}:
             agy_bin = self.config.get("agy_path") or (gnx_paths.agy_bin_path() if gnx_paths else "agy")
@@ -303,6 +360,7 @@ class ProvidersCatalogMixin:
             try:
                 self._net_proxy_env(extra_env, await self._net_proxy_async("agy"), agy=True)
             except self.NetRouteError:
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             if getattr(self, "agy_pool", None) and self._agy_uses_api_keys():
                 for key in self._get_sorted_keys()[:3]:
@@ -315,9 +373,11 @@ class ProvidersCatalogMixin:
                             timeout=20,
                         )
                         if models:
+                            self._set_model_catalog_source(cache_key, True)
                             return models
                     except Exception as e:
                         logger.debug("Live agy models fetch (API key) failed: %s", e)
+                self._set_model_catalog_source(cache_key, False)
                 return self._provider_curated_models(provider)
             if getattr(self, "agy_pool", None):
                 try:
@@ -328,43 +388,320 @@ class ProvidersCatalogMixin:
                         timeout=20,
                     )
                     if models:
+                        self._set_model_catalog_source(cache_key, True)
                         return models
                 except Exception as e:
                     logger.debug("Live agy models fetch via pool failed: %s", e)
+            self._set_model_catalog_source(cache_key, False)
             return self._provider_curated_models(provider)
+        self._set_model_catalog_source(cache_key, False)
         return self._provider_curated_models(provider)
 
-    async def _show_provider_model_catalog(self, entity, provider: str):
+    @staticmethod
+    def _split_model_effort_variant(provider: str, model_name: str) -> tuple[str, str]:
+        prov = str(provider or "").strip().lower()
+        name = str(model_name or "").strip()
+        if prov in {"agy", "antigravity"} and name:
+            m = _AGY_EFFORT_SUFFIX_RE.search(name)
+            if m:
+                base = name[:m.start()]
+                if base:
+                    return base, m.group(1).lower()
+        return name, ""
+
+    def _group_provider_models(self, provider: str, models: list) -> list[dict]:
         provider = self._normalize_provider_name(provider)
+        grouped: list[dict] = []
+        index_by_base: dict[str, dict] = {}
+        for raw in models or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            base, eff = self._split_model_effort_variant(provider, name)
+            entry = index_by_base.get(base)
+            if entry is None:
+                entry = {"base": base, "variants": {}}
+                index_by_base[base] = entry
+                grouped.append(entry)
+            if eff:
+                entry["variants"][eff] = name
+        return grouped
+
+    @staticmethod
+    def _pick_closest_thinking_level(preferred: str, supported: tuple[str, ...]) -> str:
+        if not supported:
+            return ""
+        pref = str(preferred or "").strip().lower()
+        if pref in supported:
+            return pref
+        if pref in MODEL_THINKING_LEVELS:
+            target_idx = MODEL_THINKING_LEVELS.index(pref)
+            return min(
+                supported,
+                key=lambda cand: (
+                    abs(MODEL_THINKING_LEVELS.index(cand) - target_idx),
+                    -MODEL_THINKING_LEVELS.index(cand),
+                ),
+            )
+        for cand in _THINKING_DEFAULT_ORDER:
+            if cand in supported:
+                return cand
+        return supported[0]
+
+    def _provider_picker_current_model(self, provider: str) -> str:
+        provider = self._normalize_provider_name(provider)
+        if provider == "orchestrator":
+            cfg = self._get_orchestrator_config() if hasattr(self, "_get_orchestrator_config") else {}
+            return str((cfg or {}).get("mode") or "council").strip().lower()
+        if provider in {"agy", "antigravity"}:
+            if provider == self._normalize_provider_name():
+                return str(self._resolve_effective_model("agy", self.config.get("model_name"), [], "") or "").strip()
+            cand = str(
+                self.config.get("agy_model")
+                or self._saved_provider_model("agy")
+                or self._provider_default_model("agy")
+                or ""
+            ).strip()
+            eff = str(self.config.get("agy_reasoning_effort") or "").strip()
+            return str(self._sanitize_agy_model(cand, eff) or "").strip()
+        return str(self._gcfg_current_value("provider", provider, "model", {"type": "model"}) or "").strip()
+
+    def _model_thinking_meta(
+        self,
+        provider: str,
+        base_model: str,
+        variants: dict | None = None,
+        *,
+        effective_model: str = "",
+    ) -> dict:
+        provider = self._normalize_provider_name(provider)
+        base = str(base_model or "").strip()
+        low = base.lower()
+        var_map = dict(variants or {})
+        config_key = ""
+        storage = "config"
+        supported: tuple[str, ...] = ()
+
+        if provider in {"agy", "antigravity"}:
+            config_key = "agy_reasoning_effort"
+            if var_map:
+                supported = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in var_map)
+            elif any(tok in low for tok in ("claude", "orchestrator")) or low.endswith("-thinking"):
+                supported = ()
+            else:
+                supported = MODEL_THINKING_LEVELS
+        elif provider == "codex":
+            config_key = "codex_reasoning_effort"
+            codex_map = getattr(self, "_codex_model_efforts", None)
+            if isinstance(codex_map, dict) and base in codex_map:
+                supported = tuple(lvl for lvl in MODEL_THINKING_LEVELS if lvl in codex_map[base])
+            else:
+                supported = tuple(
+                    lvl for lvl in self.CLI_EFFORT_CHOICES.get("codex", ()) if lvl in MODEL_THINKING_LEVELS
+                )
+        elif provider == "claude_code":
+            config_key = "claude_code_reasoning_effort"
+            supported = ("low", "medium", "high") if "haiku" in low else MODEL_THINKING_LEVELS
+        elif provider == "opencode":
+            config_key = "opencode_reasoning_effort"
+            supported = ("low", "medium", "high", "max")
+        elif provider == "google":
+            config_key = "thinking_effort"
+            if any(tok in low for tok in _GOOGLE_NO_THINKING_TOKENS):
+                supported = ()
+            elif any(tok in low for tok in _GOOGLE_THINKING_TOKENS):
+                supported = ("low", "medium", "high")
+        elif provider == "openai":
+            storage = "peffort"
+            config_key = "__openai_effort__"
+            if is_openai_reasoning_model(base):
+                supported = ("low", "medium", "high")
+
+        if storage != "peffort" and config_key and config_key not in self.config:
+            config_key = ""
+            supported = ()
+
+        current = ""
+        if storage == "peffort":
+            current = self._openai_reasoning_effort()
+        elif config_key:
+            raw_cur = str(self.config.get(config_key) or "default").strip().lower()
+            if provider in {"agy", "antigravity"} and effective_model:
+                eff_base, eff_sfx = self._split_model_effort_variant(provider, effective_model)
+                if eff_base == base and eff_sfx in supported:
+                    current = eff_sfx
+            if not current:
+                current = raw_cur
+
+        return {
+            "config_key": config_key,
+            "storage": storage,
+            "supported": supported,
+            "current": current,
+            "variants": var_map,
+        }
+
+    def _apply_provider_model_and_thinking(
+        self,
+        provider: str,
+        base_model: str,
+        *,
+        variants: dict | None = None,
+        effort: str | None = None,
+    ) -> tuple[str, str]:
+        provider = self._normalize_provider_name(provider)
+        base = str(base_model or "").strip()
+        meta = self._model_thinking_meta(provider, base, variants)
+        cfg_key = meta["config_key"]
+        storage = meta["storage"]
+        supported = meta["supported"]
+        var_map = meta["variants"]
+
+        if effort is not None:
+            level = str(effort or "").strip().lower()
+            if not cfg_key or level not in supported:
+                raise ValueError(f"Уровень thinking «{level}» недоступен для этой модели.")
+            if storage == "peffort":
+                self._set_provider_effort(provider, level)
+            else:
+                self.config[cfg_key] = level
+            if provider in {"agy", "antigravity"} and var_map and level in var_map:
+                saved = var_map[level]
+                self._set_provider_model_direct("agy", saved)
+                return saved, level
+            return self._provider_picker_current_model(provider) or base, level
+
+        if provider in {"agy", "antigravity"} and var_map and supported:
+            pref = str(self.config.get("agy_reasoning_effort") or "").strip().lower()
+            if pref not in MODEL_THINKING_LEVELS:
+                _, pref = self._split_model_effort_variant(provider, self._provider_picker_current_model(provider))
+            chosen = self._pick_closest_thinking_level(pref, supported)
+            if cfg_key and chosen:
+                self.config[cfg_key] = chosen
+            saved = var_map.get(chosen) or base
+            self._set_provider_model_direct("agy", saved)
+            return saved, chosen
+
+        self._set_provider_model_direct(provider, base)
+        if not supported or not cfg_key:
+            return base, ""
+        cur_eff = self._openai_reasoning_effort() if storage == "peffort" else str(self.config.get(cfg_key) or "default").strip().lower()
+        if (cur_eff in MODEL_THINKING_LEVELS or cur_eff == "minimal") and cur_eff not in supported:
+            chosen = "low" if (cur_eff == "minimal" and "low" in supported) else self._pick_closest_thinking_level(cur_eff, supported)
+            if storage == "peffort":
+                self._set_provider_effort(provider, chosen)
+            else:
+                self.config[cfg_key] = chosen
+            return base, chosen
+        return base, cur_eff
+
+    async def _show_provider_model_catalog(self, entity, provider: str, query: str = ""):
+        provider = self._normalize_provider_name(provider)
+        clean_query = str(query or "").strip()[:60]
+
+        inline = getattr(self, "inline", None)
+        if inline is not None and hasattr(inline, "form") and hasattr(self, "_gcfg_models_view"):
+            cache_key = self._model_catalog_cache_key(provider)
+            cache_entry = (getattr(self, "_model_catalog_cache", None) or {}).get(cache_key)
+            hot_models = None
+            if cache_entry:
+                ts, cached_models = cache_entry
+                if time.time() - ts < 3600 and cached_models:
+                    hot_models = list(cached_models)
+            try:
+                if hot_models is not None:
+                    text, btns = self._gcfg_models_view(provider, hot_models, 0, standalone=True, filt=clean_query)
+                    form = await self._panel_form(text=text, message=entity, reply_markup=btns)
+                    if form:
+                        if hasattr(self, "_gcfg_model_filter_set"):
+                            self._gcfg_model_filter_set(provider, clean_query, form)
+                        return
+                else:
+                    kwargs = {"text": "⌛", "message": entity, "silent": True}
+                    reply_to = self._rich_reply_to(entity) if hasattr(self, "_rich_reply_to") else None
+                    if reply_to:
+                        kwargs["reply_to"] = reply_to
+                    form = await asyncio.wait_for(inline.form(**kwargs), timeout=8.5)
+                    if form:
+                        try:
+                            models = list(await self._get_provider_model_catalog(provider) or [])
+                            if not models:
+                                raise ValueError(self.strings["model_catalog_empty"])
+                        except Exception as exc:
+                            safe_err = _scrub_secrets(str(exc))[:200]
+                            err_text = self._apply_ui_theme_text(
+                                self.strings["model_catalog_error"].format(utils.escape_html(safe_err)),
+                                promote_leading=True,
+                            )
+                            edited_err = False
+                            with contextlib.suppress(Exception):
+                                edited_err = bool(await form.edit(err_text))
+                            if not edited_err:
+                                with contextlib.suppress(Exception):
+                                    await form.delete()
+                                await self._ui_answer(entity, err_text)
+                            return
+                        if hasattr(self, "_gcfg_model_filter_set"):
+                            self._gcfg_model_filter_set(provider, clean_query, form)
+                        text, btns = self._gcfg_models_view(provider, models, 0, standalone=True, filt=clean_query)
+                        ok = await self._panel_edit(form, text, reply_markup=btns)
+                        if not ok:
+                            fallback_ok = False
+                            with contextlib.suppress(Exception):
+                                fallback_ok = bool(await form.edit(str(text), reply_markup=self._theme_buttons(btns)))
+                            if not fallback_ok:
+                                with contextlib.suppress(Exception):
+                                    await form.delete()
+                            else:
+                                return
+                        else:
+                            return
+            except Exception as exc:
+                logger.debug("model catalog panel fallback to text: %s", _scrub_secrets(str(exc))[:200])
+
         models = await self._get_provider_model_catalog(provider)
         if not models:
             raise ValueError(self.strings["model_catalog_empty"])
+        grouped = self._group_provider_models(provider, models)
+        if clean_query:
+            q_low = clean_query.lower()
+            grouped = [
+                entry for entry in grouped
+                if q_low in entry["base"].lower() or any(q_low in v.lower() for v in entry["variants"].values())
+            ]
         profiles = self._provider_profile_models(provider)
         profile_index = {}
         for profile_name, profile_model in profiles.items():
-            profile_index.setdefault(profile_model, []).append(profile_name)
-        title = f"📋 <b>{utils.escape_html(self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider))} Models</b>"
+            p_base, _ = self._split_model_effort_variant(provider, profile_model)
+            profile_index.setdefault(p_base, []).append(profile_name)
+        title = f"{self._ui_icon('list', '📋')} <b>{utils.escape_html(self._cli_label(provider) if provider in self.CLI_PROVIDERS else self._provider_label(provider))} Models</b>"
         docs_url = self._provider_spec(provider).get("docs_url") or ""
         lines = [
             title,
             f"🧭 <b>Профиль:</b> <code>{utils.escape_html(str(self.config.get('model_profile') or 'manual'))}</code> · <b>Auto:</b> <code>{'on' if self.config.get('auto_model', False) else 'off'}</code>",
         ]
         if docs_url:
-            lines.append(f"📚 <a href=\"{utils.escape_html(docs_url)}\">Официальная документация моделей</a>")
+            lines.append(f"{self._ui_icon('docs', '📚')} <a href=\"{utils.escape_html(docs_url)}\">Официальная документация моделей</a>")
         lines.append("")
         active_model = str(self.config.get("model_name") or "")
         if provider != "orchestrator":
             with contextlib.suppress(Exception):
                 active_model = self._resolve_effective_model(provider, self.config.get("model_name"), [], "")
-        if active_model and active_model not in models and active_model != "default":
-            lines.append(f"✓ <code>{utils.escape_html(active_model)}</code> <i>текущая</i>")
-        for model in models:
-            marker = "•"
-            if model == active_model:
-                marker = "✓"
-            tags = ", ".join(profile_index.get(model, []))
+        active_base, _ = self._split_model_effort_variant(provider, active_model)
+        known_bases = {entry["base"] for entry in grouped}
+        if active_base and active_base not in known_bases and active_base != "default" and not clean_query:
+            lines.append(f"✓ <code>{utils.escape_html(active_base)}</code> <i>текущая</i>")
+        for entry in grouped:
+            base = entry["base"]
+            marker = "✓" if base == active_base else "•"
+            var_suffix = ""
+            if entry["variants"]:
+                lvls = [lvl for lvl in MODEL_THINKING_LEVELS if lvl in entry["variants"]]
+                if lvls:
+                    var_suffix = f" <i>({utils.escape_html('/'.join(lvls))})</i>"
+            tags = ", ".join(dict.fromkeys(profile_index.get(base, [])))
             suffix = f" <i>{utils.escape_html(tags)}</i>" if tags else ""
-            lines.append(f"{marker} <code>{utils.escape_html(model)}</code>{suffix}")
+            lines.append(f"{marker} <code>{utils.escape_html(base)}</code>{var_suffix}{suffix}")
         text = "\n".join(lines)
         if len(text) <= 3800:
             await self._ui_answer(entity, text)

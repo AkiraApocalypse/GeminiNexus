@@ -1,4 +1,4 @@
-"""Инструкция внутри .gmcp: как сделать свой тул, с проверенными примерами."""
+"""Инструкция внутри .ggen mcp: как сделать свой тул, с проверенными примерами."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ _EXAMPLES = (
      'note | macro | Сохраняет текст query в Избранное | [{"action": "telegram_send", "target": "me", "text": "{query}"}]'),
 )
 
-AI_PROMPT = """Напиши тул для команды gmcp import. Он должен: (опишите здесь)
+AI_PROMPT = """Напиши тул для команды ggen mcp import. Он должен: (опишите здесь)
 Ответь только одним блоком JSON с полями:
 name - латиницей;
 kind - http, python, telethon, shell или macro;
@@ -32,7 +32,7 @@ handler:
 
 
 def add_examples(prefix: str = ".") -> list:
-    return [f"{prefix}gmcp add {body}" for _, body in _EXAMPLES]
+    return [f"{prefix}ggen mcp add {body}" for _, body in _EXAMPLES]
 
 
 def import_example() -> dict:
@@ -77,15 +77,15 @@ def pages(prefix: str = ".") -> list:
         "• <code>shell</code> - команда на сервере",
         "• <code>macro</code> - цепочка действий моста",
         "\n<b>Одной командой</b>",
-        f"<code>{p}gmcp add имя | тип | что делает | адрес, код или команда</code>",
+        f"<code>{p}ggen mcp add имя | тип | что делает | адрес, код или команда</code>",
         "Бот покажет карточку тула, включится он после кнопки «Одобрить и включить». Аргумент у него один: query.",
         "Тулы с ключами и токенами добавляйте в Избранном: карточка показывает код прямо в чате.",
         "\n<b>Файлом или JSON</b>",
-        f"<code>{p}gmcp import</code> - тул приходит выключенным и ждёт вашего одобрения.",
+        f"<code>{p}ggen mcp import</code> - тул приходит выключенным и ждёт вашего одобрения.",
         "\n<b>Дальше</b>",
         "Модель видит тул как custom.имя и перед запуском спрашивает кнопкой (кроме YOLO).",
-        f"<code>{p}gmcp edit</code> · <code>{p}gmcp toggle</code> · <code>{p}gmcp del</code> · "
-        f"<code>{p}gmcp export</code>",
+        f"<code>{p}ggen mcp edit</code> · <code>{p}ggen mcp toggle</code> · <code>{p}ggen mcp del</code> · "
+        f"<code>{p}ggen mcp export</code>",
     ]
 
     commands = [title(2, "Готовые примеры"), "Нажмите на блок, чтобы скопировать, и отправьте в любой чат, "
@@ -96,9 +96,9 @@ def pages(prefix: str = ".") -> list:
     arguments = [
         title(3, "Импорт и свои аргументы"),
         "Проверить экран одобрения: отправьте это, тул придёт выключенным.",
-        block(f"{prefix}gmcp import " + json.dumps(import_example(), ensure_ascii=False)),
+        block(f"{prefix}ggen mcp import " + json.dumps(import_example(), ensure_ascii=False)),
         "\nСвои аргументы задаются в <code>inputSchema</code>. Сохраните в файл .json и ответьте на него "
-        f"<code>{p}gmcp import</code>, или вставьте JSON после команды.",
+        f"<code>{p}ggen mcp import</code>, или вставьте JSON после команды.",
         block(json.dumps(file_example(), ensure_ascii=False, indent=2)),
         "\n<b>В python и telethon:</b> аргументы в <code>args</code>, ответ в <code>result</code> или через "
         "<code>print</code>. В telethon ещё есть <code>client</code> и <code>chat_id</code>.",
@@ -109,7 +109,7 @@ def pages(prefix: str = ".") -> list:
         title(4, "Пусть напишет модель"),
         f"Скопируйте, допишите задачу и отправьте модели (<code>{p}g</code>):",
         block(AI_PROMPT),
-        f"\nJSON из ответа отправьте так: <code>{p}gmcp import</code> и вставка после пробела. Перед одобрением "
+        f"\nJSON из ответа отправьте так: <code>{p}ggen mcp import</code> и вставка после пробела. Перед одобрением "
         "прочитайте код: модель тоже ошибается, а тул может всё, что может бот.",
         "\nДлинный код, а также код с двойными подчёркиваниями, звёздочками или обратными кавычками "
         "присылайте файлом: в сообщении Telegram превращает их в оформление, и символы пропадают.",

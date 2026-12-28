@@ -357,10 +357,10 @@ class BridgeAnalysisMixin:
                     stats["oldest_date"] = date_value
                 with contextlib.suppress(Exception):
                     self._increment_codex_user_analysis_counter(
-                        stats["hour_counts"], date_value.strftime("%H")
+                        stats["hour_counts"], self._format_datetime_user_tz(date_value, "%H")
                     )
                     self._increment_codex_user_analysis_counter(
-                        stats["weekday_counts"], date_value.strftime("%a")
+                        stats["weekday_counts"], self._format_datetime_user_tz(date_value, "%a")
                     )
             if raw_text:
                 stats["text_messages"] += 1
@@ -582,7 +582,7 @@ class BridgeAnalysisMixin:
             f"• Top words: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('word_counts') or {}, limit=14))}</code>",
             f"• Top emojis: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('emoji_counts') or {}, limit=12))}</code>",
             f"• Top media details: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('media_details') or {}, limit=10))}</code>",
-            f"• Active hours UTC: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=8))}</code>",
+            f"• Active hours: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=8))}</code>",
             f"• Active weekdays: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('weekday_counts') or {}, limit=7))}</code>",
         ]
         self._append_codex_bridge_section(lines, "Style signals", style_lines)
@@ -687,10 +687,10 @@ class BridgeAnalysisMixin:
                     stats["oldest_date"] = date_value
                 with contextlib.suppress(Exception):
                     self._increment_codex_user_analysis_counter(
-                        stats["hour_counts"], date_value.strftime("%H")
+                        stats["hour_counts"], self._format_datetime_user_tz(date_value, "%H")
                     )
                     self._increment_codex_user_analysis_counter(
-                        stats["weekday_counts"], date_value.strftime("%a")
+                        stats["weekday_counts"], self._format_datetime_user_tz(date_value, "%a")
                     )
             if raw_text:
                 stats["text_messages"] += 1
@@ -969,7 +969,7 @@ class BridgeAnalysisMixin:
             f"• Top words: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('word_counts') or {}, limit=18))}</code>",
             f"• Top emojis: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('emoji_counts') or {}, limit=14))}</code>",
             f"• Top media details: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('media_details') or {}, limit=12))}</code>",
-            f"• Active hours UTC: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=10))}</code>",
+            f"• Active hours: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('hour_counts') or {}, limit=10))}</code>",
             f"• Active weekdays: <code>{utils.escape_html(self._format_codex_user_analysis_top_items(recent.get('weekday_counts') or {}, limit=7))}</code>",
         ]
         self._append_codex_bridge_section(

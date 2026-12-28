@@ -105,19 +105,58 @@ def strip_bridge_json_from_text(text: str) -> str:
     if not raw:
         return ""
     cleaned = raw
+    decoder = json.JSONDecoder()
+    kept_fences: list[tuple[int, int]] = []
     if "```" in cleaned:
-        cleaned = re.sub(
-            r"```(?:json)?\s*\{[\s\S]*?\}\s*```", "", cleaned, flags=re.IGNORECASE
-        )
+        out_parts: list[str] = []
+        out_len = 0
+        pos = 0
+        while True:
+            open_idx = cleaned.find("```", pos)
+            if open_idx == -1:
+                out_parts.append(cleaned[pos:])
+                break
+            close_idx = cleaned.find("```", open_idx + 3)
+            if close_idx == -1:
+                out_parts.append(cleaned[pos:])
+                break
+            inner = cleaned[open_idx + 3 : close_idx]
+            body = inner
+            if body[:4].lower() == "json" and (len(body) == 4 or body[4] in " \t\r\n{"):
+                body = body[4:]
+            body = body.strip()
+            drop = False
+            if body.startswith("{"):
+                try:
+                    obj, end = decoder.raw_decode(body)
+                except (ValueError, TypeError):
+                    obj, end = None, 0
+                if (
+                    isinstance(obj, dict)
+                    and (obj.get("action") or obj.get("telegram_action"))
+                    and not body[end:].strip()
+                ):
+                    drop = True
+            prefix = cleaned[pos:open_idx]
+            out_parts.append(prefix)
+            out_len += len(prefix)
+            if not drop:
+                fence = cleaned[open_idx : close_idx + 3]
+                out_parts.append(fence)
+                kept_fences.append((out_len, out_len + len(fence)))
+                out_len += len(fence)
+            pos = close_idx + 3
+        cleaned = "".join(out_parts)
     for match in reversed(list(re.finditer(r"\{", cleaned))):
-        with contextlib.suppress(Exception):
-            obj, consumed = json.JSONDecoder().raw_decode(cleaned[match.start() :])
+        start = match.start()
+        if any(fs <= start < fe for fs, fe in kept_fences):
+            continue
+        with contextlib.suppress(ValueError, TypeError):
+            obj, end = decoder.raw_decode(cleaned, start)
             if isinstance(obj, dict) and (
                 obj.get("action") or obj.get("telegram_action")
             ):
-                cleaned = (
-                    cleaned[: match.start()] + cleaned[match.start() + consumed :]
-                )
+                cleaned = cleaned[:start] + cleaned[end:]
                 break
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
@@ -140,39 +179,39 @@ def sanitize_raw_action_leak(text: str) -> str:
     except Exception:
         pass
 
-    pattern = r'(\{[\s\r\n]*"action"[\s\r\n]*:[\s\r\n]*"[^"]+"[\s\S]*?\})'
-    match = re.search(pattern, text)
-    if match:
+    decoder = json.JSONDecoder()
+    send_tags = ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")
+    parts: list[str] = []
+    pos = 0
+    replaced = False
+    while True:
+        match = re.search(r'\{\s*"action"\s*:', text[pos:])
+        if not match:
+            break
+        start = pos + match.start()
         try:
-            data = json.loads(match.group(1))
-            if isinstance(data, dict):
-                act = str(data.get("action") or "").lower()
-                if any(k in act for k in ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")):
-                    extracted = data.get("text") or data.get("message")
-                    if extracted and isinstance(extracted, str):
-                        before = text[: match.start()].strip()
-                        after = text[match.end() :].strip()
-                        parts = [p for p in (before, extracted.strip(), after) if p]
-                        return "\n\n".join(parts)
-        except Exception:
-            pass
-
-    act_match = re.search(r'"action"\s*:\s*"([^"]+)"', text)
-    if act_match:
-        act = act_match.group(1).lower()
-        if any(k in act for k in ("chat.interact", "message.send", "telegram_send", "telegram_chat", "interact", "send")):
-            m = re.search(r'"(?:text|message)"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"[a-zA-Z_]+"\s*:|\}\s*(?:```)?\s*$)', text)
-            if m:
-                extracted = m.group(1)
-                extracted = extracted.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
-                start_json = text.find("{")
-                end_json = text.rfind("}")
-                before = text[:start_json].strip() if start_json > 0 else ""
-                after = text[end_json + 1 :].strip() if end_json != -1 and end_json + 1 < len(text) else ""
-                after = re.sub(r"^\s*```\s*", "", after).strip()
-                before = re.sub(r"\s*```(?:json)?\s*$", "", before).strip()
-                parts = [p for p in (before, extracted.strip(), after) if p]
-                return "\n\n".join(parts)
+            data, end = decoder.raw_decode(text, start)
+        except (ValueError, TypeError):
+            pos = pos + match.end()
+            continue
+        if isinstance(data, dict):
+            act = str(data.get("action") or "").lower()
+            if any(k in act for k in send_tags):
+                extracted = data.get("text") or data.get("message")
+                if extracted and isinstance(extracted, str):
+                    before = text[pos:start].strip()
+                    if before:
+                        parts.append(before)
+                    parts.append(extracted.strip())
+                    pos = end
+                    replaced = True
+                    continue
+        pos = end
+    if replaced:
+        tail = text[pos:].strip()
+        if tail:
+            parts.append(tail)
+        return "\n\n".join(parts)
 
     return text
 

@@ -7,8 +7,9 @@ import contextlib
 import hashlib
 import json
 import re
+import time
 
-from .base import _scrub_secrets
+from .base import _THINKING_SINK, _scrub_secrets
 
 _PRINT_ONLY = re.compile(r"""(?:echo|printf)[ \t]+(?:[\w.-]+|'[\w. -]+'|"[\w. -]+")""", re.I)
 _REPEAT_LIMIT = 5
@@ -20,10 +21,11 @@ def _short(value):
 
 class OpenCodeRun:
 
-    def __init__(self, owner, model, trace_sink=None):
+    def __init__(self, owner, model, trace_sink=None, on_chunk=None):
         self.owner = owner
         self.model = model
         self.trace = trace_sink if trace_sink is not None else []
+        self.on_chunk = on_chunk
         self.items = {}
         self.number = 0
         self.last = None
@@ -31,7 +33,39 @@ class OpenCodeRun:
         self.current = []
         self.answer = ""
         self.tokens_in = self.tokens_out = 0
+        self.tokens_cached = self.tokens_think = 0
+        self.first_cache_read = None
+        self.latest_ctx = 0
+        self.thinking_steps = []
+        self.thinking_seq = 0
+        raw_prior = (
+            list(on_chunk.state.get("thinking_steps") or [])
+            if isinstance(getattr(on_chunk, "state", None), dict)
+            else []
+        )
+        if not raw_prior:
+            cur_sink = _THINKING_SINK.get()
+            if isinstance(cur_sink, list):
+                raw_prior = list(cur_sink)
+        self.prior_thinking = [dict(s) for s in raw_prior if isinstance(s, dict)]
+        self._thinking_dirty = False
+        self._text_dirty = False
+        self._started_at = time.monotonic()
         self.error = ""
+
+    def _sync_thinking_state(self):
+        merged = []
+        for item in (*self.prior_thinking, *self.thinking_steps):
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry["step"] = len(merged) + 1
+            merged.append(entry)
+        if isinstance(getattr(self.on_chunk, "state", None), dict):
+            self.on_chunk.state["thinking_steps"] = merged
+        t_sink = _THINKING_SINK.get()
+        if isinstance(t_sink, list):
+            t_sink[:] = list(merged)
 
     def _finish_step(self):
         text = "".join(self.current).strip()
@@ -93,19 +127,61 @@ class OpenCodeRun:
         part = part if isinstance(part, dict) else {}
         if kind == "tool_use":
             return self._tool(part)
+        if kind == "reasoning":
+            rtxt = str(part.get("text") or "").strip()
+            if rtxt and len(self.thinking_steps) < 32:
+                used_th = sum(len(str(x.get("text") or "")) for x in self.thinking_steps)
+                room_th = max(0, 60000 - used_th)
+                if room_th > 1:
+                    cleaned_r = _scrub_secrets(rtxt)
+                    if len(cleaned_r) > room_th:
+                        cleaned_r = cleaned_r[:room_th - 1].rstrip() + "…"
+                    self.thinking_seq += 1
+                    self.thinking_steps.append({"step": self.thinking_seq, "title": "анализ", "text": cleaned_r})
+                    self._sync_thinking_state()
+                    self._thinking_dirty = True
+            return False
         if kind == "text":
             text = str(part.get("text") or "")
             if text.strip():
                 self.last, self.repeats = None, 0
             self.current.append(text)
+            if text and "".join(self.current).strip():
+                self._text_dirty = True
         elif kind in ("step_start", "step_finish"):
             self._finish_step()
             if kind == "step_finish":
                 tok = part.get("tokens")
                 if isinstance(tok, dict):
                     with contextlib.suppress(ValueError, TypeError, OverflowError):
-                        self.tokens_in += int(tok.get("input") or 0)
-                        self.tokens_out += int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+                        step_in = int(tok.get("input") or 0)
+                        cache_obj = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                        c_read = int(cache_obj.get("read") or 0)
+                        c_write = int(cache_obj.get("write") or 0)
+                        if self.first_cache_read is None and (step_in or c_read or c_write):
+                            self.first_cache_read = c_read
+                        self.tokens_cached = c_read
+                        self.tokens_in += step_in + c_read + c_write
+                        self.latest_ctx = step_in + c_read + c_write
+                        step_out = int(tok.get("output") or 0)
+                        step_reas = int(tok.get("reasoning") or 0)
+                        self.tokens_out += step_out + step_reas
+                        self.tokens_think += step_reas
+                        if isinstance(getattr(self.on_chunk, "state", None), dict):
+                            prior_ctx = min(self.tokens_in, int(self.first_cache_read or 0))
+                            meta = {
+                                "input_tokens": self.tokens_in,
+                                "output_tokens": self.tokens_out,
+                                "cached_tokens": self.tokens_cached,
+                                "context_tokens": self.tokens_in,
+                                "prior_context_tokens": prior_ctx,
+                                "fresh_input_tokens": max(0, self.tokens_in - prior_ctx),
+                                "reasoning_tokens": self.tokens_think,
+                                "total_tokens": self.tokens_in + self.tokens_out,
+                            }
+                            self.on_chunk.state["input_tokens"] = self.tokens_in
+                            self.on_chunk.state["output_tokens"] = self.tokens_out
+                            self.on_chunk.state["usage_meta"] = meta
         elif kind == "error":
             err = event.get("error") or part.get("error") or event
             if isinstance(err, dict):
@@ -117,8 +193,15 @@ class OpenCodeRun:
     def result(self, stderr, rc):
         self._finish_step()
         if self.tokens_in or self.tokens_out:
+            prior_ctx = min(self.tokens_in, int(self.first_cache_read or 0))
             self.owner._remember_provider_usage("opencode", self.model, {
-                "input_tokens": self.tokens_in, "output_tokens": self.tokens_out,
+                "input_tokens": self.tokens_in,
+                "output_tokens": self.tokens_out,
+                "cached_tokens": self.tokens_cached,
+                "context_tokens": self.tokens_in,
+                "prior_context_tokens": prior_ctx,
+                "fresh_input_tokens": max(0, self.tokens_in - prior_ctx),
+                "reasoning_tokens": self.tokens_think,
                 "total_tokens": self.tokens_in + self.tokens_out,
             })
         if self.answer and not self.error and rc == 0:
@@ -162,7 +245,20 @@ class OpenCodeRun:
                     self.trace.append({"cycle": "OpenCode", "action": "Крупное событие пропущено",
                                        "status": "skipped", "preview": ""})
                     continue
-                if not self.feed(line):
+                fed = self.feed(line)
+                if self._thinking_dirty:
+                    self._thinking_dirty = False
+                    st = getattr(self.on_chunk, "state", None)
+                    _runner = st.get("_runner") if isinstance(st, dict) else None
+                    if callable(_runner):
+                        with contextlib.suppress(Exception):
+                            await _runner()
+                if self._text_dirty:
+                    self._text_dirty = False
+                    if callable(self.on_chunk):
+                        with contextlib.suppress(Exception):
+                            await self.on_chunk("".join(self.current), time.monotonic() - self._started_at)
+                if not fed:
                     continue
                 if on_step and self.owner.config.get("show_agent_log", True):
                     with contextlib.suppress(Exception):

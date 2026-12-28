@@ -10,7 +10,7 @@ import json
 import contextlib
 import nexus_mcp_tools
 from datetime import datetime
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from typing import Optional
@@ -66,7 +66,7 @@ class CommandsMcpMixin:
         self.custom_mcp.mark_reviewed(tool["name"], tool["code_sha256"])
 
     async def _gmcp_confirm_card(self, message, tool: dict, notice: str) -> None:
-        command = utils.escape_html(f"{self._safe_cmd_prefix()}gmcp approve {tool['name']}")
+        command = utils.escape_html(f"{self._safe_cmd_prefix()}ggen mcp approve {tool['name']}")
         text, btns = self._gmcp_custom_detail_view(
             tool, page=1, notice=f"{notice} Прочитайте код и нажмите «Одобрить и включить» (или <code>{command}</code>).")
         form = await self._panel_form(text=text, message=message, reply_markup=btns)
@@ -130,8 +130,8 @@ class CommandsMcpMixin:
         if notice:
             lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
         lines.append(
-            "\n<i>Команды:</i> <code>.gmcp add</code> · <code>.gmcp edit</code> · <code>.gmcp approve</code> · "
-            "<code>.gmcp export [имя]</code> · <code>.gmcp import</code>"
+            "\n<i>Команды:</i> <code>.gcfg mcp add</code> · <code>.gcfg mcp edit</code> · <code>.gcfg mcp approve</code> · "
+            "<code>.gcfg mcp export [имя]</code> · <code>.gcfg mcp import</code>"
         )
         custom_label = f"🧩 Модульные ({len(custom_tools)})" + (f" ⚠️{pending_cnt}" if pending_cnt else "")
         btns = [
@@ -148,11 +148,49 @@ class CommandsMcpMixin:
                 {"text": "⚡ Настроить MCP", "data": "gemini:gmcp_setup"},
             ],
             [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:tools"},
                 {"text": "🔄 Обновить", "data": "gemini:gmcp_refresh"},
                 {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
             ],
         ]
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            builtin_val = f"<code>{builtin_allowed}</code>" + (
+                f" <i>(скрыто {disabled_builtins})</i>" if disabled_builtins else ""
+            )
+            custom_val = f"<code>{active_custom_cnt}/{len(custom_tools)}</code>" + (
+                f" · ⚠️ <b>ждут: {pending_cnt}</b>" if pending_cnt else ""
+            )
+            tbl_rows = [
+                '<tr><th>Компонент</th><th>Статус</th></tr>',
+                f"<tr><td>IPC Сокет</td><td>{'✓ активен' if is_sock else '✕ выкл'}</td></tr>",
+                f"<tr><td>Скрипт / Конфиг</td><td>{'✓ OK' if is_script else '✕ нет'} · {'✓ OK' if is_cfg else '✕ нет'}</td></tr>",
+                f"<tr><td>Режим моста</td><td><code>{mode}</code></td></tr>",
+                f"<tr><td>Встроенные тулы</td><td>{builtin_val}</td></tr>",
+                f"<tr><td>Модульные тулы</td><td>{custom_val}</td></tr>",
+                f"<tr><td>Навыки ИИ</td><td><code>{active_skills}/{len(skills)}</code></td></tr>",
+            ]
+            if agy_total:
+                tbl_rows.append(f"<tr><td>Профили agy</td><td><code>{agy_linked}/{agy_total}</code></td></tr>")
+            rich_blocks = [
+                f"<h3>{self._ui_icon('plug', '🔌')} Telegram MCP Bridge</h3>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_blocks.append(f"<blockquote>{notice}</blockquote>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Команды MCP</summary>\n\n"
+                "<p><code>.gcfg mcp add</code> · <code>.gcfg mcp edit</code> · "
+                "<code>.gcfg mcp approve</code> · <code>.gcfg mcp export [имя]</code> · "
+                "<code>.gcfg mcp import</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gmcp_help_view(self, page: int = 1) -> tuple:
         pages = tool_help.pages(self._safe_cmd_prefix())
@@ -180,8 +218,8 @@ class CommandsMcpMixin:
             lines = [
                 f"{self._ui_icon('tools', '🧩')} <b>Модульные MCP-тулы</b>\n",
                 "<i>Пока нет пользовательских тулов.</i> Кнопка «❓ Как сделать тул» - готовые примеры.",
-                "• Создать: <code>.gmcp add имя | http|python|telethon|shell|macro | описание | код/URL</code>",
-                "• Импортировать: <code>.gmcp import</code> <i>(реплаем на .json; чужие тулы требуют ручного одобрения)</i>",
+                "• Создать: <code>.gcfg mcp add имя | http|python|telethon|shell|macro | описание | код/URL</code>",
+                "• Импортировать: <code>.gcfg mcp import</code> <i>(реплаем на .json; чужие тулы требуют ручного одобрения)</i>",
             ]
             if notice:
                 lines.append(f"\n{self._ui_icon('info', 'ℹ️')} {notice}")
@@ -237,7 +275,38 @@ class CommandsMcpMixin:
             {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
             {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th>Тул</th><th align="center">Тип</th><th>Статус</th></tr>']
+            for offset, t in enumerate(chunk):
+                idx = start + offset + 1
+                if not t.get("verified"):
+                    st_txt = f"{self._ui_icon('warn', '⚠️')} ждёт проверки"
+                elif t.get("enabled"):
+                    st_txt = "✓ вкл"
+                else:
+                    st_txt = "✕ выкл"
+                badge = utils.escape_html(nexus_mcp_tools.risk_badge(t.get("kind", "")))
+                desc = utils.escape_html(_one_line(t.get("description"), 60))
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td><code>{utils.escape_html(t["name"])}</code>'
+                    + (f"<br><i>{desc}</i>" if desc else "")
+                    + f'</td><td align="center">{badge}</td>'
+                    f'<td>{st_txt}</td></tr>'
+                )
+            rich_sections = [
+                self._apply_ui_theme_text(
+                    f"<h3>{self._ui_icon('tools', '🧩')} Модульные MCP-тулы ({page}/{total_pages})</h3>",
+                    promote_leading=False,
+                ),
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gmcp_custom_detail_view(self, tool: dict, page: int = 1, notice: str = "") -> tuple:
         mgr = getattr(self, "custom_mcp", None)
@@ -339,7 +408,32 @@ class CommandsMcpMixin:
             {"text": "◀️ Назад", "data": "gemini:gmcp_home"},
             {"text": "✖️ Закрыть", "callback": self._gmcp_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Ст.</th><th>Тул</th><th>Описание</th></tr>']
+            for offset, canonical in enumerate(chunk):
+                idx = start + offset + 1
+                mark = "✓" if canonical not in disabled else "✕"
+                desc = utils.escape_html(str((BRIDGE_ACTION_METADATA.get(canonical) or {}).get("description", ""))[:55])
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{idx}</code></td>'
+                    f'<td align="center">{mark}</td>'
+                    f'<td><code>{utils.escape_html(canonical)}</code></td>'
+                    f'<td><i>{desc or "-"}</i></td></tr>'
+                )
+            rich_blocks = [
+                f"<h3>{self._ui_icon('toolbox', '🧰')} Встроенные MCP-тулы ({page}/{total_pages})</h3>",
+                f"<p><i>Скрыто: {len(disabled)}. Нажмите номер ниже, чтобы переключить тул:</i></p>",
+                f'<table bordered striped compact>{"".join(tbl_rows)}</table>',
+            ]
+            if notice:
+                rich_blocks.append(f"<blockquote>{notice}</blockquote>")
+            rich_sections = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections.append(btns)
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gmcp_close_cb(self, call: InlineCall):
         await self._delete_inline_call_message(call, self._apply_ui_theme_text("🔌 <b>Панель MCP закрыта.</b>", promote_leading=True), refs_attr="_gmcp_form_refs")
@@ -483,7 +577,7 @@ class CommandsMcpMixin:
                 caption=self._apply_ui_theme_text(
                     f"📤 <b>Экспорт модульного MCP-тула:</b> <code>{utils.escape_html(tool['name'])}</code>\n"
                     f"• Тип: {nexus_mcp_tools.risk_badge(tool.get('kind'))}\n"
-                    f"<i>У получателя тул импортируется через</i> <code>.gmcp import</code> <i>в выключенном виде до ручного подтверждения.</i>",
+                    f"<i>У получателя тул импортируется через</i> <code>.ggen mcp import</code> <i>в выключенном виде до ручного подтверждения.</i>",
                     promote_leading=True,
                 ),
             )
@@ -501,7 +595,7 @@ class CommandsMcpMixin:
                 chat_id,
                 buf,
                 caption=self._apply_ui_theme_text(
-                    f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
+                    f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.ggen mcp import</code>",
                     promote_leading=True,
                 ),
             )
@@ -559,10 +653,8 @@ class CommandsMcpMixin:
         cat = self._sync_mcp_tools_json_files()
         return f"Сервер и каталог ({cat.get('total_tools', 0)} тулов) обновлены."
 
-    @loader.command()
-    async def gmcp(self, message: Message):
-        """[help/setup/add/edit/approve/toggle/del/export/import/file/cfg] - управление MCP-сервером и модульными тулами."""
-        args_raw = (utils.get_args_raw(message) or "").strip()
+    async def gmcp(self, message: Message, raw_args: str = None):
+        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
         if not args_raw or args_raw.lower() in {"status", "panel"}:
             text, btns = self._gmcp_home_view()
             form = await self._panel_form(text=text, message=message, reply_markup=btns)
@@ -618,7 +710,7 @@ class CommandsMcpMixin:
                     chat_id,
                     file_buf,
                     caption=self._apply_ui_theme_text(
-                        f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.gmcp import</code>",
+                        f"📦 <b>Экспорт модульных MCP-тулов ({len(bundle['custom_tools'])})</b>\n<i>Импорт:</i> <code>.ggen mcp import</code>",
                         promote_leading=True,
                     ),
                     reply_to=message.id,
@@ -647,9 +739,9 @@ class CommandsMcpMixin:
                 return await self._ui_answer(
                     message,
                     "ℹ️ <b>Создать модульный MCP-тул:</b>\n"
-                    "<code>.gmcp add &lt;имя&gt; | &lt;http|python|telethon|shell|macro&gt; | &lt;описание&gt; | &lt;URL/код/команда&gt;</code>\n\n"
-                    "Пример (HTTP): <code>.gmcp add weather_api | http | Погода по городу | https://wttr.in/{query}?format=3</code>\n"
-                    "Пример (Python): <code>.gmcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>\n\n"
+                    "<code>.gcfg mcp add &lt;имя&gt; | &lt;http|python|telethon|shell|macro&gt; | &lt;описание&gt; | &lt;URL/код/команда&gt;</code>\n\n"
+                    "Пример (HTTP): <code>.gcfg mcp add weather_api | http | Погода по городу | https://wttr.in/{query}?format=3</code>\n"
+                    "Пример (Python): <code>.gcfg mcp add words | python | Сколько слов в тексте | print(len(query.split()))</code>\n\n"
                     "Тул сохранится выключенным и включится после кнопки «Одобрить и включить»."
                 )
             segs = [s.strip() for s in rest.split("|", 3)]
@@ -686,7 +778,7 @@ class CommandsMcpMixin:
             if not mgr or not rest:
                 return await self._ui_answer(
                     message,
-                    "ℹ️ Формат: <code>.gmcp edit &lt;имя|№&gt; &lt;desc|code|url|method|command|effect|schema&gt; &lt;значение&gt;</code>"
+                    "ℹ️ Формат: <code>.ggen mcp edit &lt;имя|№&gt; &lt;desc|code|url|method|command|effect|schema&gt; &lt;значение&gt;</code>"
                 )
             eparts = rest.split(maxsplit=2)
             if len(eparts) < 3:
@@ -733,7 +825,7 @@ class CommandsMcpMixin:
 
         elif sub in ("approve", "confirm", "verify"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер тула: <code>.gmcp approve &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер тула: <code>.ggen mcp approve &lt;имя|№&gt;</code>")
             tool = mgr.get_tool(rest)
             if not tool:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -748,7 +840,7 @@ class CommandsMcpMixin:
                     message,
                     f"📄 <b>Сначала посмотрите код:</b> файл с <code>{name}</code> отправлен в Избранное.\n"
                     f"<blockquote expandable>{report}</blockquote>\n"
-                    f"Если всё в порядке, повторите <code>.gmcp approve {name}</code>.",
+                    f"Если всё в порядке, повторите <code>.ggen mcp approve {name}</code>.",
                 )
             approved = mgr.approve_tool(tool["name"], enable=True)
             self._sync_mcp_tools_json_files()
@@ -760,7 +852,7 @@ class CommandsMcpMixin:
 
         elif sub in ("toggle", "on", "off"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.gmcp toggle &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.ggen mcp toggle &lt;имя|№&gt;</code>")
             updated, st = mgr.toggle_tool(rest)
             if not updated:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -780,7 +872,7 @@ class CommandsMcpMixin:
 
         elif sub in ("del", "delete", "rm"):
             if not mgr or not rest:
-                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.gmcp del &lt;имя|№&gt;</code>")
+                return await self._ui_answer(message, "ℹ️ Укажите имя или номер: <code>.ggen mcp del &lt;имя|№&gt;</code>")
             removed = mgr.delete_tool(rest)
             if not removed:
                 return await self._ui_answer(message, f"🚫 Тул <code>{utils.escape_html(rest)}</code> не найден.")
@@ -808,7 +900,7 @@ class CommandsMcpMixin:
             if not raw_json:
                 return await self._ui_answer(
                     message,
-                    "ℹ️ <b>Ответьте на .json файл модульного тула командой:</b> <code>.gmcp import</code>"
+                    "ℹ️ <b>Ответьте на .json файл модульного тула командой:</b> <code>.ggen mcp import</code>"
                 )
             try:
                 cat = json.loads(raw_json)
@@ -862,7 +954,7 @@ class CommandsMcpMixin:
                     "ℹ️ Это каталог встроенных действий. Мост встроен в модуль, поэтому каталог не импортируется: "
                     "принимаются только ваши тулы.",
                 )
-            return await self._ui_answer(message, "🚫 В этом JSON нет тула. Примеры: <code>.gmcp help</code>")
+            return await self._ui_answer(message, "🚫 В этом JSON нет тула. Примеры: <code>.ggen mcp help</code>")
 
         elif sub in ("file", "get", "send"):
             if not await asyncio.to_thread(os.path.exists, server_path):

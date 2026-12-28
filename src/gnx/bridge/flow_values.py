@@ -6,6 +6,75 @@ import contextlib
 import json
 import re
 
+try:
+    import re._parser as _sre_parse
+except ImportError:
+    import sre_parse as _sre_parse
+
+_FLOW_REGEX_MAX_PAT = 256
+_FLOW_REGEX_MAX_TEXT = 16384
+_FLOW_REGEX_MAX_FINITE_REPEAT = 100
+_FLOW_REGEX_MAX_UNBOUNDED_REPEATS = 4
+_REPEAT_OPS = frozenset(
+    op for op in (
+        getattr(_sre_parse, "MAX_REPEAT", None),
+        getattr(_sre_parse, "MIN_REPEAT", None),
+        getattr(_sre_parse, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_BACKREF_OPS = frozenset(
+    op for op in (
+        getattr(_sre_parse, "GROUPREF", None),
+        getattr(_sre_parse, "GROUPREF_EXISTS", None),
+        getattr(_sre_parse, "GROUPREF_IGNORE", None),
+    )
+    if op is not None
+)
+
+
+def _is_safe_flow_regex(pattern: str) -> bool:
+    if not pattern or len(pattern) > _FLOW_REGEX_MAX_PAT:
+        return False
+    try:
+        parsed = _sre_parse.parse(pattern, flags=re.IGNORECASE | re.DOTALL)
+    except (re.error, TypeError, ValueError, OverflowError):
+        return False
+    unbounded = 0
+
+    def _walk(nodes, in_repeat: bool) -> bool:
+        nonlocal unbounded
+        for op, av in nodes:
+            if op in _BACKREF_OPS:
+                return False
+            if op in _REPEAT_OPS:
+                if in_repeat:
+                    return False
+                _lo, hi, sub = av
+                if hi == _sre_parse.MAXREPEAT:
+                    unbounded += 1
+                    if unbounded > _FLOW_REGEX_MAX_UNBOUNDED_REPEATS:
+                        return False
+                elif hi > _FLOW_REGEX_MAX_FINITE_REPEAT:
+                    return False
+                if not _walk(sub, True):
+                    return False
+            elif op == _sre_parse.SUBPATTERN:
+                if not _walk(av[3], in_repeat):
+                    return False
+            elif op == _sre_parse.BRANCH:
+                if in_repeat:
+                    return False
+                for branch in av[1]:
+                    if not _walk(branch, in_repeat):
+                        return False
+            elif op in (_sre_parse.ASSERT, _sre_parse.ASSERT_NOT):
+                if not _walk(av[1], in_repeat):
+                    return False
+        return True
+
+    return _walk(parsed, False)
+
 
 def split_path(path: str) -> list[str]:
     raw = str(path or "").strip()
@@ -98,11 +167,15 @@ class FlowValues:
             return needle not in str(left).lower()
         if "regex" in cond or "matches" in cond:
             pattern = str(self.render(cond.get("regex", cond.get("matches"))))
-            with contextlib.suppress(Exception):
+            raw_left = str(left)
+            if len(raw_left) > _FLOW_REGEX_MAX_TEXT or not _is_safe_flow_regex(pattern):
+                return False
+            try:
                 return bool(
-                    re.search(pattern, str(left), flags=re.IGNORECASE | re.DOTALL)
+                    re.search(pattern, raw_left, flags=re.IGNORECASE | re.DOTALL)
                 )
-            return False
+            except (re.error, TypeError, ValueError, OverflowError):
+                return False
         for op_name, operator in (
             ("gt", lambda a, b: a > b),
             ("gte", lambda a, b: a >= b),

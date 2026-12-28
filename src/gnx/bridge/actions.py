@@ -710,6 +710,10 @@ class BridgeActionsMixin:
                 "protected_content": bool(getattr(message, "noforwards", False) or getattr(peer, "noforwards", False)),
                 "link": link,
             })
+            if hasattr(self, "_extract_message_buttons"):
+                btns = self._extract_message_buttons(message)
+                if btns:
+                    records[-1]["buttons"] = btns
             if views:
                 records[-1]["rich_attachments"] = [describe(view.file) for view in views[:self._RICH_MEDIA_MAX]]
         return records

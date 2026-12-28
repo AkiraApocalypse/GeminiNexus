@@ -5,6 +5,34 @@ from ..base import DB_PROVIDER_MODELS_KEY, MODEL_PROFILE_CHOICES
 
 
 class ProvidersModelSettingsMixin:
+    _PROVIDER_EFFORTS_DB_KEY = "gemini_provider_efforts"
+    _ALLOWED_OPENAI_EFFORTS = frozenset({"default", "none", "minimal", "low", "medium", "high"})
+
+    def _provider_effort_overrides(self) -> dict:
+        data = self.db.get(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, {}) if getattr(self, "db", None) else {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _openai_reasoning_effort(self) -> str:
+        val = str(self._provider_effort_overrides().get("openai") or "").strip().lower()
+        if val in self._ALLOWED_OPENAI_EFFORTS:
+            return val
+        legacy = str(self.config.get("reasoning_effort") or "").strip().lower()
+        return legacy if legacy in self._ALLOWED_OPENAI_EFFORTS else "default"
+
+    def _set_provider_effort(self, provider: str, value: str | None) -> str:
+        provider = self._normalize_provider_name(provider)
+        data = self._provider_effort_overrides()
+        if value is None or str(value).strip().lower() in {"", "default", "reset", "auto"}:
+            data.pop(provider, None)
+            self.db.set(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, data)
+            return "default"
+        eff = str(value).strip().lower()
+        if eff not in self._ALLOWED_OPENAI_EFFORTS:
+            raise ValueError("effort")
+        data[provider] = eff
+        self.db.set(self.strings["name"], self._PROVIDER_EFFORTS_DB_KEY, data)
+        return eff
+
     def _provider_default_model(self, provider: str = None) -> str:
         norm = self._normalize_provider_name(provider)
         if norm in self.CLI_MODEL_KEYS and norm not in {"agy", "antigravity"}:

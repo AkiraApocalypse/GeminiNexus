@@ -68,7 +68,7 @@ class CommandsMemoryMixin:
                 self._write_agy_history_file(sess_id, hist)
             scope_label = "глобальной памяти" if use_global else ("памяти gauto" if gauto_mode else "памяти чата")
             note = (
-                f"\n⚠️ Они уже были в темах ({marked}) - эти темы помечены. Откройте <code>.gthemes</code> "
+                f"\n⚠️ Они уже были в темах ({marked}) - эти темы помечены. Откройте <code>.gmem themes</code> "
                 "и нажмите «⚡ Индексировать»."
                 if marked
                 else ""

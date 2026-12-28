@@ -23,7 +23,7 @@
 # dev source only: needs gnx/ beside it, so `.ml` must not hand it out (build_single.py drops these two lines)
 # scope: no_ml
 # requires: google-genai google-api-core pytz markdown-it-py aiohttp-socks certifi Pillow beautifulsoup4
-__version__ = (1, 2, 0)
+__version__ = (1, 3, 0)
 
 # meta banner: https://files.catbox.moe/kv80i7.mp4
 # meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)
@@ -171,6 +171,7 @@ try:
     from gnx.ui import text as gnx_part_ui_text
     from gnx.bridge import tg_tools as gnx_tg_tools
     from gnx.ui import gcfg_panels as gnx_gcfg_panels
+    from gnx.ui import model_picker as gnx_model_picker
     from gnx.ui import gsubs_panels as gnx_gsubs_panels
     from gnx.ui import gorch_panels as gnx_gorch_panels
     from gnx.ui import advanced_panels as gnx_advanced_panels
@@ -273,6 +274,7 @@ logger.addHandler(_gemini_topic_handler)
 class GeminiNexus(
     gnx_tg_tools.TelegramToolsMixin,
     gnx_gcfg_panels.GcfgPanelsMixin,
+    gnx_model_picker.ModelPickerMixin,
     gnx_gsubs_panels.GsubsPanelsMixin,
     gnx_gorch_panels.GorchPanelsMixin,
     gnx_advanced_panels.AdvancedSettingsMixin,
@@ -391,8 +393,8 @@ class GeminiNexus(
         "cfg_show_thought_summaries_doc": "Показывать безопасные thought summaries Gemini, если API их вернул.",
         "cfg_show_grounding_sources_doc": "Добавлять источники из Grounding/URL Context в ответ.",
         "cfg_deep_research_agent_doc": "Deep Research агент: быстрый или max preview.",
-        "cfg_deep_research_timeout_doc": "Таймаут .gresearch в секундах.",
-        "cfg_deep_research_poll_doc": "Интервал polling для .gresearch в секундах.",
+        "cfg_deep_research_timeout_doc": "Таймаут .ggen research в секундах.",
+        "cfg_deep_research_poll_doc": "Интервал polling для .ggen research в секундах.",
         "cfg_global_memory_doc": "Включить ОБЩУЮ память для всех чатов.",
         "cfg_inline_pagination_doc": "Использовать инлайн-кнопки для длинных ответов.",
         "cfg_auto_model_doc": "Автоматически подбирать лучшую модель под провайдера, медиа и тип задачи.",
@@ -439,12 +441,12 @@ class GeminiNexus(
         "auto_mode_off": "🎭 <b>Режим авто-ответа выключен в этом чате.</b>",
         "auto_mode_chats_title": "🎭 <b>Чаты с активным авто-ответом ({}):</b>",
         "no_auto_mode_chats": "ℹ️ Нет чатов с включенным режимом авто-ответа.",
-        "auto_mode_usage": "ℹ️ <b>Использование:</b> <code>.gauto on/off или[id/username] [on/off]</code>",
+        "auto_mode_usage": "ℹ️ <b>Использование:</b> <code>.ggen auto on/off или[id/username] [on/off]</code>",
         "gauto_chat_not_found": "🚫 <b>Не удалось найти чат:</b> <code>{}</code>",
         "gauto_state_updated": "🎭 <b>Режим авто-ответа для чата {} {}</b>",
         "gauto_enabled": "включен",
         "gauto_disabled": "выключен",
-        "gch_usage": "ℹ️ <b>Использование:</b>\n<code>.gch <кол-во> <вопрос></code>\n<code>.gch <id чата> <кол-во> <вопрос></code>",
+        "gch_usage": "ℹ️ <b>Использование:</b>\n<code>.ggen ch <кол-во> <вопрос></code>\n<code>.ggen ch <id чата> <кол-во> <вопрос></code>",
         "gch_processing": '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Анализирую {} сообщений...</b>',
         "gch_result_caption": "Анализ последних {} сообщений",
         "gch_result_caption_from_chat": "Анализ последних {} сообщений из чата <b>{}</b>",
@@ -464,7 +466,7 @@ class GeminiNexus(
             "<code>.gcfg tools sources on/off</code> - источники"
         ),
         "gresearch_usage": (
-            "ℹ️ <b>Deep Research:</b> <code>.gresearch [--max] [--plan] [--viz] запрос</code>\n"
+            "ℹ️ <b>Deep Research:</b> <code>.ggen research [--max] [--plan] [--viz] запрос</code>\n"
             "• <code>--max</code> - Deep Research Max\n"
             "• <code>--plan</code> - сначала вернуть план исследования\n"
             "• <code>--viz</code> - разрешить графики/визуализации"
@@ -475,7 +477,7 @@ class GeminiNexus(
         "gme_chat_not_found": "🚫 <b>Не удалось найти чат для экспорта:</b> <code>{}</code>",
         "gme_sent_to_saved": "💾 История экспортирована в избранное.",
         "new_sdk_missing": "⚠️ <b>Для работы поиска (Grounding) нужна библиотека google-genai.</b>\nВыполните: <code>pip install google-genai</code>",
-        "gprompt_usage": "ℹ️ <b>Использование:</b>\n<code>.gprompt <текст/пресет></code> - установить.\n<code>.gprompt -c</code> - очистить.\n<code>.gpresets</code> - база пресетов.",
+        "gprompt_usage": "ℹ️ <b>Использование:</b>\n<code>.gmem prompt <текст/пресет></code> - установить.\n<code>.gmem prompt -c</code> - очистить.\n<code>.gmem presets</code> - база пресетов.",
         "gprompt_updated": "✅ <b>Системный промпт обновлен!</b>\nДлина: {} симв.",
         "gprompt_cleared": "🗑 <b>Системный промпт очищен.</b>",
         "gprompt_current": "📝 <b>Текущий системный промпт:</b>",
@@ -484,10 +486,10 @@ class GeminiNexus(
         "gprompt_not_text": "❗️ Это не похоже на текстовый файл.(txt)",
         "gpresets_usage": (
             "ℹ️ <b>Управление пресетами:</b>\n"
-            "• <code>.gpresets save [Имя] текст</code> - сохранить (имя в скобках, если с пробелами).\n"
-            "• <code>.gpresets load 1</code> или <code>имя</code> - загрузить по номеру/имени.\n"
-            "• <code>.gpresets del 1</code> или <code>имя</code> - удалить.\n"
-            "• <code>.gpresets list</code> - список."
+            "• <code>.gmem presets save [Имя] текст</code> - сохранить (имя в скобках, если с пробелами).\n"
+            "• <code>.gmem presets load 1</code> или <code>имя</code> - загрузить по номеру/имени.\n"
+            "• <code>.gmem presets del 1</code> или <code>имя</code> - удалить.\n"
+            "• <code>.gmem presets list</code> - список."
         ),
         "gpreset_loaded": "✅ <b>Установлен пресет:</b> [<code>{}</code>]\nДлина: {} симв.",
         "gpreset_saved": "💾 <b>Пресет сохранен!</b>\n🏷 <b>Имя:</b> {}\n№ <b>Индекс:</b> {}",
@@ -509,7 +511,7 @@ class GeminiNexus(
         "cfg_qwen_cli_yolo_doc": "YOLO-режим Qwen CLI (пропускать подтверждения).",
         "cfg_qwen_cli_system_prompt_doc": "Системный промпт для Qwen CLI.",
         "gimg_process": '<tg-emoji emoji-id="5330529399064266580">✨</tg-emoji> <b>Генерация...</b>\n🧠 <i>Модель: {model}</i>',
-        "gimg_no_args": "🎨 <b>Введите описание.</b>\nПример: <code>.gimg кот в космосе</code>",
+        "gimg_no_args": "🎨 <b>Введите описание.</b>\nПример: <code>.ggen img кот в космосе</code>",
         "gimg_success": "🖼 <b>Готово!</b>\n🔮 <b>Промпт:</b> <code>{prompt}</code>",
         "gimg_error": "❗️ <b>Ошибка:</b>\n<code>{error}</code>",
         "no_api_key_Openrouter": '❗️ <b>API ключ для OpenRouter не настроен.</b>\nПолучить ключ можно <a href="https://openrouter.ai/settings/keys">здесь</a>.\n<b>Добавьте ключ в конфиге модуля:</b> <code>.cfg gemini Openrouter_api_key</code>',
@@ -581,7 +583,7 @@ class GeminiNexus(
         "cfg_auto_model_doc": "プロバイダー、メディア、タスク内容に合わせてモデルを自動選択する。",
         "cfg_model_profile_doc": "モデル選択プロファイル: auto/balanced/fast/reasoning/coding/vision/manual。",
         "cfg_image_model_doc": "画像生成用モデル (例: gemini-3.1-flash-image)。",
-        "cfg_report_as_file_doc": "キーのレポート(.gskey)をテキストではなくファイルとして送信する。",
+        "cfg_report_as_file_doc": "キーのレポート(.ggen skey)をテキストではなくファイルとして送信する。",
         "no_api_key": (
             '❗️ <b>APIキーが設定されていません。</b>\n'
             '<a href="https://aistudio.google.com/app/apikey">こちら</a>から取得できます。\n'
@@ -625,12 +627,12 @@ class GeminiNexus(
         "auto_mode_off": "🎭 <b>このチャットの自動応答モードを無効にしました。</b>",
         "auto_mode_chats_title": "🎭 <b>自動応答が有効なチャット一覧 ({}):</b>",
         "no_auto_mode_chats": "ℹ️ 自動応答が有効なチャットはありません。",
-        "auto_mode_usage": "ℹ️ <b>使い方:</b> <code>.gauto on/off</code> または <code>.gauto [ID/ユーザー名] [on/off]</code>",
+        "auto_mode_usage": "ℹ️ <b>使い方:</b> <code>.gcfg auto on/off</code> または <code>.gcfg auto [ID/ユーザー名] [on/off]</code>",
         "gauto_chat_not_found": "🚫 <b>チャットが見つかりません:</b> <code>{}</code>",
         "gauto_state_updated": "🎭 <b>チャット {} の自動応答を {} しました。</b>",
         "gauto_enabled": "有効化",
         "gauto_disabled": "無効化",
-        "gch_usage": "ℹ️ <b>使い方:</b>\n<code>.gch <件数> <質問></code>\n<code>.gch <チャットID> <件数> <質問></code>",
+        "gch_usage": "ℹ️ <b>使い方:</b>\n<code>.ggen ch <件数> <質問></code>\n<code>.ggen ch <チャットID> <件数> <質問></code>",
         "gch_processing": '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>直近 {} 件のメッセージを分析中...</b>',
         "gch_result_caption": "直近 {} 件の分析結果",
         "gch_result_caption_from_chat": "チャット <b>{}</b> の直近 {} 件の分析結果",
@@ -641,7 +643,7 @@ class GeminiNexus(
         "gme_chat_not_found": "🚫 <b>エクスポート対象のチャットが見つかりません:</b> <code>{}</code>",
         "gme_sent_to_saved": "💾 履歴を「保存用メッセージ」にエクスポートしました。",
         "new_sdk_missing": "⚠️ <b>検索 (Grounding) 機能には google-genai ライブラリが必要です。</b>\nインストールしてください: <code>pip install google-genai</code>",
-        "gprompt_usage": "ℹ️ <b>使い方:</b>\n<code>.gprompt <テキスト/プリセット></code> - プロンプトを設定。\n<code>.gprompt -c</code> - 消去。\n<code>.gpresets</code> - プリセット一覧。",
+        "gprompt_usage": "ℹ️ <b>使い方:</b>\n<code>.gmem prompt <テキスト/プリセット></code> - プロンプトを設定。\n<code>.gmem prompt -c</code> - 消去。\n<code>.gmem presets</code> - プリセット一覧。",
         "gprompt_updated": "✅ <b>システムプロンプトを更新しました！</b>\n長さ: {} 文字",
         "gprompt_cleared": "🗑 <b>システムプロンプトを消去しました。</b>",
         "gprompt_current": "📝 <b>現在のシステムプロンプト:</b>",
@@ -650,10 +652,10 @@ class GeminiNexus(
         "gprompt_not_text": "❗️ テキストファイル(.txt)ではないようです。",
         "gpresets_usage": (
             "ℹ️ <b>プリセット管理:</b>\n"
-            "• <code>.gpresets save [名前] テキスト</code> - 保存 (名前にスペースを含む場合は[ ]で囲む)。\n"
-            "• <code>.gpresets load 1</code> または <code>名前</code> - 番号か名前で読込。\n"
-            "• <code>.gpresets del 1</code> または <code>名前</code> - 削除。\n"
-            "• <code>.gpresets list</code> - 一覧表示。"
+            "• <code>.gmem presets save [名前] テキスト</code> - 保存 (名前にスペースを含む場合は[ ]で囲む)。\n"
+            "• <code>.gmem presets load 1</code> または <code>名前</code> - 番号か名前で読込。\n"
+            "• <code>.gmem presets del 1</code> または <code>名前</code> - 削除。\n"
+            "• <code>.gmem presets list</code> - 一覧表示。"
         ),
         "gpreset_loaded": "✅ <b>プリセットを適用しました:</b> [<code>{}</code>]\n長さ: {} 文字",
         "gpreset_saved": "💾 <b>プリセットを保存しました！</b>\n🏷 <b>名前:</b> {}\n№ <b>番号:</b> {}",
@@ -668,7 +670,7 @@ class GeminiNexus(
         "gres_no_global": "ℹ️ <b>グローバルメモリ (Global Memory) は既に空です。</b>",
         "gclear_usage": "ℹ️ <b>使い方:</b> <code>.gmem clear [global/auto]</code>",
         "gimg_process": '<tg-emoji emoji-id="5330529399064266580">✨</tg-emoji> <b>生成中...</b>\n🧠 <i>モデル: {model}</i>',
-        "gimg_no_args": "🎨 <b>プロンプト（指示）を入力してください。</b>\n例: <code>.gimg 宇宙にいる猫</code>",
+        "gimg_no_args": "🎨 <b>プロンプト（指示）を入力してください。</b>\n例: <code>.ggen img 宇宙にいる猫</code>",
         "gimg_success": "🖼 <b>完了！</b>\n🔮 <b>プロンプト:</b> <code>{prompt}</code>",
         "gimg_error": "❗️ <b>エラー:</b>\n<code>{error}</code>",
         "no_api_key_Openrouter": '❗️ <b>OpenRouterのAPIキーが設定されていません。</b>\nキーは<a href="https://openrouter.ai/settings/keys">こちら</a>で取得できます。\n<b>設定コマンド:</b> <code>.cfg gemini Openrouter_api_key</code>',
@@ -1248,7 +1250,7 @@ class GeminiNexus(
     CLI_EFFORT_CHOICES = {
         "agy": ("default", "low", "medium", "high", "xhigh", "max"),
         "claude_code": ("default", "low", "medium", "high", "xhigh", "max"),
-        "codex": ("default", "minimal", "low", "medium", "high", "xhigh"),
+        "codex": ("default", "minimal", "low", "medium", "high", "xhigh", "max"),
         "opencode": ("default", "minimal", "low", "medium", "high", "max"),
     }
 
@@ -1488,7 +1490,7 @@ class GeminiNexus(
                 loader.ConfigValue(
                     "gauto_daily_limit",
                     100,
-                    "Сколько раз в сутки .gauto может обратиться к модели в одном чате (0 = без лимита). "
+                    "Сколько раз в сутки .ggen auto может обратиться к модели в одном чате (0 = без лимита). "
                     "Защищает API-ключи от расхода в активных чатах.",
                     validator=loader.validators.Integer(minimum=0, maximum=100000),
                 ),
@@ -1573,7 +1575,7 @@ class GeminiNexus(
                     "только вызовы обычных действий моста с их проверками и кнопками. Linux/WSL.",
                     validator=loader.validators.Boolean(),
                 ),
-                loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full.", validator=loader.validators.Choice(["lookup", "send", "manage", "full"])),
+                loader.ConfigValue("bridge_mode", "lookup", "Что доступно мосту: lookup / send / manage / full / eval (только Heroku eval без моста).", validator=loader.validators.Choice(["lookup", "send", "manage", "full", "eval"])),
                 loader.ConfigValue("bridge_confirm_threshold", "medium", "С какого уровня спрашивать подтверждение: low / medium / high / never (yolo).", validator=loader.validators.Choice(["low", "medium", "high", "never", "off", "yolo"])),
                 loader.ConfigValue("api_bridge", True, "Мост для API-провайдеров (Gemini API, OpenAI, …): Telegram-инструменты в запросе. Выключи для слабых моделей или ради экономии токенов. У CLI-агентов и Custom свои настройки.", validator=loader.validators.Boolean()),
                 loader.ConfigValue("api_yolo", False, "YOLO для API-провайдеров (Gemini API, OpenAI, …): действия в Telegram без кнопки подтверждения. У CLI-агентов свой YOLO (cli_yolo).", validator=loader.validators.Boolean()),
@@ -1612,7 +1614,7 @@ class GeminiNexus(
                 loader.ConfigValue(
                     "keycheck_proxy",
                     "",
-                    "Прокси только для проверки ключей (.gskey): http://host:port, socks5://host:port или tg://socks?... MTProto tg://proxy для HTTP API не подходит.",
+                    "Прокси только для проверки ключей (.ggen skey): http://host:port, socks5://host:port или tg://socks?... MTProto tg://proxy для HTTP API не подходит.",
                     validator=loader.validators.Hidden(),
                 ),
                 loader.ConfigValue("check_keys_timeout", 20, "Таймаут одной проверки ключа (сек).", validator=loader.validators.Integer(minimum=3, maximum=120)),
@@ -1731,18 +1733,24 @@ class GeminiNexus(
     _LEGACY_DB_OWNER = "Gemini"
 
     def config_complete(self, *args, **kwargs):
-        with contextlib.suppress(Exception):
-            super().config_complete(*args, **kwargs)
-        with contextlib.suppress(Exception):
-            self._migrate_legacy_options()
-        with contextlib.suppress(Exception):
-            self._migrate_removed_gemini_cli()
-        with contextlib.suppress(Exception):
-            self._migrate_retired_image_model()
-        with contextlib.suppress(Exception):
-            self._normalize_stored_newlines()
-        with contextlib.suppress(Exception):
-            self._drop_redundant_config_save_markers()
+        super_complete = getattr(super(), "config_complete", None)
+        steps = [
+            ("_migrate_legacy_options", self._migrate_legacy_options),
+            ("_migrate_removed_gemini_cli", self._migrate_removed_gemini_cli),
+            ("_migrate_retired_image_model", self._migrate_retired_image_model),
+            ("_normalize_stored_newlines", self._normalize_stored_newlines),
+            ("_drop_redundant_config_save_markers", self._drop_redundant_config_save_markers),
+        ]
+        if callable(super_complete):
+            try:
+                super_complete(*args, **kwargs)
+            except Exception as exc:
+                logger.warning("Gemini: config_complete step super.config_complete failed (%s)", type(exc).__name__)
+        for name, fn in steps:
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning("Gemini: config_complete step %s failed (%s)", name, type(exc).__name__)
 
     def _normalize_stored_newlines(self) -> list:
         fixed = []
@@ -1927,32 +1935,26 @@ class GeminiNexus(
         except Exception as exc:
             logger.debug("Gemini: legacy DB cleanup skipped: %s", exc)
 
-    async def client_ready(self, client, db):
-        self.client = client
-        self.db = db
-        self._register_secret_source()
-        self.me = await client.get_me()
-        self._request_sessions: dict = {}
-        self._chat_running: set = set()
-        with contextlib.suppress(Exception):
-            self._import_legacy_gemini_db()
-        if hasattr(self, "__source__") and self.__source__:
-            banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
-            if "# meta banner:" not in self.__source__:
-                self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
-            else:
-                self.__source__ = re.sub(
-                    r"# ?meta banner: ?.+",
-                    f"# meta banner: {banner_url}",
-                    self.__source__,
-                )
+    def _patch_module_meta(self) -> None:
+        if not (hasattr(self, "__source__") and self.__source__):
+            return
+        banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
+        if "# meta banner:" not in self.__source__:
+            self.__source__ = f"# meta banner: {banner_url}\n" + self.__source__
+        else:
             self.__source__ = re.sub(
-                r"# ?meta developer: ?.+",
-                "# meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)",
+                r"# ?meta banner: ?.+",
+                f"# meta banner: {banner_url}",
                 self.__source__,
             )
-            self.heroku_meta_banner = banner_url
-        self._apply_timezone_env()
+        self.__source__ = re.sub(
+            r"# ?meta developer: ?.+",
+            "# meta developer: SenkoSan (@SenkoGuardianModules) & AkiraApocalypse (@StarProject_01)",
+            self.__source__,
+        )
+        self.heroku_meta_banner = banner_url
+
+    def _init_storage_and_memory(self) -> None:
         self.automod_chats: set = set(self.db.get(self.strings["name"], DB_GEMINI_AUTOMOD_CHATS_KEY, []))
         self.automod_rules: dict = self.db.get(self.strings["name"], DB_GEMINI_AUTOMOD_RULES_KEY, {})
         if not GOOGLE_AVAILABLE:
@@ -2000,6 +2002,8 @@ class GeminiNexus(
             self.themes_engine = nexus_themes_engine.NexusThemesEngine()
         else:
             self.themes_engine = None
+
+    def _init_cli_pools_and_mcp(self) -> None:
         if nexus_agy_pool:
             self.agy_pool = nexus_agy_pool.NexusAgyPool()
             self.agy_pool.sandbox_wrap = self._agy_sandbox_wrap_sync
@@ -2045,6 +2049,8 @@ class GeminiNexus(
                 self._sync_mcp_tools_json_files()
         else:
             self.custom_mcp = None
+
+    def _init_provider_models_and_stats(self) -> None:
         self.pager_cache = self._load_pager_cache_from_db()
         self.gimg_sessions = {}
         with _reported("removing the history copy left in the userbot database"):
@@ -2094,6 +2100,8 @@ class GeminiNexus(
             self.db.set(self.strings["name"], DB_KEY_MAP_KEY, self.key_model_map)
         if not self.api_keys:
             logger.warning("Gemini: API ключ(и) не настроен(ы)!")
+
+    async def _init_log_topic_and_background_tasks(self) -> None:
         global _gemini_log_client, _gemini_log_channel, _gemini_log_topic_id
         try:
             asset_channel = self._db.get("heroku.forums", "channel_id", 0)
@@ -2147,6 +2155,22 @@ class GeminiNexus(
             self._claude_token_task = asyncio.create_task(self._claude_token_loop())
         with contextlib.suppress(Exception):
             self._agy_cleanup_task = asyncio.create_task(self._agy_cleanup_loop())
+
+    async def client_ready(self, client, db):
+        self.client = client
+        self.db = db
+        self._register_secret_source()
+        self.me = await client.get_me()
+        self._request_sessions: dict = {}
+        self._chat_running: set = set()
+        with contextlib.suppress(Exception):
+            self._import_legacy_gemini_db()
+        self._patch_module_meta()
+        self._apply_timezone_env()
+        self._init_storage_and_memory()
+        self._init_cli_pools_and_mcp()
+        self._init_provider_models_and_stats()
+        await self._init_log_topic_and_background_tasks()
 
     _WELCOME_DB_KEY = "welcome_v1"
     _WELCOME_TRIES_KEY = "welcome_tries"
@@ -2338,7 +2362,7 @@ class GeminiNexus(
 
     _RICH_ICON_PROMPT = "5116468787377341336"
     _RICH_ICON_LOG_OK = "5123248930124989216"
-    _RICH_ICON_LOG_ERR = "5273914604752216432"
+    _RICH_ICON_LOG_ERR = "5287611315588707430"
 
     _RICH_CODE_LANGS = frozenset("""
         python py python3 js javascript mjs ts typescript jsx tsx json json5 jsonc bash sh shell zsh fish console
@@ -2382,11 +2406,7 @@ class GeminiNexus(
 
     _ORCH_TRACE_PER_PAGE = 2
 
-    @loader.command(
-        ru_doc="Информация о модуле GeminiNexus (архитектура и статус)."
-    )
-    async def ginfo(self, message: Message):
-        """О модуле: возможности и основные команды."""
+    async def ginfo(self, message: Message, raw_args: str = None):
         ver = ".".join(map(str, __version__)) if isinstance(__version__, (list, tuple)) else str(__version__)
         banner_url = getattr(self, "BANNER_URL", "https://files.catbox.moe/kv80i7.mp4")
         prefix = utils.escape_html(self.get_prefix())
@@ -2413,24 +2433,24 @@ class GeminiNexus(
                 "Perplexity, Groq, xAI, NVIDIA, Cohere, любой OpenAI-совместимый.",
                 "• <b>CLI:</b> Antigravity, Claude Code, Codex (по подписке или API-ключу), "
                 "OpenCode, Copilot CLI, Qwen Code.",
-                f"• {c('gcfg')} - настройки, {c('gauth')} - выбор провайдера и входа, "
-                f"{c('gsubs')} - подписки и лимиты, {c('gskey')} - проверка ключей.",
+                f"• {c('gcfg')} - настройки, {c('gcfg auth')} - выбор провайдера и входа, "
+                f"{c('gsubs')} - подписки и лимиты, {c('gcfg keys')} - проверка ключей.",
                 f"• {c('gorch')} - несколько моделей вместе: совет, конвейер, делегирование.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5332655631214088416">🤔</tg-emoji> Диалог и память',
                 f"• {c('g')} - запрос с памятью: текст, реплай, фото, видео, аудио, документы. "
-                f"{c('gask')} - без памяти, {c('gch')} - разбор чата, {c('gcode')} - ответ файлом.",
-                f"• {c('gmem')} - история (поиск, экспорт), {c('gwindow')} - скользящее окно, "
-                f"{c('gcompact')} - сжать контекст.",
-                f"• {c('gnotes')} - заметки ИИ, {c('gkb')} - база знаний, {c('gthemes')} - память по темам.",
-                f"• {c('gprompt')} / {c('gpresets')} - системный промпт, {c('gskills')} - навыки.",
+                f"{c('gask')} - без памяти, {c('ggen ch')} - разбор чата, {c('ggen code')} - ответ файлом.",
+                f"• {c('gmem')} - история (поиск, экспорт), {c('gmem window')} - скользящее окно, "
+                f"{c('gmem compact')} - сжать контекст.",
+                f"• {c('gmem notes')} - заметки ИИ, {c('gmem kb')} - база знаний, {c('gmem themes')} - память по темам.",
+                f"• {c('gmem prompt')} / {c('gmem presets')} - системный промпт, {c('gcfg skills')} - навыки.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5332444344592926702">👩\u200d💻</tg-emoji> Telegram и MCP',
                 "• Модель читает и ищет по чатам, отправляет и пересылает, модерирует. Платежи и звёзды закрыты.",
                 f"• Мало данных - спросит кнопками в чате; ответить фото, файлом или голосовым: {c('gans')}.",
-                f"• CLI-агенты получают те же инструменты через локальный MCP, {c('gmcp')} - свои MCP-тулы.",
+                f"• CLI-агенты получают те же инструменты через локальный MCP, {c('gcfg mcp')} - свои MCP-тулы.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5352830479877843657">🌐</tg-emoji> Сеть',
@@ -2438,12 +2458,12 @@ class GeminiNexus(
                 "аккаунтов, Antigravity Unlocker.",
                 "• Защита страны: из РФ и других закрытых стран запросы к Claude, Codex, Copilot, Anthropic и "
                 "OpenAI не уходят - чтобы не получить бан.",
-                f"• Адрес прокси на экране скрыт. {c('gproxy')} - прокси для проверки ключей.",
+                f"• Адрес прокси на экране скрыт. {c('gcfg proxy')} - прокси для проверки ключей.",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5408921580237522074">🎨</tg-emoji> Медиа',
-                f"• {c('gimg')} - картинки, {c('gmusic')} - музыка (Lyria), {c('g3d')} - 3D (TRELLIS).",
-                f"• {c('gresearch')} - глубокое исследование (Gemini Deep Research).",
+                f"• {c('ggen img')} - картинки, {c('ggen music')} - музыка (Lyria), {c('ggen 3d')} - 3D (TRELLIS).",
+                f"• {c('ggen research')} - глубокое исследование (Gemini Deep Research).",
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5404870695932956023">🛡️</tg-emoji> Безопасность',
@@ -2453,10 +2473,10 @@ class GeminiNexus(
             ),
             self._help_block(
                 '<tg-emoji emoji-id="5118686540985271080">🧰</tg-emoji> Сервис',
-                f"• {c('gauto')} - автоответ в чатах (только API-ключи), {c('gauto')} <code>mod</code> - ИИ-модерация.",
-                f"• {c('gtheme')} - оформление, {c('tgp')} - премиум-эмодзи; Rich-разметка: {c('gcfg')} → «⚙️ Общие».",
-                f"• {c('gstop')} - стоп, {c('gstat')} - статистика, {c('gdoctor')} - диагностика, "
-                f"{c('gsh')} - все команды.",
+                f"• {c('gcfg auto')} - автоответ в чатах (только API-ключи), {c('gcfg auto')} <code>mod</code> - ИИ-модерация.",
+                f"• {c('gcfg theme')} - оформление, {c('gcfg tgp')} - премиум-эмодзи; Rich-разметка: {c('gcfg')} → «⚙️ Общие».",
+                f"• {c('gstop')} - стоп, {c('gcfg stat')} - статистика, {c('gcfg doctor')} - диагностика, "
+                f"{c('gcfg map')} - все команды, {c('ggen')} - меню расширенных.",
             ),
         ]
 

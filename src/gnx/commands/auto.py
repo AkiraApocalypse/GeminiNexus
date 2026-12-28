@@ -31,24 +31,24 @@ class CommandsAutoMixin:
                 "<b>\U0001f916 gauto</b> <i>Автоответы, вероятность и automod в одном месте.</i>",
                 self._help_block(
                     "1. Основное",
-                    "<code>.gauto on</code> - включить автоответ в текущем чате.",
-                    "<code>.gauto off</code> - выключить автоответ в текущем чате.",
-                    "<code>.gauto @chat on</code> - включить для другого чата.",
-                    "<code>.gauto chats</code> - показать активные чаты gauto.",
+                    "<code>.gcfg auto on</code> - включить автоответ в текущем чате.",
+                    "<code>.gcfg auto off</code> - выключить автоответ в текущем чате.",
+                    "<code>.gcfg auto @chat on</code> - включить для другого чата.",
+                    "<code>.gcfg auto chats</code> - показать активные чаты gauto.",
                 ),
                 self._help_block(
                     "2. Вероятность ответов",
-                    "<code>.gauto chance</code> - показать глобальный шанс и chat overrides.",
-                    "<code>.gauto chance 30</code> - поставить 30% для текущего чата.",
-                    "<code>.gauto chance 50 @chat</code> - поставить 50% для другого чата.",
-                    "<code>.gauto chance reset</code> - убрать override у текущего чата.",
+                    "<code>.gcfg auto chance</code> - показать глобальный шанс и chat overrides.",
+                    "<code>.gcfg auto chance 30</code> - поставить 30% для текущего чата.",
+                    "<code>.ggen auto chance 50 @chat</code> - поставить 50% для другого чата.",
+                    "<code>.ggen auto chance reset</code> - убрать override у текущего чата.",
                 ),
                 self._help_block(
                     "3. Automod",
-                    "<code>.gauto mod status</code> - статус автомода.",
-                    "<code>.gauto mod on</code> / <code>off</code> - включить или выключить.",
-                    "<code>.gauto mod rules ...</code> - задать правила.",
-                    "<code>.gauto mod clear</code> - сбросить правила.",
+                    "<code>.ggen auto mod status</code> - статус автомода.",
+                    "<code>.ggen auto mod on</code> / <code>off</code> - включить или выключить.",
+                    "<code>.ggen auto mod rules ...</code> - задать правила.",
+                    "<code>.ggen auto mod clear</code> - сбросить правила.",
                 ),
             ]
         )
@@ -78,9 +78,9 @@ class CommandsAutoMixin:
                     f"\U0001f3b2 <b>gauto chance</b>\n"
                     f"\u2022 Глобальный шанс: <code>{global_pct}%</code>\n"
                     f"\u2022 Чат-оверрайды: <i>не настроены</i>\n\n"
-                    f"<b>Использование:</b> <code>.gauto chance 30</code>\n"
-                    f"<code>.gauto chance 50 @username</code>\n"
-                    f"<code>.gauto chance reset</code>"
+                    f"<b>Использование:</b> <code>.ggen auto chance 30</code>\n"
+                    f"<code>.ggen auto chance 50 @username</code>\n"
+                    f"<code>.ggen auto chance reset</code>"
                 )
             lines = ["\U0001f3b2 <b>gauto chance - per-chat вероятности:</b>"]
             for line in chance_cfg.splitlines():
@@ -124,7 +124,7 @@ class CommandsAutoMixin:
                     return await self._ui_answer(message, f"\U0001f6ab <b>Чат не найден:</b> <code>{args[1]}</code>\n<i>{e}</i>")
         except ValueError:
             if len(args) < 2:
-                return await self._ui_answer(message, "\u26a0\ufe0f <b>Использование:</b> <code>.gauto chance [0-100] [chat]</code> или <code>.gauto chance reset</code>")
+                return await self._ui_answer(message, "\u26a0\ufe0f <b>Использование:</b> <code>.ggen auto chance [0-100] [chat]</code> или <code>.ggen auto chance reset</code>")
             try:
                 target = await self.client.get_entity(args[0])
                 chat_id = target.id
@@ -170,10 +170,10 @@ class CommandsAutoMixin:
                 f"\U0001f6e1\ufe0f <b>gauto mod</b>: {'✅ включён' if enabled else '❌ выключен'}\n"
                 f"<b>Действие:</b> <code>{action}</code>\n"
                 f"<b>Правила:</b> {rules}\n\n"
-                f"<code>.gauto mod on</code>\n"
-                f"<code>.gauto mod off</code>\n"
-                f"<code>.gauto mod rules Текст...</code>\n"
-                f"<code>.gauto mod clear</code>"
+                f"<code>.ggen auto mod on</code>\n"
+                f"<code>.ggen auto mod off</code>\n"
+                f"<code>.ggen auto mod rules Текст...</code>\n"
+                f"<code>.ggen auto mod clear</code>"
             )
         parts = args.split(maxsplit=1)
         action = parts[0].lower()
@@ -191,7 +191,7 @@ class CommandsAutoMixin:
             return await self._ui_answer(message, "\U0001f6e1\ufe0f <b>gauto mod выключен</b> для этого чата.")
         if action == "rules":
             if not payload:
-                return await self._ui_answer(message, "\u26a0\ufe0f Укажи правила после <code>.gauto mod rules</code>")
+                return await self._ui_answer(message, "\u26a0\ufe0f Укажи правила после <code>.ggen auto mod rules</code>")
             self.automod_rules[str(chat_id)] = payload[:4000]
             self.db.set(self.strings["name"], DB_GEMINI_AUTOMOD_RULES_KEY, self.automod_rules)
             return await self._ui_answer(message, "\U0001f4cb <b>Правила gauto mod обновлены.</b>")
@@ -201,10 +201,8 @@ class CommandsAutoMixin:
             return await self._ui_answer(message, "\U0001f5d1\ufe0f <b>Правила gauto mod сброшены.</b>")
         await self._ui_answer(message, "\u26a0\ufe0f Неизвестное действие: on / off / rules / clear / status")
 
-    @loader.command()
-    async def gauto(self, message: Message):
-        """<on/off/[id]> | chats | chance | mod - управление автоответом и автомодерацией."""
-        args_raw = utils.get_args_raw(message).strip()
+    async def gauto(self, message: Message, raw_args: str = None):
+        args_raw = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if not args_raw or args_raw.lower() in {"help", "--help", "-help", "status"}:
             return await self._ui_answer(message, self._gauto_help_text())
         parts = args_raw.split(maxsplit=1)

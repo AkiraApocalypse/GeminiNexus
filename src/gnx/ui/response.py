@@ -111,7 +111,7 @@ class UiResponseMixin:
     def _tool_trace_count(self, tool_trace) -> int:
         return sum(
             1 for item in (tool_trace or [])
-            if isinstance(item, dict) and item.get("cycle") != "cli"
+            if isinstance(item, dict) and item.get("cycle") not in {"cli", "attachment"}
         )
 
     def _response_title_html(
@@ -126,11 +126,21 @@ class UiResponseMixin:
         tool_count: int = 0,
         memory_hint: str = "",
         is_live: bool = False,
+        usage_meta: dict | None = None,
     ) -> str:
         input_tokens = int(input_tokens or 0)
         output_tokens = int(output_tokens or 0)
         attempt = int(attempt or 1)
         tool_count = int(tool_count or 0)
+        u_meta = usage_meta if isinstance(usage_meta, dict) else {}
+        if "prior_context_tokens" in u_meta and u_meta.get("prior_context_tokens") is not None:
+            raw_prior = u_meta.get("prior_context_tokens")
+        else:
+            raw_prior = u_meta.get("cached_tokens")
+        prior_ctx = min(input_tokens, max(0, int(raw_prior or 0)))
+        fresh_in = max(0, input_tokens - prior_ctx)
+        think_tok = max(0, int(u_meta.get("reasoning_tokens") or u_meta.get("thinking_tokens") or 0))
+        is_est = bool(is_live and u_meta.get("estimated"))
 
         style = self._provider_response_style(provider)
         provider_raw = str(provider or "google").strip()
@@ -171,6 +181,10 @@ class UiResponseMixin:
                 attempt=attempt,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                cached_tokens=prior_ctx,
+                prior_context_tokens=prior_ctx,
+                fresh_input_tokens=fresh_in,
+                thinking_tokens=think_tok,
                 tool_count=tool_count,
                 memory_hint=str(memory_hint or ""),
                 divider="",
@@ -228,6 +242,11 @@ class UiResponseMixin:
             if self.config.get("show_tokens", True) and (input_tokens or output_tokens):
                 tot = input_tokens + output_tokens
                 tok_s = f"{tot / 1000.0:.1f}k tok" if tot >= 1000 else f"{tot} tok"
+                if is_est:
+                    tok_s = f"~{tok_s}"
+                if prior_ctx > 0:
+                    ctx_s = f"{prior_ctx / 1000.0:.1f}k" if prior_ctx >= 1000 else str(prior_ctx)
+                    tok_s += f" (ctx {ctx_s})"
                 m_bits.append(tok_s)
             if attempt > 1:
                 m_bits.append(f"#{attempt}")
@@ -252,28 +271,33 @@ class UiResponseMixin:
         has_metrics = bool(self.config.get("show_tokens", True) and (input_tokens or output_tokens or tool_count))
         if has_metrics:
             total_tokens = input_tokens + output_tokens
+            if is_est:
+                in_label = f"~{fresh_in} (+{prior_ctx} ctx)" if prior_ctx > 0 else f"~{input_tokens}"
+            else:
+                in_label = f"{fresh_in} (+{prior_ctx} ctx)" if prior_ctx > 0 else f"{input_tokens}"
+            out_label = f"{output_tokens} ({think_tok} think)" if think_tok > 0 else f"{output_tokens}"
             div_block = f"\n{divider_rendered}\n" if divider_rendered else "\n"
             if is_premium:
                 title += (
                     div_block
-                    + f'<tg-emoji emoji-id="5283232570660634549">🪙</tg-emoji> <b>in</b> {input_tokens} | '
-                    + f"<b>out</b> {output_tokens} | "
+                    + f'<tg-emoji emoji-id="5283232570660634549">🪙</tg-emoji> <b>in</b> {in_label} | '
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
             elif theme_mode == "ascii":
                 title += (
                     div_block
-                    + f"▸ <b>in</b> {input_tokens} | "
-                    + f"<b>out</b> {output_tokens} | "
+                    + f"▸ <b>in</b> {in_label} | "
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
             else:
                 title += (
                     div_block
-                    + f"🪙 <b>in</b> {input_tokens} | "
-                    + f"<b>out</b> {output_tokens} | "
+                    + f"🪙 <b>in</b> {in_label} | "
+                    + f"<b>out</b> {out_label} | "
                     + f"<b>total</b> {total_tokens} | "
                     + f"<b>tool use</b> <code>{tool_count}</code>"
                 )
@@ -289,18 +313,22 @@ class UiResponseMixin:
         if theme_mode == "minimal":
             ok_icon = "✓"
             warn_icon = "!"
+            err_icon = "✕"
             loading_icon = "~"
         elif is_premium:
             ok_icon = '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>'
             warn_icon = '<tg-emoji emoji-id="5350477112677515642">⚠️</tg-emoji>'
+            err_icon = '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>'
             loading_icon = '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji>'
         elif theme_mode == "ascii":
             ok_icon = "✓"
             warn_icon = "!"
+            err_icon = "✕"
             loading_icon = "~"
         else:
             ok_icon = "✅"
             warn_icon = "⚠️"
+            err_icon = "❌"
             loading_icon = "⏳"
 
         lines = []
@@ -317,7 +345,9 @@ class UiResponseMixin:
                 marker = loading_icon
             elif status in {"success", "ok"}:
                 marker = ok_icon
-            elif status in {"error", "unknown", "timeout", "api_error", "dedup_skip"}:
+            elif status in {"error", "failed", "denied"}:
+                marker = err_icon
+            elif status in {"unknown", "timeout", "api_error", "dedup_skip"}:
                 marker = warn_icon
             else:
                 marker = "•"
@@ -334,7 +364,7 @@ class UiResponseMixin:
             line = f"{marker}{cycle_str} <code>{action_code}</code>"
             if preview:
                 preview_clean = re.sub(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?>', '', html.unescape(str(preview))).strip()
-                preview_text = utils.escape_html(_scrub_secrets(preview_clean)[:180])
+                preview_text = self._wrap_trace_filenames(utils.escape_html(_scrub_secrets(preview_clean)[:180]))
                 if preview_text:
                     line += f" - {preview_text}"
             lines.append(line)
@@ -425,6 +455,175 @@ class UiResponseMixin:
             return
         await self.client.send_file(target_entity, file_buf, caption=caption, reply_to=reply_to)
 
+    @staticmethod
+    def _steps_word_ru(count: int) -> str:
+        mod100 = count % 100
+        mod10 = count % 10
+        if 11 <= mod100 <= 14:
+            return "шагов"
+        if mod10 == 1:
+            return "шаг"
+        if 2 <= mod10 <= 4:
+            return "шага"
+        return "шагов"
+
+    _TRACE_FILENAME_RE = re.compile(
+        r"(?<![A-Za-z0-9_@/:.-])([A-Za-z0-9_-]{1,64}\.(?:py|sh|md|rs|go|js|ts|io|ai|pl|so|to|cc|json|yaml|yml|toml|sql|css))(?![A-Za-z0-9_.-])"
+    )
+
+    @classmethod
+    def _wrap_trace_filenames(cls, escaped_text: str) -> str:
+        return cls._TRACE_FILENAME_RE.sub(r"<code>\1</code>", escaped_text) if escaped_text else ""
+
+    def _visible_agent_steps(self, tool_trace, provider: str = "") -> list[dict]:
+        if not self.config.get("show_agent_log", True) or not tool_trace:
+            return []
+        prov_low = str(provider or "").strip().lower()
+        out = []
+        for item in tool_trace:
+            if not isinstance(item, dict):
+                continue
+            cycle = str(item.get("cycle") or "").strip().lower()
+            action = str(item.get("action") or "").strip().lower()
+            if cycle == "cli" and (action == prov_low or action == "premium-emoji"):
+                continue
+            out.append(item)
+        return out
+
+    def _format_live_steps_window(
+        self,
+        tool_trace,
+        thinking_steps,
+        *,
+        rich: bool = False,
+        provider: str = "",
+    ) -> str:
+        show_think = bool(self.config.get("thinking_preview", True))
+        visible_tools = self._visible_agent_steps(tool_trace, provider)
+        latest_item = None
+        think_count = 0
+        if show_think and thinking_steps:
+            for idx, item in enumerate(thinking_steps, 1):
+                if isinstance(item, dict):
+                    txt = str(item.get("text") or "").strip()
+                    s_num = item.get("step") or idx
+                else:
+                    txt = str(item or "").strip()
+                    s_num = idx
+                if txt:
+                    think_count += 1
+                    latest_item = (s_num, txt)
+        if not visible_tools and not latest_item:
+            return ""
+        theme_mode = self._ui_theme_mode()
+        is_premium = self._user_is_premium()
+        if theme_mode in ("minimal", "ascii"):
+            hdr_ic, run_ic, ok_ic, warn_ic, err_ic, brain_ic = "▸", "~", "✓", "!", "✕", "◆"
+        elif rich and hasattr(self, "_rich_icon"):
+            hdr_ic = self._rich_icon("4904936030232117798", "⚙️")
+            run_ic = self._rich_icon("5332688668102525212", "⌛")
+            ok_ic = self._rich_icon("5123248930124989216", "✅")
+            warn_ic = self._rich_icon("5350477112677515642", "⚠️")
+            err_ic = self._rich_icon("5287611315588707430", "❌")
+            brain_ic = self._rich_icon("5116599934203724812", "🧠")
+        elif is_premium:
+            hdr_ic = "⚙️"
+            run_ic = '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji>'
+            ok_ic = '<tg-emoji emoji-id="5123248930124989216">✅</tg-emoji>'
+            warn_ic = '<tg-emoji emoji-id="5350477112677515642">⚠️</tg-emoji>'
+            err_ic = '<tg-emoji emoji-id="5287611315588707430">❌</tg-emoji>'
+            brain_ic = '<tg-emoji emoji-id="5116599934203724812">🧠</tg-emoji>'
+        else:
+            hdr_ic, run_ic, ok_ic, warn_ic, err_ic, brain_ic = "⚙️", "⏳", "✅", "⚠️", "❌", "🧠"
+
+        def _status_icon(item: dict) -> str:
+            status = str(item.get("status") or "").lower()
+            if status in {"running", "executing", "thinking", "pending", "in_progress"}:
+                return run_ic
+            if status in {"error", "failed", "denied", "timeout"}:
+                return err_ic
+            if status in {"warning", "warn", "skipped"}:
+                return warn_ic
+            return ok_ic
+
+        def _fmt_tool(item: dict) -> tuple[str, str]:
+            action_raw = _scrub_secrets(" ".join(str(item.get("action") or "tool").split()))[:48]
+            action = utils.escape_html(action_raw)
+            preview_raw = _scrub_secrets(" ".join(str(item.get("preview") or "").split()))
+            if len(preview_raw) > 96:
+                preview_raw = preview_raw[:93].rstrip() + "…"
+            preview_html = self._wrap_trace_filenames(utils.escape_html(preview_raw))
+            cell = f"<code>{action}</code> · {preview_html}" if preview_html else f"<code>{action}</code>"
+            return _status_icon(item), cell
+
+        running_now = any(
+            str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending", "in_progress"}
+            for x in visible_tools
+        )
+        n_tools = len(visible_tools)
+        recent_tools = visible_tools[-5:]
+        if running_now:
+            status_line = f"{hdr_ic} <b>Выполняю</b> · {n_tools} {self._steps_word_ru(n_tools)}"
+        elif n_tools:
+            status_line = f"{hdr_ic} <b>Шаги</b> · {n_tools}"
+        else:
+            status_line = f"{brain_ic} <b>Думаю…</b>"
+
+        latest_thought = ""
+        if latest_item is not None:
+            s_num, raw_th = latest_item
+            clean_th = _scrub_secrets(" ".join(raw_th.split()))
+            if len(clean_th) > 220:
+                clean_th = clean_th[:217].rstrip() + "…"
+            esc_th = utils.escape_html(clean_th)
+            latest_thought = f"Шаг {s_num}: {esc_th}" if think_count > 1 else esc_th
+
+        if rich:
+            blocks = [f"<p>{status_line}</p>"]
+            if latest_thought:
+                blocks.append(f"<blockquote>{brain_ic} <i>{latest_thought}</i></blockquote>")
+            if recent_tools:
+                table_rows = [f"<tr><td>{ic}</td><td>{cell}</td></tr>" for ic, cell in (_fmt_tool(x) for x in recent_tools)]
+                blocks.append(f"<table>{''.join(table_rows)}</table>")
+            return "\n\n".join(blocks)
+
+        lines = [status_line]
+        if latest_thought:
+            lines.append(f"{brain_ic} <i>{latest_thought}</i>")
+        for ic, cell in (_fmt_tool(x) for x in recent_tools):
+            lines.append(f"{ic} {cell}")
+        return f"<blockquote>{chr(10).join(lines)}</blockquote>"
+
+    def _format_thinking_window_html(self, thinking_steps, live: bool = False) -> str:
+        if not thinking_steps or not self.config.get("thinking_preview", True):
+            return ""
+        cleaned = (
+            self._clean_thinking_steps(thinking_steps)
+            if hasattr(self, "_clean_thinking_steps")
+            else []
+        )
+        if not cleaned:
+            return ""
+        theme_mode = self._ui_theme_mode()
+        is_premium = self._user_is_premium()
+        if theme_mode in ("minimal", "ascii"):
+            icon = "~" if live else "◆"
+        elif is_premium:
+            icon = '<tg-emoji emoji-id="5116599934203724812">🧠</tg-emoji>'
+        else:
+            icon = "🧠"
+        n = len(cleaned)
+        header = f"{icon} <b>Размышление · {n} {self._steps_word_ru(n)}</b>"
+        lines = [header]
+        for item in cleaned:
+            s_num = item["step"]
+            s_title = utils.escape_html(_scrub_secrets(str(item.get("title") or "анализ")))
+            s_text = utils.escape_html(_scrub_secrets(str(item.get("text") or "")))
+            lines.append(f"<b>{s_num}. {s_title}</b>\n{s_text}")
+        if not live and hasattr(self, "_thinking_was_truncated") and self._thinking_was_truncated(thinking_steps):
+            lines.append("<i>…обрезано (полный текст - по кнопке ниже)</i>")
+        return '<blockquote expandable="true">' + "\n".join(lines) + "</blockquote>"
+
     def _compose_response_html(
         self,
         *,
@@ -441,6 +640,8 @@ class UiResponseMixin:
         tool_trace=None,
         live: bool = False,
         streaming: bool = False,
+        usage_meta: dict | None = None,
+        thinking_steps=None,
     ) -> str:
         is_live_or_streaming = live or streaming or ("⌛" in (search_icon or ""))
         title_html = self._response_title_html(
@@ -453,12 +654,28 @@ class UiResponseMixin:
             tool_count=self._tool_trace_count(tool_trace),
             memory_hint=re.sub(r'<[^>]+>', '', str(mem_indicator or '')).strip(),
             is_live=is_live_or_streaming,
+            usage_meta=usage_meta,
         )
 
         theme_mode = self._ui_theme_mode()
         is_premium = self._user_is_premium()
-        result_text = self._sanitize_raw_action_leak(result_text)
+        result_text = _scrub_secrets(self._sanitize_raw_action_leak(result_text))
         response_html = self._markdown_to_html(result_text)
+        raw_res_stripped = str(result_text or "").strip()
+        is_waiting_body = (not raw_res_stripped) or raw_res_stripped in {
+            "<i>думаю...</i>",
+            "<i>агент выполняет действия...</i>",
+        }
+        live_steps_html = (
+            self._format_live_steps_window(tool_trace, thinking_steps, rich=False, provider=provider)
+            if (is_live_or_streaming and is_waiting_body)
+            else ""
+        )
+        thinking_html = (
+            ""
+            if is_live_or_streaming
+            else self._format_thinking_window_html(thinking_steps, live=False)
+        )
 
         if theme_mode == "minimal" and not str(self.config.get("response_header_template") or "").strip():
             question_html = f"<blockquote expandable='true'>{self._prompt_quote_html(str(request_text or '')[:1800])}</blockquote>"
@@ -467,7 +684,7 @@ class UiResponseMixin:
                 use_quotes=True,
                 expandable=not is_live_or_streaming,
             )
-            tool_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
+            tool_html = "" if is_live_or_streaming else self._format_tool_trace_html(tool_trace, live=False, provider=provider)
             parts = [
                 title_html,
                 "",
@@ -475,8 +692,13 @@ class UiResponseMixin:
                 question_html,
                 "",
                 self._response_label_html(provider, search_icon=search_icon),
-                formatted_body,
             ]
+            if live_steps_html:
+                parts.append(live_steps_html)
+            else:
+                parts.append(formatted_body)
+            if thinking_html:
+                parts.extend(["", thinking_html])
             if tool_html:
                 parts.extend(["", tool_html])
             text = "\n".join(part for part in parts if part is not None)
@@ -502,7 +724,7 @@ class UiResponseMixin:
             expandable=not is_live_or_streaming,
         )
             
-        tool_html = self._format_tool_trace_html(tool_trace, live=live, provider=provider)
+        tool_html = "" if is_live_or_streaming else self._format_tool_trace_html(tool_trace, live=False, provider=provider)
         parts = [
             title_html,
             mem_indicator,
@@ -511,8 +733,13 @@ class UiResponseMixin:
             question_html,
             "",
             self._response_label_html(provider, search_icon=search_icon),
-            formatted_body,
         ]
+        if live_steps_html:
+            parts.append(live_steps_html)
+        else:
+            parts.append(formatted_body)
+        if thinking_html:
+            parts.extend(["", thinking_html])
         if tool_html:
             parts.extend(["", tool_html])
         text = "\n".join(part for part in parts if part is not None)

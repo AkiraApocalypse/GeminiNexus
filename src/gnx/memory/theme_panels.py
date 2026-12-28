@@ -128,6 +128,7 @@ class MemoryThemePanelsMixin:
                     {"text": "⚙️ Настройки", "data": f"gemini:gthemes_cfg:{chat_key}:{page}"},
                 ],
                 [
+                    {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
                     {"text": "✖️ Закрыть", "data": "gemini:gthemes_close", "callback": self._gthemes_close_cb},
                 ],
             ]
@@ -146,7 +147,7 @@ class MemoryThemePanelsMixin:
             lines.append(
                 "\n⚠️ - в помеченных темах вами была удалена пара. Чтобы восстановить цепочку, нажмите «⚡ Индексировать»."
             )
-        lines.append("\n<i>Нажмите «📖 Обзор» для выбора темы или укажите:</i> <code>.gthemes <номер></code>")
+        lines.append("\n<i>Нажмите «📖 Обзор» для выбора темы или укажите:</i> <code>.gmem themes <номер></code>")
 
         btns = []
         if total_pages > 1:
@@ -165,9 +166,46 @@ class MemoryThemePanelsMixin:
         btns.append([
             {"text": "⚡ Индексировать", "data": f"gemini:gthemes_reindex:{chat_key}:{page}"},
             {"text": "⚙️ Настройки", "data": f"gemini:gthemes_cfg:{chat_key}:{page}"},
+        ])
+        btns.append([
+            {"text": "⬅️ Назад", "data": "gemini:ggen_open:mem"},
             {"text": "✖️ Закрыть", "data": "gemini:gthemes_close", "callback": self._gthemes_close_cb},
         ])
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            tbl_rows = ['<tr><th align="center">#</th><th align="center">Дата</th><th>Глава</th></tr>']
+            warn_icon = self._ui_icon("warn", "⚠️")
+            for t in themes:
+                sign = f"{warn_icon} " if t.stale else ""
+                when = utils.escape_html(str(self._theme_when(t, "%d.%m.%y")))
+                raw_title = str(t.title or "")
+                shown_title = raw_title if len(raw_title) <= 100 else raw_title[:99] + "…"
+                title_escaped = utils.escape_html(shown_title)
+                tbl_rows.append(
+                    f'<tr><td align="center"><code>{t.id}</code></td>'
+                    f'<td align="center"><i>{when}</i></td>'
+                    f'<td>{sign}<b>{title_escaped}</b></td></tr>'
+                )
+            table_html = f'<table bordered striped compact>{"".join(tbl_rows)}</table>'
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{ic_map} Главы памяти ({total})</h3>", promote_leading=False),
+                self._apply_ui_theme_text(
+                    f"<p>Лист <code>{page}/{total_pages}</code> · каждая глава объединяет 25 пар контекста</p>",
+                    promote_leading=False,
+                ),
+                table_html,
+            ]
+            if any(t.stale for t in themes):
+                rich_sections.append(
+                    self._apply_ui_theme_text(
+                        "<blockquote>⚠️ В помеченных темах удалена пара - нажмите «Индексировать».</blockquote>",
+                        promote_leading=False,
+                    )
+                )
+            rich_sections.append(btns)
+            if sum(len(s.encode("utf-8")) for s in rich_sections if isinstance(s, str)) <= 28000:
+                text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     def _gthemes_pick_view(self, chat_key: str, page: int = 1) -> tuple:
         scope = None if chat_key == "global_context" else chat_key
@@ -465,8 +503,8 @@ class MemoryThemePanelsMixin:
                 "🔑 <b>Настройка API-ключа для векторных эмбеддингов</b>\n\n"
                 "По умолчанию используются ключи из основного конфига GeminiNexus (Google API / OpenAI / OpenRouter).\n"
                 "Если вы хотите задать отдельный ключ специально для эмбеддингов, выполните команду:\n\n"
-                "<code>.gthemes cfg apikey ВАШ_КЛЮЧ</code>\n\n"
-                "<i>Чтобы сбросить ключ обратно на дефолтный:</i> <code>.gthemes cfg apikey</code>"
+                "<code>.gmem themes cfg apikey ВАШ_КЛЮЧ</code>\n\n"
+                "<i>Чтобы сбросить ключ обратно на дефолтный:</i> <code>.gmem themes cfg apikey</code>"
             )
             btns = [
                 [

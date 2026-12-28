@@ -1,12 +1,143 @@
 """Обработка нажатий кнопок под ответами."""
 
 import re
+import uuid
 import contextlib
 from heroku import loader, utils
 from heroku.inline.types import InlineCall
 
 
 class UiCallbacksMixin:
+    def _thinking_store(
+        self,
+        thinking_steps,
+        *,
+        chat_id=None,
+        final_html: str = "",
+        final_rich: str = "",
+        markup=None,
+        pager_uid: str = "",
+        attachments=None,
+        noautolink: bool | None = None,
+    ) -> str:
+        steps = (
+            self._sanitize_full_thinking_steps(thinking_steps)
+            if hasattr(self, "_sanitize_full_thinking_steps")
+            else []
+        )
+        if not steps:
+            return ""
+        cache = self.__dict__.setdefault("_thinking_cache", {})
+        uid = uuid.uuid4().hex[:10]
+        cache[uid] = {
+            "steps": steps,
+            "chat_id": chat_id,
+            "final_html": final_html,
+            "final_rich": final_rich,
+            "markup": markup,
+            "pager_uid": pager_uid,
+            "attachments": list(attachments) if attachments else None,
+            "noautolink": noautolink,
+        }
+        while len(cache) > 40:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+        return uid
+
+    def _thinking_format_full_pages(self, steps: list[dict], *, max_page_chars: int = 3300) -> list[str]:
+        blocks = []
+        for item in steps or ():
+            s_num = item.get("step", 1)
+            s_title = utils.escape_html(str(item.get("title") or "анализ"))
+            raw_text = str(item.get("text") or "")
+            header_html = f"<b>{s_num}. {s_title}</b>"
+            esc_full = utils.escape_html(raw_text)
+            if len(header_html) + 1 + len(esc_full) <= max_page_chars:
+                blocks.append(f"{header_html}\n{esc_full}")
+                continue
+            pos = 0
+            first_part = True
+            while pos < len(raw_text):
+                prefix = f"{header_html}\n" if first_part else f"<b>{s_num}. {s_title} (продолжение)</b>\n"
+                budget = max(400, max_page_chars - len(prefix))
+                end = min(len(raw_text), pos + budget)
+                if end < len(raw_text):
+                    nl = raw_text.rfind("\n", pos + budget // 2, end)
+                    sp = raw_text.rfind(" ", pos + budget // 2, end)
+                    cut = max(nl, sp)
+                    if cut > pos:
+                        end = cut + (1 if raw_text[cut] in ("\n", " ") else 0)
+                while end > pos and len(prefix) + len(utils.escape_html(raw_text[pos:end])) > max_page_chars:
+                    end = pos + max(1, (end - pos) * 3 // 4)
+                chunk_raw = raw_text[pos:end]
+                if not chunk_raw:
+                    break
+                blocks.append(f"{prefix}{utils.escape_html(chunk_raw)}")
+                pos = end
+                first_part = False
+
+        pages = []
+        cur = []
+        cur_len = 0
+        for blk in blocks:
+            add_len = len(blk) + (2 if cur else 0)
+            if cur and cur_len + add_len > max_page_chars:
+                pages.append("\n\n".join(cur))
+                cur = [blk]
+                cur_len = len(blk)
+            else:
+                cur.append(blk)
+                cur_len += add_len
+        if cur:
+            pages.append("\n\n".join(cur))
+        return pages or [""]
+
+    async def _thinking_show_page(self, call: InlineCall, uid: str, page: int = 0, src_page: int = 0):
+        cache = getattr(self, "_thinking_cache", None) or {}
+        entry = cache.get(uid)
+        steps = (entry or {}).get("steps") or []
+        if not entry or not steps:
+            return await call.answer("Размышление устарело.", show_alert=True)
+        pages = self._thinking_format_full_pages(steps)
+        idx = max(0, min(len(pages) - 1, int(page)))
+        n = len(steps)
+        word = self._steps_word_ru(n) if hasattr(self, "_steps_word_ru") else "шагов"
+        page_note = f" · лист {idx + 1}/{len(pages)}" if len(pages) > 1 else ""
+        icon = self._ui_icon("brain", "🧠") if hasattr(self, "_ui_icon") else "🧠"
+        text = f"{icon} <b>Полное размышление · {n} {word}</b>{page_note}\n\n{pages[idx]}"
+        sfx = f":{int(src_page)}" if src_page else ""
+        nav_row = []
+        if idx > 0:
+            nav_row.append({"text": "◀️", "data": f"gemini:think:{uid}:{idx - 1}{sfx}"})
+        if len(pages) > 1:
+            nav_row.append({"text": f"{idx + 1}/{len(pages)}", "data": "gemini:noop"})
+        if idx < len(pages) - 1:
+            nav_row.append({"text": "▶️", "data": f"gemini:think:{uid}:{idx + 1}{sfx}"})
+        btns = [nav_row] if nav_row else []
+        btns.append([{"text": "⬅️ Назад к ответу", "data": f"gemini:think_back:{uid}{sfx}"}])
+        await self._panel_edit(call, text, btns)
+
+    async def _thinking_restore_final(self, call: InlineCall, uid: str, src_page: int = 0):
+        cache = getattr(self, "_thinking_cache", None) or {}
+        entry = cache.get(uid)
+        pager_uid = (entry or {}).get("pager_uid")
+        if pager_uid and pager_uid in (getattr(self, "pager_cache", None) or {}):
+            return await self._render_page(pager_uid, max(0, int(src_page or 0)), call)
+        if not entry or not (entry.get("final_html") or entry.get("final_rich")):
+            return await call.answer("Исходный ответ уже не в кэше.", show_alert=True)
+        if entry.get("final_rich") and self._rich_enabled():
+            send_kw = {}
+            if entry.get("attachments"):
+                send_kw["attachments"] = entry["attachments"]
+            if entry.get("noautolink") is not None:
+                send_kw["noautolink"] = entry["noautolink"]
+            if await self._send_rich_final(call, entry["final_rich"], **send_kw):
+                self._rich_register_unit_buttons(call, entry.get("markup"))
+                return
+        if entry.get("final_html"):
+            await call.edit(entry["final_html"], reply_markup=entry.get("markup"))
+            return
+        await call.answer("Исходный ответ уже не в кэше.", show_alert=True)
     async def _regenerate_from_button(self, call, chat_id: int, msg_id: int, attempt: int = 1, window_cap: int = None):
         pressed = self.__dict__.setdefault("_regen_pressed", set())
         mark = (chat_id, msg_id)
@@ -101,6 +232,17 @@ class UiCallbacksMixin:
             page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
             await self._orch_show_worker_full(call, uid, num, page)
             return
+        if action == "think":
+            uid = parts[2] if len(parts) > 2 else ""
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            src_page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            await self._thinking_show_page(call, uid, page, src_page)
+            return
+        if action == "think_back":
+            uid = parts[2] if len(parts) > 2 else ""
+            src_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            await self._thinking_restore_final(call, uid, src_page)
+            return
         if action == "subsw":
             retry_parts = await self._sub_switch_from_error(call, parts)
             if not retry_parts:
@@ -193,21 +335,54 @@ class UiCallbacksMixin:
         if action == "gskey_export_valid":
             await self._send_gskey_valid_export(call)
             return
+        if action == "gskey_tab":
+            tab = parts[2] if len(parts) > 2 else "overview"
+            text, btns = self._gskey_view(tab)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer()
+            return
+        if action == "ggen_open":
+            sec = parts[2] if len(parts) > 2 else "home"
+            text, btns = self._ggen_view(sec)
+            await self._panel_edit(call, text, btns)
+            with contextlib.suppress(Exception):
+                await call.answer()
+            return
         if action == "gskey_delete_invalid":
             removed = self._remove_gskey_invalid_keys()
-            await self._ui_edit(call, 
-                self._gskey_stats_text() + f"\n\n🗑 <b>Удалено из конфига:</b> <code>{removed}</code>",
-                reply_markup=self._gskey_control_buttons(),
+            text, btns = self._gskey_view(
+                "overview",
+                notice=f"🗑 <b>Удалено из конфига:</b> <code>{removed}</code>",
             )
+            await self._panel_edit(call, text, btns)
             with contextlib.suppress(Exception):
                 await call.answer(f"Удалено: {removed}")
             return
         if action == "gskey_scan":
-            await self._ui_edit(call, '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>', reply_markup=None)
-            report, invalid_keys = await self._scan_keys(force=True)
-            if invalid_keys:
-                report += f"\n\n⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>"
-            await self._ui_edit(call, report, reply_markup=self._gskey_control_buttons())
+            if self._gskey_scan_in_progress():
+                with contextlib.suppress(Exception):
+                    await call.answer("Скан уже идёт, подождите...", show_alert=True)
+                return
+            lock = self._get_gskey_scan_lock()
+            async with lock:
+                progress = self._apply_ui_theme_text(
+                    '<tg-emoji emoji-id="5332688668102525212">⌛</tg-emoji> <b>Сканирую ключи...</b>',
+                    promote_leading=True,
+                )
+                await self._panel_edit(call, progress, reply_markup=None)
+                try:
+                    report, invalid_keys = await self._scan_keys(force=True)
+                except Exception as exc:
+                    text, btns = self._gskey_view(
+                        "overview",
+                        notice=f"⚠️ <b>Ошибка скана:</b> <code>{type(exc).__name__}</code>",
+                    )
+                    await self._panel_edit(call, text, btns)
+                    return
+                notice = f"⚠️ <b>Невалидных в кеше:</b> <code>{len(invalid_keys)}</code>" if invalid_keys else ""
+                text, btns = self._gskey_view("overview", notice=notice, scan_summary=report)
+                await self._panel_edit(call, text, btns)
             return
         if action == "gskey_close":
             await self._close_fast_panel_call(call, "\u2716\ufe0f <b>Панель gskey закрыта.</b>")

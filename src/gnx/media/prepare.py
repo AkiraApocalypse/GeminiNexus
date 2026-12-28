@@ -129,8 +129,14 @@ class MediaPrepareMixin:
 
         processed_ids = set()
         for m_src in media_messages:
-            file_obj = getattr(m_src, "photo", None) or getattr(m_src, "document", None)
-            seen_key = (m_src.id, getattr(file_obj, "id", None))
+            doc_obj = getattr(m_src, "document", None)
+            photo_obj = getattr(m_src, "photo", None)
+            if getattr(doc_obj, "id", None) is not None:
+                seen_key = ("doc", doc_obj.id)
+            elif getattr(photo_obj, "id", None) is not None:
+                seen_key = ("photo", photo_obj.id)
+            else:
+                seen_key = ("msg", m_src.id)
             if seen_key in processed_ids:
                 continue
             processed_ids.add(seen_key)
@@ -245,7 +251,7 @@ class MediaPrepareMixin:
                     except Exception as e:
                         warnings.append(f"⚠️ Ошибка чтения ZIP '{filename}': {e}")
                 elif mime_type.startswith("audio/"):
-                    audio_data, transcript, err = await self._process_audio_file(media, filename)
+                    audio_data, transcript, err = await self._process_audio_file(media, filename, media_client=dl_client)
                     if err: warnings.append(err)
                     if transcript:
                         engine = _TRANSCRIPT_ENGINE.get()
@@ -253,7 +259,7 @@ class MediaPrepareMixin:
                         prompt_text_chunks.insert(0, f"[Транскрипция аудиофайла '{filename}'{src}]: \n«{transcript}»")
                     if audio_data: final_parts.append(types.Part(inline_data=types.Blob(mime_type="audio/mpeg", data=audio_data)))
                 elif mime_type.startswith("video/"):
-                    video_data, transcript, err = await self._process_video_file(media, filename)
+                    video_data, transcript, err = await self._process_video_file(media, filename, media_client=dl_client)
                     if err: warnings.append(err)
                     if transcript:
                         engine = _TRANSCRIPT_ENGINE.get()

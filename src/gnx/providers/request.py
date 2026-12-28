@@ -21,6 +21,7 @@ from ..base import (
     _BRIDGE_PRIVATE,
     _CLI_UNTRUSTED,
     _REQUEST_EMOJI_IMAGES,
+    _THINKING_SINK,
     _scrub_secrets,
     genai,
     logger,
@@ -285,100 +286,122 @@ class ProvidersRequestMixin:
             if _init_runner:
                 shared_live_state["task"] = asyncio.create_task(_init_runner(force=True))
 
-        for ladder_idx, win_step in enumerate(ladder):
-            is_degraded = (ladder_idx > 0)
-            model_hist = self._slice_history_by_turns(raw_hist, win_step)
-            contents = self._build_google_contents(model_hist, current_turn_parts, user_tz)
+        google_thinking = []
+        _g_th_tok = _THINKING_SINK.set(google_thinking)
+        try:
+            for ladder_idx, win_step in enumerate(ladder):
+                is_degraded = (ladder_idx > 0)
+                model_hist = self._slice_history_by_turns(raw_hist, win_step)
+                if is_degraded and isinstance(shared_live_state, dict):
+                    shared_live_state.pop("input_tokens", None)
+                    shared_live_state.pop("output_tokens", None)
+                if hasattr(self, "_seed_live_context_metrics"):
+                    self._seed_live_context_metrics(
+                        shared_live_state,
+                        chat_key=str(history_key),
+                        provider="google",
+                        model_hist=model_hist,
+                        sys_instruct=sys_instruct,
+                        prompt_text=request_text_for_display,
+                        persistent_session=False,
+                    )
+                contents = self._build_google_contents(model_hist, current_turn_parts, user_tz)
 
-            if is_degraded:
-                logger.warning(f"Google API auto-sliding: retrying with window={win_step} pairs (step {ladder_idx + 1}/{len(ladder)})...")
-
-            for i in range(max_retries):
-                api_key = api_keys_to_use[i]
-                try:
-                    http_opts = self._google_http_options(proxy_config)
-                    gclient = genai.Client(api_key=api_key, http_options=http_opts)
-                    if bridge_route == "google":
-                        result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
-                            gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
-                        )
-                        tool_trace.extend(bridge_trace)
-                    else:
-                        result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
-                            gclient,
-                            target_model,
-                            contents,
-                            gen_config,
-                            stream=stream_mode,
-                            on_chunk=_stream_cb if stream_mode else None,
-                        )
-                    if self._is_safety_refusal(result_text):
-                        if ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace):
-                            logger.warning(f"Google API returned safety refusal on window {win_step}, retrying with auto-window...")
-                            last_error = RuntimeError("Google API safety refusal")
-                            break
-                    was_successful = True
-                    if tools:
-                        search_icon = self._google_tool_badge(tool_labels)
-                    break
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if tools and self._is_google_search_quota_error(err_str):
-                        tools = []
-                        gen_config = self._google_generate_config(
-                            temperature=self._temperature_for("google"),
-                            system_instruction=sys_instruct,
-                            tools=None,
-                            thinking_config=thinking_config,
-                        )
-                        search_icon = " ⚠️🌐"
-                        with contextlib.suppress(Exception):
-                            if bridge_route == "google":
-                                result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
-                                    gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
-                                )
-                                tool_trace.extend(bridge_trace)
-                            else:
-                                result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
-                                    gclient, target_model, contents, gen_config
-                                )
-                            result_text = self._sanitize_raw_action_leak(result_text)
-                            if not self._is_safety_refusal(result_text):
-                                was_successful = True
-                                break
-                        continue
-                    err_kind = gnx_provider_routing.classify_google_api_error(err_str)
-                    if err_kind == "quota":
-                        self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))
-                        if i == max_retries - 1: last_error = RuntimeError(f"All keys exhausted (429). Last: {e}")
-                        continue
-                    elif err_kind == "invalid_key":
-                        self._set_key_cooldown(api_key, 86400 * 365)
-                        if i == max_retries - 1: last_error = RuntimeError(f"All keys blocked/invalid. Last: {e}")
-                        continue
-                    elif err_kind == "transient":
-                        if i == max_retries - 1: last_error = RuntimeError(f"Google API is currently unstable. Last: {e}")
-                        continue
-                    else:
-                        last_error = e
-                        break
-
-            if was_successful and not self._is_safety_refusal(result_text):
                 if is_degraded:
-                    effective_auto_win = win_step
-                break
-            elif ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and self._is_auto_window_retryable_error(last_error))):
-                continue
-            else:
-                if not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and gnx_provider_routing.is_safety_error_text(last_error))):
-                    result_text = gnx_provider_routing.STOP_WORD_NOTICE
-                    was_successful = True
-                    last_error = None
+                    logger.warning(f"Google API auto-sliding: retrying with window={win_step} pairs (step {ladder_idx + 1}/{len(ladder)})...")
+
+                for i in range(max_retries):
+                    api_key = api_keys_to_use[i]
+                    try:
+                        http_opts = self._google_http_options(proxy_config)
+                        gclient = genai.Client(api_key=api_key, http_options=http_opts)
+                        if bridge_route == "google":
+                            result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
+                                gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
+                            )
+                            tool_trace.extend(bridge_trace)
+                        else:
+                            result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
+                                gclient,
+                                target_model,
+                                contents,
+                                gen_config,
+                                stream=stream_mode,
+                                on_chunk=_stream_cb if stream_mode else None,
+                            )
+                        if self._is_safety_refusal(result_text):
+                            if ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace):
+                                logger.warning(f"Google API returned safety refusal on window {win_step}, retrying with auto-window...")
+                                last_error = RuntimeError("Google API safety refusal")
+                                break
+                        was_successful = True
+                        if tools:
+                            search_icon = self._google_tool_badge(tool_labels)
+                        break
+                    except Exception as e:
+                        err_str = str(e).lower()
+                        if tools and self._is_google_search_quota_error(err_str):
+                            tools = []
+                            gen_config = self._google_generate_config(
+                                temperature=self._temperature_for("google"),
+                                system_instruction=sys_instruct,
+                                tools=None,
+                                thinking_config=thinking_config,
+                            )
+                            search_icon = " ⚠️🌐"
+                            with contextlib.suppress(Exception):
+                                if bridge_route == "google":
+                                    result_text, _tokens_in, _tokens_out, bridge_trace = await self._bridge_google_loop(
+                                        gclient, target_model, contents, gen_config, chat_id, request_text_for_display, on_step=_live_trace_cb,
+                                    )
+                                    tool_trace.extend(bridge_trace)
+                                else:
+                                    result_text, _tokens_in, _tokens_out = await self._google_generate_content_once(
+                                        gclient, target_model, contents, gen_config
+                                    )
+                                result_text = self._sanitize_raw_action_leak(result_text)
+                                if not self._is_safety_refusal(result_text):
+                                    was_successful = True
+                                    break
+                            continue
+                        err_kind = gnx_provider_routing.classify_google_api_error(err_str)
+                        if err_kind == "quota":
+                            self._set_key_cooldown(api_key, self._extract_retry_delay_seconds(str(e), 3600))
+                            if i == max_retries - 1: last_error = RuntimeError(f"All keys exhausted (429). Last: {e}")
+                            continue
+                        elif err_kind == "invalid_key":
+                            self._set_key_cooldown(api_key, 86400 * 365)
+                            if i == max_retries - 1: last_error = RuntimeError(f"All keys blocked/invalid. Last: {e}")
+                            continue
+                        elif err_kind == "transient":
+                            if i == max_retries - 1: last_error = RuntimeError(f"Google API is currently unstable. Last: {e}")
+                            continue
+                        else:
+                            last_error = e
+                            break
+
+                if was_successful and not self._is_safety_refusal(result_text):
                     if is_degraded:
                         effective_auto_win = win_step
-                break
+                    break
+                elif ladder_idx < len(ladder) - 1 and not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and self._is_auto_window_retryable_error(last_error))):
+                    continue
+                else:
+                    if not self._has_executed_tools(tool_trace) and (self._is_safety_refusal(result_text) or (last_error and gnx_provider_routing.is_safety_error_text(last_error))):
+                        result_text = gnx_provider_routing.STOP_WORD_NOTICE
+                        was_successful = True
+                        last_error = None
+                        if is_degraded:
+                            effective_auto_win = win_step
+                    break
+        finally:
+            _THINKING_SINK.reset(_g_th_tok)
+            if google_thinking:
+                shared_live_state["thinking_steps"] = list(google_thinking)
         _elapsed = round(time.time() - _t_start, 1)
         if was_successful and not impersonation_mode:
+            if _tokens_in > 0 and hasattr(self, "_remember_chat_context_tokens"):
+                self._remember_chat_context_tokens(str(history_key), "google", int(_tokens_in) + int(_tokens_out or 0))
             self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
         try:
             if not was_successful: raise last_error or RuntimeError("Unknown generation error")
@@ -417,6 +440,8 @@ class ProvidersRequestMixin:
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
                 rich_attachments=shared_live_state.get("rich_attachments"),
                 bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
+                usage_meta=shared_live_state.get("usage_meta"),
+                thinking_steps=shared_live_state.get("thinking_steps"),
             )
         except Exception as e:
             await self._stop_live_callbacks(_live_trace_cb, _stream_cb)
@@ -590,6 +615,8 @@ class ProvidersRequestMixin:
             result_text = None
             last_generation_error = None
 
+            ng_thinking = []
+            _ng_th_tok = _THINKING_SINK.set(ng_thinking)
             try:
                 for ladder_idx, win_step in enumerate(ladder):
                     is_degraded = (ladder_idx > 0)
@@ -609,7 +636,28 @@ class ProvidersRequestMixin:
                             shared_live_state["text"] = ""
                             shared_live_state["busy"] = False
                             shared_live_state["last_body"] = ""
+                            shared_live_state["thinking_steps"] = []
+                            shared_live_state.pop("usage_meta", None)
+                            shared_live_state.pop("input_tokens", None)
+                            shared_live_state.pop("output_tokens", None)
+                            shared_live_state.pop("_reasoning_buf", None)
+                        ng_thinking.clear()
                         tool_trace = []
+                    if hasattr(self, "_seed_live_context_metrics"):
+                        persistent_sess = bool(
+                            provider in {"agy", "antigravity"}
+                            and not skip_conv_flag
+                            and getattr(self, "_agy_conversations", {}).get(history_key)
+                        )
+                        self._seed_live_context_metrics(
+                            shared_live_state,
+                            chat_key=str(history_key),
+                            provider=provider,
+                            model_hist=model_hist,
+                            sys_instruct=sys_instruct,
+                            prompt_text=(prompt_text or request_text_for_display),
+                            persistent_session=persistent_sess,
+                        )
 
                     try:
                         openai_messages = self._convert_google_history_to_openai(model_hist, sys_instruct)
@@ -619,15 +667,32 @@ class ProvidersRequestMixin:
                             if bridge_route == "text":
                                 cli_sys = self._bridge_system_prompt(chat_id, "text", sys_instruct or self._per_cli_system_prompt(provider), provider=provider)
                                 accumulated_prose = []
+                                live_bridge_trace = []
+
+                                async def _cli_on_step(cur):
+                                    if _live_trace_cb:
+                                        await _live_trace_cb([*(cur or ()), *live_bridge_trace])
+
+                                async def _bridge_on_step(cur):
+                                    live_bridge_trace[:] = list(cur or ())
+                                    if _live_trace_cb:
+                                        await _live_trace_cb([*tool_trace, *live_bridge_trace])
+
+                                _cli_step_cb = _cli_on_step if _live_trace_cb else None
+                                _bridge_step_cb = _bridge_on_step if _live_trace_cb else None
 
                                 async def ask_cli(followups):
-                                    nonlocal accumulated_prose
+                                    if followups and isinstance(shared_live_state, dict):
+                                        shared_live_state["text"] = ""
+                                        shared_live_state["had_text"] = False
 
                                     async def stream_wrapper(chunk_text, el):
                                         if _stream_cb:
                                             c_str = str(chunk_text or "")
                                             await _stream_cb(c_str, el)
 
+                                    if _stream_cb is not None and hasattr(_stream_cb, "state"):
+                                        stream_wrapper.state = _stream_cb.state
                                     cb_to_pass = stream_wrapper if _stream_cb else None
 
                                     if provider == "agy":
@@ -644,7 +709,7 @@ class ProvidersRequestMixin:
                                             files_for_step = cli_media_files or None
                                         return await self._cli_gen(
                                             provider, step, sys_p=cli_sys, file_paths=files_for_step, model_name=target_model, chat_id=chat_id, history=model_hist,
-                                            on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
+                                            on_chunk=cb_to_pass, on_step=_cli_step_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                         )
                                     sections = [] if provider in {"claude_code", "codex"} else [cli_sys]
                                     sections.append(prompt_text)
@@ -653,13 +718,13 @@ class ProvidersRequestMixin:
                                         for item in followups
                                     )
                                     return await self._cli_gen(
-                                        provider, "\n\n".join(sections), sys_p=cli_sys, file_paths=(cli_media_files or None), model_name=target_model, chat_id=chat_id, history=model_hist,
-                                        on_chunk=cb_to_pass, on_step=_live_trace_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
+                                        provider, "\n\n".join(sections), sys_p=cli_sys, file_paths=(None if followups else (cli_media_files or None)), model_name=target_model, chat_id=chat_id, history=model_hist,
+                                        on_chunk=cb_to_pass, on_step=_cli_step_cb, trace_sink=tool_trace, force_full_memory=force_full_memory, skip_conv=skip_conv_flag, keep_conversation=not ephemeral and memory_on
                                     )
 
                                 _priv_tok = _BRIDGE_PRIVATE.set(provider in PRIVACY_CLI_PROVIDERS)
                                 try:
-                                    res_text, bridge_trace = await self._bridge_text_loop(chat_id, request_text_for_display, ask_cli, on_step=_live_trace_cb, prose_sink=accumulated_prose)
+                                    res_text, bridge_trace = await self._bridge_text_loop(chat_id, request_text_for_display, ask_cli, on_step=_bridge_step_cb, prose_sink=accumulated_prose)
                                 finally:
                                     _BRIDGE_PRIVATE.reset(_priv_tok)
                                 tool_trace.extend(bridge_trace)
@@ -757,6 +822,9 @@ class ProvidersRequestMixin:
                     else:
                         raise last_generation_error or RuntimeError("Generation failed after auto-sliding retries")
             finally:
+                _THINKING_SINK.reset(_ng_th_tok)
+                if ng_thinking and not shared_live_state.get("thinking_steps"):
+                    shared_live_state["thinking_steps"] = ng_thinking
                 if provider in gnx_provider_routing.CLI_PROVIDERS:
                     for mf in cli_media_files:
                         with contextlib.suppress(Exception):
@@ -768,11 +836,21 @@ class ProvidersRequestMixin:
             _tokens_out = int(_usage.get("output_tokens") or 0)
             if provider in {"agy", "antigravity"} and (_tokens_in == 0 and _tokens_out == 0):
                 _agy_target_cid = getattr(self, "_agy_conversations", {}).get(history_key)
-                _ext_u = self._extract_agy_tokens(_agy_target_cid)
+                _turn_data = await asyncio.to_thread(self._extract_agy_turn_data, _agy_target_cid)
+                _ext_u = _turn_data.get("usage") or {}
                 if _ext_u:
+                    _usage = _ext_u
                     _tokens_in = int(_ext_u.get("input_tokens") or 0)
                     _tokens_out = int(_ext_u.get("output_tokens") or 0)
+                if _turn_data.get("thinking_steps") and not shared_live_state.get("thinking_steps"):
+                    shared_live_state["thinking_steps"] = _turn_data["thinking_steps"]
             if not impersonation_mode:
+                if _tokens_in > 0 and hasattr(self, "_remember_chat_context_tokens"):
+                    self._remember_chat_context_tokens(
+                        str(history_key),
+                        provider,
+                        int(_usage.get("context_tokens") or _tokens_in) + int(_tokens_out or 0),
+                    )
                 self._record_session_stats_turn(_elapsed, _tokens_in, _tokens_out)
             result_text, _ = self._extract_and_apply_ai_notes(
                 history_key, result_text, apply=self._is_memory_enabled(str(chat_id)) and not ephemeral)
@@ -807,6 +885,8 @@ class ProvidersRequestMixin:
                 window_fixed=bool(memory_slice) or bool(force_full_memory),
                 rich_attachments=shared_live_state.get("rich_attachments"),
                 bot_pm_draft=bool(shared_live_state.get("bot_pm_draft")),
+                usage_meta=_usage or shared_live_state.get("usage_meta"),
+                thinking_steps=shared_live_state.get("thinking_steps"),
             )
             return ""
         except Exception as e:
@@ -887,7 +967,7 @@ class ProvidersRequestMixin:
             json_mode=(str(response_mime_type or "").lower() == "application/json"),
             shared_max_tokens=shared_max_tokens,
             model_profile=str(self.config.get("model_profile") or ""),
-            reasoning_effort=str(self.config.get("reasoning_effort") or "medium"),
+            reasoning_effort=self._openai_reasoning_effort(),
             stream=stream,
             on_chunk=on_chunk,
             tools=tools,

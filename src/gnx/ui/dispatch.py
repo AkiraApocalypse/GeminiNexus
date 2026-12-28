@@ -175,6 +175,8 @@ class UiDispatchMixin:
         window_fixed: bool = False,
         rich_attachments: list = None,
         bot_pm_draft: bool = False,
+        usage_meta: dict | None = None,
+        thinking_steps=None,
     ):
         await self._refresh_dynamic_placeholders()
         text_to_send = self._compose_response_html(
@@ -189,13 +191,26 @@ class UiDispatchMixin:
             attempt=attempt,
             search_icon=search_icon,
             tool_trace=tool_trace,
+            usage_meta=usage_meta,
+            thinking_steps=thinking_steps,
         )
+        think_uid = ""
+        if (
+            thinking_steps
+            and self.config.get("thinking_preview", True)
+            and self.config.get("interactive_buttons", True)
+            and hasattr(self, "_thinking_was_truncated")
+            and self._thinking_was_truncated(thinking_steps)
+            and hasattr(self, "_thinking_store")
+        ):
+            think_uid = self._thinking_store(thinking_steps, chat_id=chat_id)
         buttons = (
             self._get_inline_buttons(
                 chat_id,
                 base_message_id,
                 orch_trace_uid=orch_trace_uid,
                 orch_contrib_count=orch_contrib_count,
+                think_uid=think_uid or None,
             )
             if self.config.get("interactive_buttons", True)
             else None
@@ -208,6 +223,9 @@ class UiDispatchMixin:
         if orch_trace_uid and hasattr(self, "_orch_trace_cache") and orch_trace_uid in self._orch_trace_cache:
             self._orch_trace_cache[orch_trace_uid]["final_html"] = text_to_send
             self._orch_trace_cache[orch_trace_uid]["markup"] = buttons
+        if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+            self._thinking_cache[think_uid]["final_html"] = text_to_send
+            self._thinking_cache[think_uid]["markup"] = buttons
         target = status_msg or call
         staged_attachments = []
         seen_att_ids = set()
@@ -246,6 +264,8 @@ class UiDispatchMixin:
                     inline_buttons=inline,
                     inline_place=place,
                     attachments=staged_attachments or None,
+                    usage_meta=usage_meta,
+                    thinking_steps=thinking_steps,
                 )
 
             refused = self.__dict__.setdefault("_rich_refused_places", set())
@@ -280,10 +300,16 @@ class UiDispatchMixin:
             if sent and failed:
                 refused.update(p for p in failed if p != "end")
             if sent:
+                final_registered_btns = list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons
                 if target is not None:
-                    self._rich_register_unit_buttons(target, list(rich_buttons or []) + inline_rows if inline_rows else rich_buttons)
+                    self._rich_register_unit_buttons(target, final_registered_btns)
                 if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                     self._orch_trace_cache[orch_trace_uid]["final_rich"] = rich_md
+                if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                    self._thinking_cache[think_uid]["final_rich"] = rich_md
+                    self._thinking_cache[think_uid]["markup"] = final_registered_btns
+                    self._thinking_cache[think_uid]["attachments"] = list(staged_attachments) if staged_attachments else None
+                    self._thinking_cache[think_uid]["noautolink"] = rich_noautolink
                 return
         if staged_attachments:
             ids_pat = "|".join(re.escape(str(a["id"])) for a in staged_attachments)
@@ -314,6 +340,8 @@ class UiDispatchMixin:
                     attempt=attempt,
                     search_icon=search_icon,
                     tool_trace=tool_trace,
+                    usage_meta=usage_meta,
+                    thinking_steps=thinking_steps,
                 )
                 if low_line:
                     text_to_send += f"\n\n{low_line}"
@@ -418,6 +446,8 @@ class UiDispatchMixin:
         if html_buttons is not None and inline_rows:
             themed_extra = self._theme_buttons(inline_rows) or inline_rows
             html_buttons.extend(list(r) for r in themed_extra if r)
+        if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}) and rendered_total <= 4000:
+            self._thinking_cache[think_uid]["markup"] = html_buttons
         if rendered_total <= 4000:
             if self._is_bot_pm_chat(chat_id, bot_pm_draft=bot_pm_draft) and target is None:
                 await self._send_bot_pm_html_fallback(text_to_send, reply_markup=html_buttons)
@@ -429,6 +459,29 @@ class UiDispatchMixin:
                 if staged_attachments:
                     await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
                 return
+
+        if (
+            not think_uid
+            and thinking_steps
+            and self.config.get("thinking_preview", True)
+            and self.config.get("interactive_buttons", True)
+            and hasattr(self, "_thinking_store")
+        ):
+            think_uid = self._thinking_store(thinking_steps, chat_id=chat_id)
+            if think_uid:
+                rebuilt = self._get_inline_buttons(
+                    chat_id,
+                    base_message_id,
+                    orch_trace_uid=orch_trace_uid,
+                    orch_contrib_count=orch_contrib_count,
+                    think_uid=think_uid,
+                )
+                if low_line and rebuilt is not None and low_rows:
+                    rebuilt = self._theme_buttons(low_rows) + rebuilt
+                html_buttons = [list(r) for r in rebuilt] if rebuilt is not None else None
+                if html_buttons is not None and inline_rows:
+                    themed_extra = self._theme_buttons(inline_rows) or inline_rows
+                    html_buttons.extend(list(r) for r in themed_extra if r)
 
         is_min = self._is_minimal_layout()
         mem_clean_hint = re.sub(r'<[^>]+>', '', str(mem_indicator or '')).strip()
@@ -496,6 +549,7 @@ class UiDispatchMixin:
                     "pin_tool": bool(pin_tool_log),
                     "orch_uid": orch_trace_uid or "",
                     "orch_count": int(orch_contrib_count or 0),
+                    "think_uid": think_uid or "",
                     "private": bool(private),
                     "window_used": window_used,
                     "window_fixed": bool(window_fixed),
@@ -503,6 +557,8 @@ class UiDispatchMixin:
             )
             if orch_trace_uid and orch_trace_uid in (getattr(self, "_orch_trace_cache", None) or {}):
                 self._orch_trace_cache[orch_trace_uid]["pager_uid"] = uid
+            if think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                self._thinking_cache[think_uid]["pager_uid"] = uid
             await self._render_page(uid, 0, target)
             if staged_attachments:
                 await self._deliver_rich_attachments_fallback(chat_id, base_message_id, staged_attachments, bot_pm_draft=bot_pm_draft)
@@ -514,6 +570,9 @@ class UiDispatchMixin:
             if len(chunks) == 1 and tool_html and self._rendered_len(part0_text) + self._rendered_len(tool_html) + 2 <= 4000:
                 part0_text += f"\n\n{tool_html}"
             part0_text = self._clamp_rendered_html(part0_text, 4000)
+            if len(chunks) == 1 and think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                self._thinking_cache[think_uid]["final_html"] = part0_text
+                self._thinking_cache[think_uid]["markup"] = html_buttons
 
             await _safe_send_with_fallbacks(part0_text, markup=html_buttons if len(chunks) == 1 else None)
 
@@ -526,6 +585,9 @@ class UiDispatchMixin:
                     chunk_text += f"\n\n{tool_html}"
                 chunk_text = self._clamp_rendered_html(chunk_text, 4000)
                 btn = html_buttons if is_last else None
+                if is_last and think_uid and think_uid in (getattr(self, "_thinking_cache", None) or {}):
+                    self._thinking_cache[think_uid]["final_html"] = chunk_text
+                    self._thinking_cache[think_uid]["markup"] = html_buttons
                 try:
                     target_peer = chat_id or (getattr(status_msg, "chat_id", None) if status_msg else None)
                     if target_peer:

@@ -72,10 +72,19 @@ class BridgeProtocolMixin:
             or "send"
         )
 
+    _HEROKU_EVAL_ONLY_ACTIONS = frozenset({"telegram_eval", "telegram_ask_user", "telegram_rich_attach"})
+
+    def _is_heroku_eval_only_mode(self) -> bool:
+        return (
+            self._get_codex_tg_bridge_mode() == "eval"
+            and bool(self.config.get("bridge_eval", False))
+            and sys.platform not in ("win32", "cygwin")
+        )
+
     def _bridge_route_blockers(self, name: str) -> list:
         option = f"{self._hint('cfg', html=False)} GeminiNexus"
         missing = []
-        if not self.config.get("bridge_enabled", False):
+        if not self.config.get("bridge_enabled", False) and self._get_codex_tg_bridge_mode() != "eval":
             missing.append(f"включить мост ({option} bridge_enabled)")
         if name == "custom" and not self.config.get("Custom_bridge", False):
             missing.append(f"разрешить мост своему серверу ({option} Custom_bridge)")
@@ -86,13 +95,15 @@ class BridgeProtocolMixin:
 
     def _bridge_script_blockers(self, provider: str = None) -> list:
         name = self._normalize_provider_name(provider) if provider else ""
+        if self._get_codex_tg_bridge_mode() == "eval":
+            return ["режим моста eval (скрипты недоступны, доступен только telegram_eval)"]
         missing = self._bridge_route_blockers(name)
         if not self.config.get("bridge_script", True):
             missing.append("включить «Скрипты в мосте»")
         if not sys.platform.startswith("linux"):
             missing.append("Linux или WSL: на других системах скрипты не работают")
         if "telegram_script" in self._bridge_disabled_builtins():
-            missing.append(f"включить session.script.run в списке инструментов ({self._hint('gmcp', html=False)})")
+            missing.append(f"включить session.script.run в списке инструментов ({self._hint('ggen mcp', html=False)})")
         return missing
 
     def _bridge_disabled_builtins(self) -> set:
@@ -110,26 +121,29 @@ class BridgeProtocolMixin:
         if sys.platform in ("win32", "cygwin"):
             missing.append("Linux или WSL: на чистой Windows eval не работает")
         mode = self._get_codex_tg_bridge_mode()
-        if mode not in {"full", "skip_full"}:
-            missing.append(f"режим моста full (сейчас {mode}: {option} bridge_mode)")
+        if mode not in {"full", "skip_full", "eval"}:
+            missing.append(f"режим моста full или eval (сейчас {mode}: {option} bridge_mode)")
         return missing
 
     def _get_codex_tg_allowed_actions(self, mode: str = None) -> set:
         current_mode = mode or self._get_codex_tg_bridge_mode()
-        full_modes = {"full", "skip_full"}
-        allowed = set(CODEX_TG_META_ACTIONS)
-        if current_mode in {"send", "manage", *full_modes}:
-            allowed.update(CODEX_TG_SEND_ACTIONS)
-        if current_mode in {"manage", *full_modes}:
-            allowed.update(CODEX_TG_MANAGE_ACTIONS)
-        if current_mode in full_modes:
-            allowed.update(CODEX_TG_CONTACT_ACTIONS)
-            allowed.update(CODEX_TG_SELF_ACTIONS)
-            allowed.update(
-                canonical
-                for canonical in CODEX_TG_ACTION_ALIASES.values()
-                if isinstance(canonical, str) and canonical.startswith("telegram_")
-            )
+        if current_mode == "eval":
+            allowed = set(self._HEROKU_EVAL_ONLY_ACTIONS)
+        else:
+            full_modes = {"full", "skip_full"}
+            allowed = set(CODEX_TG_META_ACTIONS)
+            if current_mode in {"send", "manage", *full_modes}:
+                allowed.update(CODEX_TG_SEND_ACTIONS)
+            if current_mode in {"manage", *full_modes}:
+                allowed.update(CODEX_TG_MANAGE_ACTIONS)
+            if current_mode in full_modes:
+                allowed.update(CODEX_TG_CONTACT_ACTIONS)
+                allowed.update(CODEX_TG_SELF_ACTIONS)
+                allowed.update(
+                    canonical
+                    for canonical in CODEX_TG_ACTION_ALIASES.values()
+                    if isinstance(canonical, str) and canonical.startswith("telegram_")
+                )
         disabled_custom = self._bridge_disabled_builtins()
         if not self.config.get("bridge_eval", False) or sys.platform in ("win32", "cygwin"):
             allowed.discard("telegram_eval")
@@ -626,6 +640,17 @@ class BridgeProtocolMixin:
         return calls
 
     def _build_agent_tool_registry_prompt(self) -> str:
+        if self._is_heroku_eval_only_mode():
+            writes = ("a few plain writes (message, edit, reaction, mark read; up to 5 per run) also run at once, "
+                      "anything else asks the owner for a button" if self._is_yolo_active()
+                      else "the first write asks the owner for a button")
+            return (
+                "[HEROKU_EVAL_MODE]: Standalone sandboxed Heroku eval only (the full Telegram bridge is disabled). "
+                "Use telegram_eval / session.command.eval (args: code, timeout=1..300) for Telegram tasks. "
+                "Available sandbox names: client, message, reply, chat_id, target, answer, resolve_peer, functions, types. "
+                f"Reads run at once; {writes}. Never print or send secrets, tokens or sessions. "
+                "You may also ask the owner with session.ask_user(question, options) or stage files with telegram_rich_attach."
+            )
         if not self.config.get("bridge_enabled"):
             return ""
         prompt = (

@@ -187,7 +187,7 @@ class BridgeIpcMixin:
             {
                 "name": "telegram_memory_search",
                 "session_name": "session.memory.search",
-                "description": "Search archival vector memory chapters (.gthemes) via embeddings/FTS5 or read specific pair ranges outside sliding window.",
+                "description": "Search archival vector memory chapters (.gmem themes) via embeddings/FTS5 or read specific pair ranges outside sliding window.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -202,24 +202,25 @@ class BridgeIpcMixin:
             }
         ]
         seen = {t["name"] for t in mcp_tools}
-        for tool in fallback_tools:
-            if tool["name"] in specs and tool["name"] not in allowed:
-                continue
-            if tool["name"] not in seen:
-                mcp_tools.append(tool)
-                seen.add(tool["name"])
-        mgr = getattr(self, "custom_mcp", None)
-        if mgr:
-            for ctool in mgr.get_active_tools():
-                if ctool["name"] in seen:
+        if mode != "eval":
+            for tool in fallback_tools:
+                if tool["name"] in specs and tool["name"] not in allowed:
                     continue
-                seen.add(ctool["name"])
-                mcp_tools.append({
-                    "name": ctool["name"],
-                    "session_name": f"custom.{ctool['name']}",
-                    "description": f"[Custom {ctool.get('kind', 'http')}] {ctool.get('description', '')}".strip(),
-                    "inputSchema": ctool.get("inputSchema") or {"type": "object", "properties": {}, "required": []},
-                })
+                if tool["name"] not in seen:
+                    mcp_tools.append(tool)
+                    seen.add(tool["name"])
+            mgr = getattr(self, "custom_mcp", None)
+            if mgr:
+                for ctool in mgr.get_active_tools():
+                    if ctool["name"] in seen:
+                        continue
+                    seen.add(ctool["name"])
+                    mcp_tools.append({
+                        "name": ctool["name"],
+                        "session_name": f"custom.{ctool['name']}",
+                        "description": f"[Custom {ctool.get('kind', 'http')}] {ctool.get('description', '')}".strip(),
+                        "inputSchema": ctool.get("inputSchema") or {"type": "object", "properties": {}, "required": []},
+                    })
         return {
             "format": "telegram_bridge_mcp",
             "version": "1.0.0",

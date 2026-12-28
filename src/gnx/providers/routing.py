@@ -11,6 +11,7 @@ import re
 import tempfile
 from typing import Any, Callable, List, Optional, Tuple
 
+from gnx.proc_utils import SUBPROCESS_GROUP_KWARGS, communicate_or_kill
 from gnx.media import ffinput as gnx_ffinput
 
 OPENAI_COMPAT_OR_CLI_PROVIDERS = frozenset(
@@ -247,7 +248,7 @@ def _optimize_and_write_cli_temp_sync(
     ) as tmp_f:
         tmp_f.write(data)
         tmp_path = tmp_f.name
-    os.chmod(tmp_path, 0o644)
+    os.chmod(tmp_path, 0o600)
     return tmp_path
 
 
@@ -270,6 +271,7 @@ async def prepare_cli_media_and_prompt(
     )
     media_labels: List[str] = []
     cli_media_files: List[str] = []
+    seen_media_hashes = set()
 
     for part in current_turn_parts or ():
         if isinstance(part, str) or not getattr(part, "inline_data", None):
@@ -279,6 +281,13 @@ async def prepare_cli_media_and_prompt(
         if not data:
             media_labels.append(_media_fallback_label(mime))
             continue
+        import hashlib
+        blob_key = await asyncio.to_thread(
+            lambda m=mime.lower(), d=data: (m, hashlib.sha256(bytes(d)).hexdigest())
+        )
+        if blob_key in seen_media_hashes:
+            continue
+        seen_media_hashes.add(blob_key)
         ext = _media_extension_for_mime(mime)
         try:
             tmp_path = await asyncio.to_thread(
@@ -292,69 +301,76 @@ async def prepare_cli_media_and_prompt(
             first_new = len(cli_media_files)
             cli_media_files.append(tmp_path)
             if tmp_path.endswith(".mp4"):
-                with contextlib.suppress(Exception):
-                    audio_fd, audio_name = tempfile.mkstemp(
-                        suffix=".mp3", prefix="gemini_cli_audio_", dir="/tmp"
-                    )
-                    os.close(audio_fd)
-                    proc_ea = None
-                    try:
-                        only = await asyncio.to_thread(gnx_ffinput.input_args, tmp_path)
-                        if only is None:
-                            raise ValueError("not a media format")
-                        proc_ea = await asyncio.create_subprocess_exec(
-                            "ffmpeg",
-                            "-y",
-                            "-v",
-                            "error",
-                            *only,
-                            "-i",
-                            tmp_path,
-                            "-vn",
-                            "-c:a",
-                            "libmp3lame",
-                            "-q:a",
-                            "4",
-                            audio_name,
-                            stdout=asyncio.subprocess.DEVNULL,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        await asyncio.wait_for(proc_ea.communicate(), timeout=8)
-                        if (
-                            proc_ea.returncode == 0
-                            and await asyncio.to_thread(os.path.exists, audio_name)
-                            and await asyncio.to_thread(os.path.getsize, audio_name) > 1000
-                        ):
-                            await asyncio.to_thread(os.chmod, audio_name, 0o644)
-                            cli_media_files.append(audio_name)
-                    finally:
-                        if proc_ea is not None and proc_ea.returncode is None:
-                            with contextlib.suppress(Exception):
-                                proc_ea.kill()
-                                await proc_ea.wait()
-                        if audio_name not in cli_media_files:
-                            with contextlib.suppress(OSError):
-                                os.remove(audio_name)
-                frames_needed = (
-                    video_frames_only
-                    or not frames_only_over
-                    or await asyncio.to_thread(os.path.getsize, tmp_path) > frames_only_over
+                oversized = bool(
+                    frames_only_over
+                    and await asyncio.to_thread(os.path.getsize, tmp_path) > frames_only_over
                 )
+                drop_mp4 = bool(video_frames_only or oversized)
+                frames_needed = bool(drop_mp4 or not frames_only_over)
+                got_audio = False
+                got_frames = 0
+                if frames_needed:
+                    with contextlib.suppress(Exception):
+                        audio_fd, audio_name = tempfile.mkstemp(
+                            suffix=".mp3", prefix="gemini_cli_audio_", dir="/tmp"
+                        )
+                        os.close(audio_fd)
+                        try:
+                            only = await asyncio.to_thread(gnx_ffinput.input_args, tmp_path)
+                            if only is None:
+                                raise ValueError("not a media format")
+                            proc_ea = await asyncio.create_subprocess_exec(
+                                "ffmpeg",
+                                "-y",
+                                "-v",
+                                "error",
+                                *only,
+                                "-i",
+                                tmp_path,
+                                "-vn",
+                                "-c:a",
+                                "libmp3lame",
+                                "-q:a",
+                                "4",
+                                audio_name,
+                                stdout=asyncio.subprocess.DEVNULL,
+                                stderr=asyncio.subprocess.DEVNULL,
+                                **SUBPROCESS_GROUP_KWARGS,
+                            )
+                            await communicate_or_kill(proc_ea, 8)
+                            if (
+                                proc_ea.returncode == 0
+                                and await asyncio.to_thread(os.path.exists, audio_name)
+                                and await asyncio.to_thread(os.path.getsize, audio_name) > 1000
+                            ):
+                                await asyncio.to_thread(os.chmod, audio_name, 0o600)
+                                cli_media_files.append(audio_name)
+                                got_audio = True
+                        finally:
+                            if audio_name not in cli_media_files:
+                                with contextlib.suppress(OSError):
+                                    os.remove(audio_name)
                 if extract_video_keyframes_fn is not None and frames_needed:
                     with contextlib.suppress(Exception):
                         kfs = await extract_video_keyframes_fn(tmp_path, count=4)
                         if kfs:
                             cli_media_files.extend(kfs)
-                if video_frames_only:
+                            got_frames = len(kfs)
+                if drop_mp4:
                     for path in [p for p in cli_media_files[first_new:] if p == tmp_path]:
                         cli_media_files.remove(path)
                         with contextlib.suppress(Exception):
                             await asyncio.to_thread(os.remove, path)
-                    kept = len(cli_media_files) - first_new
-                    media_labels.append(
-                        f"[Видео: переданы кадры и звуковая дорожка ({kept} файл.) - режим памяти «лёгкий»]"
-                        if kept else "[Видео не передано: режим памяти «лёгкий», кадры извлечь не удалось]"
-                    )
+                    parts_desc = []
+                    if got_frames:
+                        parts_desc.append(f"кадры ({got_frames})")
+                    if got_audio:
+                        parts_desc.append("аудиодорожка")
+                    prefix = "режим памяти «лёгкий»" if video_frames_only else "видео слишком большое"
+                    if parts_desc:
+                        media_labels.append(f"[Видео ({prefix}): переданы {' и '.join(parts_desc)}]")
+                    else:
+                        media_labels.append(f"[Видео не передано ({prefix}): кадры и аудио извлечь не удалось]")
         except Exception as exc:
             if logger is not None:
                 logger.warning("Failed to save CLI media temp file: %s", exc)

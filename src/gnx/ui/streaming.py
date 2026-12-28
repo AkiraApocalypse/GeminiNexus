@@ -1,36 +1,144 @@
 """Ответ по мере генерации."""
 
 import re
+import html
+import json
 import time
 import asyncio
 import contextlib
+from ..base import _scrub_secrets
+
+_BRIDGE_JSON_KEY_RE = re.compile(r'\{\s*"(?:action|telegram_action)"\s*:')
+_ACTIVE_STEP_STATUSES = frozenset({"running", "executing", "thinking", "pending", "in_progress"})
 
 
 class UiStreamingMixin:
     @staticmethod
     def _estimate_live_tokens(text: str) -> int:
         raw = str(text or "")
-        return max(1, int(len(raw) / 3.5)) if raw else 0
+        return max(1, int(len(raw.encode("utf-8")) / 3.5)) if raw else 0
+
+    @classmethod
+    def _estimate_history_context_tokens(cls, history, sys_instruct: str = "") -> int:
+        total = cls._estimate_live_tokens(sys_instruct) if sys_instruct else 0
+        if not history:
+            return total
+        for item in history:
+            if isinstance(item, str):
+                total += cls._estimate_live_tokens(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                total += cls._estimate_live_tokens(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += cls._estimate_live_tokens(part["text"])
+                    elif isinstance(part, str):
+                        total += cls._estimate_live_tokens(part)
+            parts = item.get("parts")
+            if isinstance(parts, list):
+                for part in parts:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += cls._estimate_live_tokens(part["text"])
+                    elif isinstance(part, str):
+                        total += cls._estimate_live_tokens(part)
+                    elif hasattr(part, "text") and isinstance(getattr(part, "text", None), str):
+                        total += cls._estimate_live_tokens(part.text)
+        return total
+
+    def _remember_chat_context_tokens(self, chat_key: str, provider: str, total_ctx: int) -> None:
+        val = int(total_ctx or 0)
+        if val <= 0 or not chat_key:
+            return
+        cache = self.__dict__.setdefault("_last_chat_context_tokens", {})
+        key = (str(chat_key), str(self._normalize_provider_name(provider) if hasattr(self, "_normalize_provider_name") else provider or ""))
+        if key in cache:
+            cache.pop(key, None)
+        cache[key] = val
+        while len(cache) > 256:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+
+    def _get_chat_context_tokens(self, chat_key: str, provider: str) -> int:
+        if not chat_key:
+            return 0
+        cache = getattr(self, "_last_chat_context_tokens", None) or {}
+        norm_p = str(self._normalize_provider_name(provider) if hasattr(self, "_normalize_provider_name") else provider or "")
+        return int(cache.get((str(chat_key), norm_p), 0) or 0)
+
+    def _seed_live_context_metrics(
+        self,
+        shared_state: dict,
+        *,
+        chat_key: str,
+        provider: str,
+        model_hist,
+        sys_instruct: str,
+        prompt_text: str,
+        persistent_session: bool = False,
+    ) -> None:
+        if not isinstance(shared_state, dict):
+            return
+        fresh_in = self._estimate_live_tokens(prompt_text)
+        hist_est = self._estimate_history_context_tokens(model_hist, sys_instruct)
+        if persistent_session:
+            prior_ctx = max(self._get_chat_context_tokens(chat_key, provider), hist_est)
+        else:
+            prior_ctx = hist_est
+        est_in = prior_ctx + fresh_in
+        if est_in > 0:
+            shared_state["est_input_tokens"] = est_in
+            shared_state["est_usage_meta"] = {
+                "context_tokens": est_in,
+                "prior_context_tokens": prior_ctx,
+                "fresh_input_tokens": fresh_in,
+                "estimated": True,
+            }
 
     def _clean_stream_chunk(self, text: str) -> str:
         raw = str(text or "")
         if not raw:
             return ""
         cleaned = self._strip_bridge_json_from_text(raw)
-        if "```json" in cleaned:
-            cleaned = cleaned.split("```json")[0]
-        elif "```" in cleaned and cleaned.count("```") % 2 == 1:
+        if "```" in cleaned and cleaned.count("```") % 2 == 1:
             idx = cleaned.rfind("```")
-            rest = cleaned[idx+3:].strip()
-            if rest.startswith("{") or "action" in rest or rest.lower().startswith("json"):
+            rest = cleaned[idx + 3:].strip()
+            rest_low = rest.lower()
+            if (
+                not rest
+                or rest.startswith("{")
+                or "action" in rest
+                or "json".startswith(rest_low)
+                or rest_low.startswith("json")
+            ):
                 cleaned = cleaned[:idx]
-        match = re.search(r'\{\s*"(?:action|telegram_action)"[^\}]*$', cleaned)
-        if match:
-            cleaned = cleaned[:match.start()]
-        cleaned = cleaned.strip()
-        if not cleaned and "action" in raw:
-            cleaned = self._sanitize_raw_action_leak(raw).strip()
-        return cleaned
+        if cleaned.strip() in {"`", "``"}:
+            return ""
+        decoder = json.JSONDecoder()
+        pos = 0
+        while True:
+            match = _BRIDGE_JSON_KEY_RE.search(cleaned, pos)
+            if not match:
+                break
+            try:
+                obj, end = decoder.raw_decode(cleaned, match.start())
+            except (json.JSONDecodeError, ValueError):
+                cleaned = cleaned[:match.start()]
+                break
+            if isinstance(obj, dict) and (obj.get("action") or obj.get("telegram_action")):
+                cleaned = cleaned[:match.start()] + cleaned[end:]
+                pos = match.start()
+            else:
+                pos = match.end()
+        last_brace = cleaned.rfind("{")
+        if last_brace != -1:
+            after_norm = re.sub(r"\s+", "", cleaned[last_brace + 1:])
+            if not after_norm or any(k.startswith(after_norm) for k in ('"action":', '"telegram_action":')):
+                cleaned = cleaned[:last_brace]
+        return cleaned.strip()
 
     async def _resolve_status_msg(self, status_msg=None, status_task=None, chat_id=None):
         if status_msg is not None:
@@ -123,12 +231,23 @@ class UiStreamingMixin:
             state["pending"] = False
             try:
                 state["ts"] = time.time()
-                cur_text = str(state.get("text") or "").strip()
+                cur_text = _scrub_secrets(str(state.get("text") or "").strip())
                 cur_trace = state.get("trace") or []
+                cur_thinking = state.get("thinking_steps") or []
+                real_in = int(state.get("input_tokens") or 0)
+                if real_in > 0:
+                    live_in = real_in
+                    cur_usage_meta = state.get("usage_meta") if isinstance(state.get("usage_meta"), dict) else None
+                else:
+                    live_in = int(state.get("est_input_tokens") or 0)
+                    cur_usage_meta = (
+                        state.get("est_usage_meta")
+                        if isinstance(state.get("est_usage_meta"), dict)
+                        else (state.get("usage_meta") if isinstance(state.get("usage_meta"), dict) else None)
+                    )
                 res_text = cur_text if cur_text else ("<i>агент выполняет действия...</i>" if cur_trace else "<i>думаю...</i>")
                 calc_elapsed = round(state.get("last_elapsed") or (state["ts"] - (state.get("t_start") or state["ts"])), 1)
                 cur_mem = state.get("mem_indicator", mem_indicator)
-                live_in = int(state.get("input_tokens") or 0)
                 live_out = int(state.get("output_tokens") or 0) or (self._estimate_live_tokens(cur_text) if cur_text else 0)
                 if use_bot_draft and state.get("draft_id") and self._rich_enabled():
                     rich_live = self._compose_rich_markdown(
@@ -136,20 +255,27 @@ class UiStreamingMixin:
                         mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
                         ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
-                        omit_empty_placeholder=True,
+                        omit_empty_placeholder=True, usage_meta=cur_usage_meta, thinking_steps=cur_thinking,
                     )
                     if rich_live:
                         active_step = next(
                             (
                                 str(x.get("action") or "").strip()
-                                for x in reversed(cur_trace[-2:])
-                                if isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
+                                for x in reversed(cur_trace)
+                                if isinstance(x, dict) and str(x.get("status") or "").lower() in _ACTIVE_STEP_STATUSES
                             ),
                             "",
                         )
                         thinking_note = ""
                         if active_step:
-                            thinking_note = f"<tg-thinking>выполняю: {active_step}…</tg-thinking>"
+                            safe_step = html.escape(_scrub_secrets(active_step), quote=False)
+                            thinking_note = f"<tg-thinking>выполняю: {safe_step}…</tg-thinking>"
+                        elif cur_thinking and not cur_text and self.config.get("thinking_preview", True):
+                            last_th = cur_thinking[-1]
+                            if isinstance(last_th, dict):
+                                th_prev = html.escape(_scrub_secrets(" ".join(str(last_th.get("text") or "").split()))[:90], quote=False)
+                                th_title = html.escape(_scrub_secrets(str(last_th.get("title") or "анализ"))[:30], quote=False)
+                                thinking_note = f"<tg-thinking>Шаг {last_th.get('step', len(cur_thinking))} · {th_title}: {th_prev}…</tg-thinking>"
                         elif not cur_text:
                             thinking_note = "<tg-thinking>формирую ответ…</tg-thinking>" if cur_trace else "<tg-thinking>выполняю запрос…</tg-thinking>"
                         draft_md = rich_live
@@ -175,6 +301,7 @@ class UiStreamingMixin:
                         mem_indicator=cur_mem, elapsed=calc_elapsed, input_tokens=live_in, output_tokens=live_out,
                         attempt=attempt, search_icon=search_icon or "", tool_trace=cur_trace, live=True,
                         ask=state.get("ask"), confirm=state.get("confirm"), attachments=state.get("rich_attachments"),
+                        usage_meta=cur_usage_meta, thinking_steps=cur_thinking,
                     )
                     if rich_live:
                         if state.get("stopped") or rich_live == state.get("last_body"):
@@ -201,6 +328,8 @@ class UiStreamingMixin:
                     tool_trace=cur_trace,
                     live=bool(cur_trace),
                     streaming=True,
+                    usage_meta=cur_usage_meta,
+                    thinking_steps=cur_thinking,
                 )
                 if self._rendered_len(live_body) > 3900:
                     overflow = self._rendered_len(live_body) - 3750
@@ -220,6 +349,8 @@ class UiStreamingMixin:
                         tool_trace=cur_trace,
                         live=bool(cur_trace),
                         streaming=True,
+                        usage_meta=cur_usage_meta,
+                        thinking_steps=cur_thinking,
                     )
                 if state.get("stopped") or live_body == state.get("last_body"):
                     return
@@ -254,7 +385,8 @@ class UiStreamingMixin:
             finally:
                 state["busy"] = False
                 if not state.get("stopped") and state.get("pending"):
-                    if not state.get("task") or state["task"].done():
+                    cur_task = asyncio.current_task()
+                    if not state.get("task") or state["task"].done() or state["task"] is cur_task:
                         async def _catchup():
                             await asyncio.sleep(max(0.1, interval - (time.time() - state.get("ts", 0.0))))
                             if not state.get("stopped") and state.get("pending"):
@@ -297,14 +429,18 @@ class UiStreamingMixin:
                 state["output_tokens"] = max(int(state.get("output_tokens") or 0), int(output_tokens))
             if not state.get("t_start"):
                 state["t_start"] = time.time() - max(0.0, elapsed)
-            clean = self._clean_stream_chunk(partial_text)
-            if not clean and not state.get("text"):
+            if not str(partial_text or "").strip():
                 return
-            if clean:
-                state["text"] = clean
+            clean = self._clean_stream_chunk(partial_text)
+            if not clean:
+                if state.get("text"):
+                    state["text"] = ""
+                    state["had_text"] = False
+                return
+            state["text"] = clean
             state["last_elapsed"] = elapsed
             force_first = False
-            if clean and not state.get("had_text") and len(clean) >= 8:
+            if not state.get("had_text") and len(clean) >= 8:
                 state["had_text"] = True
                 force_first = True
             await runner(force=force_first)
@@ -368,9 +504,12 @@ class UiStreamingMixin:
                 return
             state["trace"] = list(current_trace) if current_trace else []
             is_active = any(
-                isinstance(x, dict) and str(x.get("status") or "").lower() in {"running", "executing", "thinking", "pending"}
-                for x in state["trace"][-2:]
+                isinstance(x, dict) and str(x.get("status") or "").lower() in _ACTIVE_STEP_STATUSES
+                for x in state["trace"]
             )
+            if is_active:
+                state["text"] = ""
+                state["had_text"] = False
             await runner(force=is_active)
 
         async def stop():

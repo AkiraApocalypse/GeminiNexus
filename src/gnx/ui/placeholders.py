@@ -45,6 +45,10 @@ def build_header_variables(
     attempt: int = 1,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    cached_tokens: int = 0,
+    prior_context_tokens: Optional[int] = None,
+    fresh_input_tokens: Optional[int] = None,
+    thinking_tokens: int = 0,
     tool_count: int = 0,
     memory_hint: str = "",
     divider: str = "",
@@ -54,6 +58,10 @@ def build_header_variables(
     in_tok = int(input_tokens or 0)
     out_tok = int(output_tokens or 0)
     tot_tok = in_tok + out_tok
+    raw_prior = prior_context_tokens if prior_context_tokens is not None else cached_tokens
+    ctx_tok = min(in_tok, max(0, int(raw_prior or 0)))
+    fresh_tok = max(0, int(fresh_input_tokens)) if fresh_input_tokens is not None else max(0, in_tok - ctx_tok)
+    think_tok = max(0, int(thinking_tokens or 0))
     elapsed_f = float(elapsed or 0.0)
     if ping_ms is not None:
         ping_val = str(round(float(ping_ms), 3))
@@ -79,8 +87,11 @@ def build_header_variables(
         "attempt": str(int(attempt or 1)),
         "in_tokens": str(in_tok),
         "tok_in": str(in_tok),
+        "fresh_in_tokens": str(fresh_tok),
+        "ctx_tokens": str(ctx_tok),
         "out_tokens": str(out_tok),
         "tok_out": str(out_tok),
+        "thinking_tokens": str(think_tok),
         "total_tokens": str(tot_tok),
         "tokens": str(tot_tok),
         "tools": str(int(tool_count or 0)),

@@ -9,13 +9,12 @@ import asyncio
 import logging
 import hashlib
 import contextlib
-import subprocess
-import signal
 import functools
 import contextvars
 import dataclasses
 from heroku import loader
 from gnx import log_name as gnx_log_name, paths as gnx_paths
+from gnx.proc_utils import communicate_or_kill, kill_process_tree as _kill_process_tree
 
 
 try:
@@ -192,11 +191,16 @@ _NOT_A_BLANK = (r"(?!(?:(?:(?!" + _BLANK_WORD + r"(?![A-Za-z0-9]))[A-Za-z]+|\d+)
                 + r"(?![A-Za-z0-9])(?:[_\-.](?:[A-Za-z]+|\d+))*(?![A-Za-z0-9_\-.=]))")
 _SESSION_FILE_RE = re.compile(r"(?<![\w./\-])[\w./\-]*(?:heroku|hikka)-\d{5,}\.session\b")
 _PHONE_RE = re.compile(r"(\bphone_number\b[\"']?\s*[:=]\s*[\"']?)\+?\d{10,15}\b", re.IGNORECASE)
+_CRED_URL_RE = re.compile(r"((?:https?|socks[45]h?|postgres(?:ql)?|mysql|redis|amqp|ftp)://)[^/\s@:\"':]+:[^/\s@]+@")
 _SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
     re.compile(_NO_KEY_BEFORE + r"sk-(?:(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}|[A-Za-z]{40,})"),
     re.compile(_NO_KEY_BEFORE + r"(?:xai|nvapi|csk)-(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    re.compile(r"ASIA[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    re.compile(r"glpat-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"npm_[A-Za-z0-9]{36}"),
+    re.compile(r"pypi-AgEI[A-Za-z0-9_\-]{50,}"),
     re.compile(r"xox[abprs]-[0-9A-Za-z\-]{10,}"),
     re.compile(r"[sr]k_live_[0-9A-Za-z]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -214,6 +218,8 @@ _SECRET_PATTERNS = (
                r"|[A-Za-z]{16,}(?![A-Za-z0-9_\-]))", re.IGNORECASE),
     re.compile(r"(\"api_key\"\s*:\s*\")" + _NOT_A_BLANK + r"(?:(?=[^\"\s]*\d)[^\"\s]{16,}"
                r"|[A-Za-z]{16,})(?=\")"),
+    re.compile(r"(\b(?:bot_token|telegram_token|client_secret|access_token|refresh_token)\b[\"']?\s*[:=]\s*[\"']?)"
+               + _NOT_A_BLANK + r"(?=[A-Za-z0-9_\-\.:]*\d)[A-Za-z0-9_\-\.:]{16,}", re.IGNORECASE),
     re.compile(r"(?<!\d)\d{8,12}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"),
     re.compile(_NO_KEY_BEFORE + r"1(?=[A-Za-z0-9_\-]*[a-z])(?=[A-Za-z0-9_\-]*[A-Z])[A-Za-z0-9_\-]{300,}={0,2}"),
     re.compile(r"(\bapi_hash\b[\"']?\s*[:=]\s*[\"']?)[0-9a-f]{32}\b", re.IGNORECASE),
@@ -227,6 +233,7 @@ _SHAPE_PATTERNS = tuple(p for p in _SECRET_PATTERNS if p is not _PHONE_RE and p 
 _SHAPE_SCAN_LIMIT = 1_000_000
 _SHAPE_WINDOWS_MAX = 16
 _SHAPE_TAG_RE = re.compile(r"<[^>]{0,200}>")
+_INVISIBLE_SECRET_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff\u00ad]+")
 
 
 def _shape_windows(text: str):
@@ -244,6 +251,10 @@ def _shape_windows(text: str):
 
 def _shape_views(text: str):
     yield text
+    if _INVISIBLE_SECRET_RE.search(text):
+        stripped_zw = _INVISIBLE_SECRET_RE.sub("", text)
+        if stripped_zw != text:
+            yield stripped_zw
     if "%" in text:
         decoded = text
         for _ in range(3):
@@ -253,10 +264,14 @@ def _shape_views(text: str):
             decoded = step
         if decoded != text:
             yield decoded
+            if _INVISIBLE_SECRET_RE.search(decoded):
+                yield _INVISIBLE_SECRET_RE.sub("", decoded)
     if "<" in text or "&" in text:
         plain = _html_unescape(_SHAPE_TAG_RE.sub("", text))
         if plain != text:
             yield plain
+            if _INVISIBLE_SECRET_RE.search(plain):
+                yield _INVISIBLE_SECRET_RE.sub("", plain)
 
 
 def _has_secret_shape(value) -> bool:
@@ -294,17 +309,73 @@ def _hide_secret(match) -> str:
     return (match.group(1) if match.re.groups else "") + "***REDACTED***"
 
 
+def _scrub_invisible_obfuscated_secrets(text: str, known_values: list[str]) -> str:
+    if not _INVISIBLE_SECRET_RE.search(text):
+        return text
+    compact_chars: list[str] = []
+    orig_indices: list[int] = []
+    pos = 0
+    for inv in _INVISIBLE_SECRET_RE.finditer(text):
+        for idx in range(pos, inv.start()):
+            compact_chars.append(text[idx])
+            orig_indices.append(idx)
+        pos = inv.end()
+    for idx in range(pos, len(text)):
+        compact_chars.append(text[idx])
+        orig_indices.append(idx)
+    if not compact_chars:
+        return text
+    compact = "".join(compact_chars)
+    spans: list[tuple[int, int]] = []
+    for val in known_values:
+        if not val:
+            continue
+        start = compact.find(val)
+        while start != -1:
+            end = start + len(val)
+            spans.append((orig_indices[start], orig_indices[end - 1] + 1))
+            start = compact.find(val, end)
+    for pat in _SECRET_PATTERNS:
+        for match in pat.finditer(compact):
+            m_start = match.end(1) if match.re.groups else match.start()
+            m_end = match.end()
+            if m_end > m_start:
+                spans.append((orig_indices[m_start], orig_indices[m_end - 1] + 1))
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    chunks: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        chunks.append(text[cursor:s])
+        chunks.append("***REDACTED***")
+        cursor = e
+    chunks.append(text[cursor:])
+    return "".join(chunks)
+
+
 def _scrub_secrets(text: str) -> str:
     if not text:
         return text
     out = str(text)
+    known_values: list[str] = []
     if _SECRET_SOURCE:
         with contextlib.suppress(Exception):
-            for value in sorted(_SECRET_SOURCE[0](), key=len, reverse=True):
+            known_values = sorted(_SECRET_SOURCE[0](), key=len, reverse=True)
+            for value in known_values:
                 if value and value in out:
                     out = out.replace(value, "***REDACTED***")
     for pat in _SECRET_PATTERNS:
         out = pat.sub(_hide_secret, out)
+    out = _scrub_invisible_obfuscated_secrets(out, known_values)
+    out = _CRED_URL_RE.sub(r"\1***@", out)
     return out
 
 
@@ -375,15 +446,6 @@ def _cancel_background_tasks() -> int:
     return count
 
 
-def _kill_process_tree(proc) -> None:
-    if sys.platform in ("win32", "cygwin"):
-        with contextlib.suppress(Exception):
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
-    else:
-        with contextlib.suppress(Exception):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    with contextlib.suppress(Exception):
-        proc.kill()
 
 DB_HISTORY_KEY = "gemini_conversations_v4"
 DB_GAUTO_HISTORY_KEY = "gemini_gauto_conversations_v1"
@@ -419,6 +481,7 @@ _IPC_PEER_ALIVE = contextvars.ContextVar("gnx_ipc_peer_alive", default=None)
 _BRIDGE_PRIVATE = contextvars.ContextVar("gnx_bridge_private", default=False)
 _ORCH_TURN = contextvars.ContextVar("gnx_orch_turn", default=None)
 _USAGE_SINK = contextvars.ContextVar("gnx_usage_sink", default=None)
+_THINKING_SINK = contextvars.ContextVar("gnx_thinking_sink", default=None)
 PRIVACY_CLI_PROVIDERS = frozenset({"opencode", "qwen_cli", "gh_copilot"})
 NO_ISOLATION_SYSTEMS = ("win32", "cygwin", "darwin")
 WINDOWS_CLI_ENV = frozenset({
@@ -471,7 +534,7 @@ _GNX_API_AUTH_CLIS = ("agy", "claude_code", "codex")
 _GNX_EFFORT_CHOICES = {
     "agy": ("default", "low", "medium", "high", "xhigh", "max"),
     "claude_code": ("default", "low", "medium", "high", "xhigh", "max"),
-    "codex": ("default", "minimal", "low", "medium", "high", "xhigh"),
+    "codex": ("default", "minimal", "low", "medium", "high", "xhigh", "max"),
     "opencode": ("default", "minimal", "low", "medium", "high", "max"),
 }
 _GNX_BASE_URL_DEFAULTS = {

@@ -2,6 +2,7 @@
 
 import re
 import time
+import types
 import asyncio
 import contextlib
 from heroku import loader, utils
@@ -9,14 +10,76 @@ from herokutl.errors.rpcerrorlist import MessageTooLongError
 from herokutl.tl.types import Message
 from pathlib import Path
 from gnx import net_egress as gnx_net_egress, paths as gnx_paths
-from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, logger
+from ..base import DB_SESSION_STATS_KEY, MODULE_TITLE, ProxyConnector, _cancel_and_wait, _scrub_secrets, logger
+
+
+_SUBCOMMAND_SPECS = {
+    "ggen": {
+        "img": "gimg", "image": "gimg", "gimg": "gimg",
+        "music": "gmusic", "audio": "gmusic", "gmusic": "gmusic",
+        "3d": "g3d", "g3d": "g3d",
+        "code": "gcode", "file": "gcode", "gcode": "gcode",
+        "research": "gresearch", "deep": "gresearch", "gresearch": "gresearch",
+        "ch": "gch", "chat": "gch", "analyze": "gch", "gch": "gch",
+        "compact": "gcompact", "gcompact": "gcompact",
+        "window": "gwindow", "win": "gwindow", "gwindow": "gwindow",
+        "notes": "gnotes", "note": "gnotes", "gnotes": "gnotes",
+        "themes": "gthemes", "gthemes": "gthemes",
+        "kb": "gkb", "gkb": "gkb",
+        "prompt": "gprompt", "gprompt": "gprompt",
+        "presets": "gpresets", "preset": "gpresets", "gpresets": "gpresets",
+        "auto": "gauto", "gauto": "gauto",
+        "tgp": "tgp", "emoji": "tgp",
+        "mcp": "gmcp", "gmcp": "gmcp",
+        "skills": "gskills", "skill": "gskills", "gskills": "gskills",
+        "keys": "gskey", "skey": "gskey", "gskey": "gskey",
+        "proxy": "gproxy", "gproxy": "gproxy",
+        "auth": "gauth", "provider": "gauth", "gauth": "gauth",
+        "theme": "gtheme", "ui": "gtheme", "gtheme": "gtheme",
+        "doctor": "gdoctor", "gdoctor": "gdoctor",
+        "stat": "gstat", "stats": "gstat", "gstat": "gstat",
+        "info": "ginfo", "ginfo": "ginfo",
+        "map": "gsh", "sh": "gsh", "gsh": "gsh",
+    },
+    "gcfg": {
+        "profile": "gprofile", "gprofile": "gprofile",
+        "think": "gthink", "gthink": "gthink",
+        "tools": "gtools", "gtools": "gtools",
+        "model": "_gcfg_cmd_model",
+        "perf": "gperf", "gperf": "gperf",
+        "preview": "gpreview", "gpreview": "gpreview",
+        "log": "glog", "glog": "glog",
+        "cmdlog": "gcmdlog", "gcmdlog": "gcmdlog",
+        "window": "gwindow", "gwindow": "gwindow",
+        "gen": "ggen", "ext": "ggen", "ggen": "ggen",
+        "auth": "gauth", "gauth": "gauth",
+        "keys": "gskey", "skey": "gskey", "gskey": "gskey",
+        "proxy": "gproxy", "gproxy": "gproxy",
+        "theme": "gtheme", "gtheme": "gtheme",
+        "tgp": "tgp",
+        "auto": "gauto", "gauto": "gauto",
+        "doctor": "gdoctor", "gdoctor": "gdoctor",
+        "stat": "gstat", "stats": "gstat", "gstat": "gstat",
+        "mcp": "gmcp", "gmcp": "gmcp",
+        "skills": "gskills", "skill": "gskills", "gskills": "gskills",
+        "info": "ginfo", "ginfo": "ginfo",
+        "map": "gsh", "sh": "gsh", "gsh": "gsh",
+    },
+    "gmem": {
+        "compact": "gcompact", "gcompact": "gcompact",
+        "window": "gwindow", "win": "gwindow", "gwindow": "gwindow",
+        "notes": "gnotes", "note": "gnotes", "gnotes": "gnotes",
+        "themes": "gthemes", "theme": "gthemes", "gthemes": "gthemes",
+        "kb": "gkb", "gkb": "gkb",
+        "prompt": "gprompt", "gprompt": "gprompt",
+        "presets": "gpresets", "preset": "gpresets", "gpresets": "gpresets",
+        "ch": "gch", "analyze": "gch", "gch": "gch",
+    },
+}
 
 
 class CommandsChatMixin:
-    @loader.command(
-        alias="г",
-        aliases=["г", "д"],
-    )
+    @loader.command()
     async def g(self, message: Message):
         """[текст или reply] - спросить у модели (-m: вся память, -nm X-Y: срез пар). Все настройки в .gcfg."""
         if not self._has_any_model_access():
@@ -344,7 +407,7 @@ class CommandsChatMixin:
             if provider not in supported:
                 return await self._ui_answer(
                     message,
-                    "\u26a0\ufe0f Используйте <code>.gskey check all</code> или имя провайдера, например "
+                    "\u26a0\ufe0f Используйте <code>.ggen skey check all</code> или имя провайдера, например "
                     "<code>google</code>, <code>openrouter</code>, <code>openai</code>.",
                 )
             providers = [provider]
@@ -462,10 +525,322 @@ class CommandsChatMixin:
             display_prompt=clean_args or None, ephemeral=True
         )
 
+    def _resolve_subcommand(self, scope: str, raw_sub: str):
+        token = (raw_sub or "").strip().lower().lstrip(".")
+        method_name = _SUBCOMMAND_SPECS.get(scope, {}).get(token)
+        return getattr(self, method_name, None) if method_name else None
+
+    def _call_history_key(self, call):
+        if bool(self.config.get("global_memory")):
+            return "global_context"
+        raw_chat_id = getattr(call, "chat_id", None)
+        if raw_chat_id is None:
+            unit = (getattr(getattr(self, "inline", None), "_units", None) or {}).get(getattr(call, "unit_id", None)) or {}
+            raw_chat_id = unit.get("chat")
+        if raw_chat_id is None:
+            return None
+        return str(utils.get_chat_id(types.SimpleNamespace(chat_id=raw_chat_id)))
+
+    def _ggen_context_labels(self) -> tuple:
+        txt_label = ""
+        img_label = ""
+        with contextlib.suppress(Exception):
+            cur_p = self._normalize_provider_name()
+            if cur_p in getattr(self, "CLI_PROVIDERS", ()):
+                txt_label = f"{self._cli_label(cur_p)} (CLI)"
+            else:
+                txt_label = self._provider_label(cur_p)
+        with contextlib.suppress(Exception):
+            cur_img = self._current_image_provider()
+            img_label = self._image_provider_specs().get(cur_img, {}).get("label", cur_img)
+        return txt_label, img_label
+
+    @staticmethod
+    def _ggen_rich_cmd_table(pairs: list, col1: str = "Команда", col2: str = "Описание") -> str:
+        rows = [f"<tr><th>{col1}</th><th>{col2}</th></tr>"]
+        rows.extend(f"<tr><td>{cmd}</td><td>{desc}</td></tr>" for cmd, desc in pairs)
+        return f'<table bordered striped compact>{"".join(rows)}</table>'
+
+    def _ggen_view(self, section: str = "home", notice: str = "") -> tuple:
+        sec_id = section if section in {"home", "gen", "mem", "tools", "diag"} else "home"
+        p = utils.escape_html(self.get_prefix() if hasattr(self, "get_prefix") else ".")
+        action_rows = []
+        rich_on = self._rich_enabled()
+        rich_blocks = []
+
+        if sec_id == "gen":
+            title_icon = self._ui_icon("paint", "🎨")
+            title_plain = "Генерация и разбор"
+            cmd_pairs = [
+                (f"<code>{p}ggen img &lt;промпт&gt;</code>", "картинки (реплай на фото для правки)"),
+                (f"<code>{p}ggen music &lt;промпт&gt;</code>", "музыка/аудио (Lyria)"),
+                (f"<code>{p}ggen 3d &lt;текст/фото&gt;</code>", "3D-модель (NVIDIA TRELLIS)"),
+                (f"<code>{p}ggen code &lt;запрос&gt; [--py/--md/--txt/--js]</code>", "ответ файлом"),
+                (f"<code>{p}ggen research [--max] &lt;запрос&gt;</code>", "Deep Research"),
+                (f"<code>{p}ggen ch [chat] &lt;N&gt; &lt;вопрос&gt;</code>", "разбор истории чата"),
+            ]
+            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            ascii_sections = [lines]
+            if rich_on:
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    self._ggen_rich_cmd_table(cmd_pairs),
+                ]
+            if hasattr(self, "_gcfg_image_home_cb"):
+                action_rows.append([{"text": "🎨 Провайдеры картинок", "callback": self._gcfg_image_home_cb, "args": ("gen",)}])
+        elif sec_id == "mem":
+            title_icon = self._ui_icon("brain", "🧠")
+            title_plain = "Память и промпты"
+            cmd_pairs = [
+                (f"<code>{p}gmem compact [keep=N]</code>", f"сжать сессию (или <code>{p}ggen compact</code>)"),
+                (f"<code>{p}gmem window [on/off/N]</code>", "скользящее окно"),
+                (f"<code>{p}gmem notes [add/del/clear]</code>", "заметки ИИ вне окна"),
+                (f"<code>{p}gmem themes [лист/cfg/reindex]</code>", "векторные главы памяти"),
+                (f"<code>{p}gmem kb &lt;add/list/forget&gt;</code>", "база знаний"),
+                (f"<code>{p}gmem prompt &lt;текст/show/-c&gt;</code>", "системный промпт"),
+                (f"<code>{p}gmem presets &lt;save/load/del/list&gt;</code>", "пресеты промпта"),
+            ]
+            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            ascii_sections = [lines]
+            if rich_on:
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    self._ggen_rich_cmd_table(cmd_pairs),
+                ]
+            action_rows.extend([
+                [
+                    {"text": "📝 Заметки", "callback": self._ggen_open_panel_cb, "args": ("notes",)},
+                    {"text": "🗺️ Главы памяти", "callback": self._ggen_open_panel_cb, "args": ("themes",)},
+                ],
+                [
+                    {"text": "🛡️ Триггеры окна", "callback": self._ggen_open_panel_cb, "args": ("triggers",)},
+                ],
+            ])
+        elif sec_id == "tools":
+            title_icon = self._ui_icon("toolbox", "🧰")
+            title_plain = "Инструменты и авто"
+            cmd_pairs = [
+                (f"<code>{p}ggen skey</code>", f"скан и панель API-ключей (или <code>{p}gcfg keys</code>)"),
+                (f"<code>{p}ggen proxy [url/off]</code>", "прокси для проверки ключей"),
+                (f"<code>{p}ggen mcp [setup/add/edit/...]</code>", "Telegram MCP и свои тулы"),
+                (f"<code>{p}ggen skills [list/add/edit/...]</code>", "библиотека навыков ИИ"),
+                (f"<code>{p}ggen auto [on/off/chats/chance/mod]</code>", "автоответ и модерация"),
+                (f"<code>{p}ggen tgp [add/del/clear]</code>", "кастомные эмодзи-паки"),
+                (f"<code>{p}ggen auth [provider]</code>", "выбор провайдера"),
+            ]
+            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            ascii_sections = [lines]
+            if rich_on:
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    self._ggen_rich_cmd_table(cmd_pairs),
+                ]
+            second_row = [{"text": "🧩 Навыки", "callback": self._ggen_open_panel_cb, "args": ("skills",)}]
+            if hasattr(self, "_gcfg_net_home_cb"):
+                second_row.append({"text": "🌐 Сеть", "callback": self._gcfg_net_home_cb, "args": ("", "tools")})
+            action_rows.extend([
+                [
+                    {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},
+                    {"text": "🔌 MCP", "callback": self._ggen_open_panel_cb, "args": ("mcp",)},
+                ],
+                second_row,
+            ])
+        elif sec_id == "diag":
+            title_icon = self._ui_icon("med", "🩺")
+            title_plain = "Система и диагностика"
+            cmd_pairs = [
+                (f"<code>{p}ggen theme [minimal/premium/emoji/ascii/hybrid]</code>", "стиль UI"),
+                (f"<code>{p}ggen doctor</code>", "диагностика окружения и CLI"),
+                (f"<code>{p}ggen stat [keys/providers/runtime/reset]</code>", "статистика сессии"),
+                (f"<code>{p}ggen info</code>", "архитектура и статус модуля"),
+                (f"<code>{p}ggen map</code>", "полная карта всех команд"),
+            ]
+            lines = [f"• {cmd} - {desc}" for cmd, desc in cmd_pairs]
+            ascii_sections = [lines]
+            if rich_on:
+                rich_blocks = [
+                    f"<h3>{title_icon} {title_plain}</h3>",
+                    self._ggen_rich_cmd_table(cmd_pairs),
+                ]
+            action_rows.append([
+                {"text": "🎨 Тема UI", "callback": self._ggen_open_panel_cb, "args": ("theme",)},
+                {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},
+            ])
+        else:
+            title_icon = self._ui_icon("box", "📦")
+            title_plain = f"{MODULE_TITLE} - доп. команды"
+            txt_label, img_label = self._ggen_context_labels()
+            ctx_lines = []
+            ctx_rows = []
+            if txt_label:
+                ctx_lines.append(f"• <b>Текст:</b> <code>{utils.escape_html(txt_label)}</code>")
+                ctx_rows.append(
+                    f"<tr><td>{self._ui_icon('spark', '✨')} Текст</td>"
+                    f"<td><code>{utils.escape_html(txt_label)}</code></td></tr>"
+                )
+            if img_label:
+                ctx_lines.append(f"• <b>Картинки:</b> <code>{utils.escape_html(img_label)}</code>")
+                ctx_rows.append(
+                    f"<tr><td>{self._ui_icon('paint', '🎨')} Картинки</td>"
+                    f"<td><code>{utils.escape_html(img_label)}</code></td></tr>"
+                )
+            intro_lines = [
+                f"Формат: <code>{p}ggen &lt;команда&gt; [аргументы]</code>. "
+                f"Старые имена (например <code>{p}ggen gimg</code>, <code>{p}ggen gskey</code>) тоже работают.",
+            ]
+            quick_pairs = [
+                (f"<code>{p}ggen img кот в космосе</code>", "сгенерировать картинку"),
+                (f"<code>{p}ggen skey -h</code>", "открыть панель ключей"),
+                (f"<code>{p}ggen doctor</code>", "проверить окружение и CLI"),
+            ]
+            quick_lines = [f"• {cmd} - {desc}" for cmd, desc in quick_pairs]
+            lines = []
+            if ctx_lines:
+                lines.extend(ctx_lines)
+                lines.append("")
+            lines.extend(intro_lines)
+            lines.append("")
+            lines.append("<b>Быстрый старт</b>")
+            lines.extend(quick_lines)
+            ascii_sections = ([ctx_lines] if ctx_lines else []) + [intro_lines, quick_lines]
+            if rich_on:
+                rich_blocks = [f"<h3>{title_icon} {title_plain}</h3>"]
+                if ctx_rows:
+                    rich_blocks.append(f'<table bordered compact>{"".join(ctx_rows)}</table>')
+                rich_blocks.append(f"<p>{intro_lines[0]}</p>")
+                rich_blocks.append(f"<h4>{self._ui_icon('spark', '✨')} Быстрый старт</h4>")
+                rich_blocks.append(self._ggen_rich_cmd_table(quick_pairs, col1="Команда", col2="Что делает"))
+            action_rows.append([
+                {"text": "🔑 Ключи", "callback": self._ggen_open_panel_cb, "args": ("skey",)},
+                {"text": "🔌 MCP", "callback": self._ggen_open_panel_cb, "args": ("mcp",)},
+                {"text": "🧩 Навыки", "callback": self._ggen_open_panel_cb, "args": ("skills",)},
+            ])
+
+        plain_blocks = [f"{title_icon} <b>{title_plain}</b>"]
+        if notice:
+            clean_notice = str(notice).strip()
+            plain_blocks.extend(["", clean_notice])
+            if rich_on:
+                rich_blocks.insert(1, f"<blockquote>{clean_notice.replace(chr(10), '<br>')}</blockquote>")
+            ascii_sections.insert(0, [clean_notice])
+        plain_blocks.extend(["", "\n".join(lines)])
+
+        def _tab(sec, label):
+            mark = "✓ " if sec == sec_id else ""
+            return {"text": f"{mark}{label}", "callback": self._ggen_cb, "args": (sec,)}
+
+        close_btn = {"text": "✖️ Закрыть", "callback": self._ggen_close_cb}
+        settings_btn = (
+            {"text": "⚙️ Настройки", "callback": self._gcfg_home_cb}
+            if hasattr(self, "_gcfg_home_cb")
+            else _tab("home", "📋 Обзор")
+        )
+        tab_rows = [
+            [_tab("gen", "🎨 Генерация"), _tab("mem", "🧠 Память")],
+            [_tab("tools", "🧰 Инструменты"), _tab("diag", "🩺 Система")],
+        ]
+        if sec_id == "home":
+            nav_row = [settings_btn, close_btn]
+        elif sec_id == "diag":
+            nav_row = [settings_btn, _tab("home", "📋 Обзор"), close_btn]
+        else:
+            nav_row = [_tab("home", "📋 Обзор"), close_btn]
+
+        raw_rows = list(action_rows) + tab_rows + [nav_row]
+        if self._is_ascii_layout():
+            body = self._ui_ascii_panel("G E N  •  C O M M A N D S", ascii_sections)
+        else:
+            body = "\n".join(plain_blocks)
+
+        text = self._apply_ui_theme_text(body, promote_leading=True)
+        if rich_on:
+            themed_rich_blocks = [
+                self._apply_ui_theme_text(blk, promote_leading=False) for blk in rich_blocks
+            ]
+            rich_sections = list(themed_rich_blocks)
+            if action_rows:
+                rich_sections.append(action_rows)
+            rich_sections.append(tab_rows)
+            rich_sections.append([nav_row])
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(raw_rows)
+
+    async def _ggen_cb(self, call: InlineCall, section: str = "home"):
+        text, btns = self._ggen_view(section)
+        await self._panel_edit(call, text, btns)
+
+    async def _ggen_open_panel_cb(self, call: InlineCall, panel: str):
+        if panel == "skey":
+            text, btns = self._gskey_view("overview")
+        elif panel == "mcp":
+            text, btns = self._gmcp_home_view()
+        elif panel == "skills":
+            text, btns = self._gskills_list_view(page=1)
+        elif panel == "theme":
+            text, btns = self._gtheme_view()
+        elif panel == "notes":
+            history_key = self._call_history_key(call)
+            if history_key is None:
+                with contextlib.suppress(Exception):
+                    await call.answer("Не удалось определить чат.", show_alert=True)
+                return
+            text, btns = self._gnotes_view(history_key)
+        elif panel == "themes":
+            history_key = self._call_history_key(call)
+            if history_key is None:
+                with contextlib.suppress(Exception):
+                    await call.answer("Не удалось определить чат.", show_alert=True)
+                return
+            text, btns = self._gthemes_list_view(history_key, page=1)
+        elif panel == "triggers":
+            text, btns = self._gwindow_triggers_view()
+        else:
+            text, btns = self._ggen_view("home")
+        await self._panel_edit(call, text, btns)
+        with contextlib.suppress(Exception):
+            await call.answer()
+
+    async def _ggen_close_cb(self, call: InlineCall):
+        await self._close_fast_panel_call(call, "<b>Панель расширенных команд закрыта.</b>")
+
     @loader.command()
-    async def gproxy(self, message: Message):
-        '''[proxy/off] - Прокси для .gskey проверок: http://, socks5:// или tg://socks?...'''
-        args = utils.get_args_raw(message).strip()
+    async def ggen(self, message: Message, raw_args: str = None):
+        """[команда] [аргументы] - расширенные команды (img, music, 3d, code, research, mcp, skills, doctor и др.)."""
+        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
+        if not args_raw or args_raw.lower() in {"help", "--help", "-help", "list", "menu"}:
+            text, btns = self._ggen_view("home")
+            await self._open_fast_panel(message, text, btns)
+            return
+        parts = args_raw.split(maxsplit=1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in {"gen", "mem", "tools", "diag"} and not rest:
+            text, btns = self._ggen_view(sub)
+            await self._open_fast_panel(message, text, btns)
+            return
+        handler = self._resolve_subcommand("ggen", sub)
+        if handler is None:
+            looks_secret = bool(
+                re.match(r"^(?:sk-|aiza|gsk_|hf_|xai-|pplx-|ghp_|gho_|bearer)", sub, re.IGNORECASE)
+                or re.search(r"\d{6,}", sub)
+            )
+            is_safe_label = (
+                not looks_secret
+                and bool(re.fullmatch(r"[a-zа-яё0-9_-]{1,16}", sub, re.IGNORECASE))
+                and _scrub_secrets(sub) == sub
+            )
+            notice = (
+                f"⚠️ Неизвестная команда: <code>{utils.escape_html(sub)}</code>"
+                if is_safe_label
+                else "⚠️ Неизвестная команда."
+            )
+            text, btns = self._ggen_view("home", notice=notice)
+            await self._open_fast_panel(message, text, btns)
+            return
+        return await handler(message, rest)
+
+    async def gproxy(self, message: Message, raw_args: str = None):
+        args = (raw_args if raw_args is not None else utils.get_args_raw(message)).strip()
         if not args:
             reply = await message.get_reply_message()
             if reply and getattr(reply, "raw_text", None):
@@ -475,9 +850,9 @@ class CommandsChatMixin:
                 message,
                 "🌐 <b>Gemini key-check proxy:</b> "
                 f"{self._masked_proxy_text()}\n"
-                "<code>.gproxy socks5://user:pass@host:port</code>\n"
-                "<code>.gproxy http://host:port</code>\n"
-                "<code>.gproxy off</code>\n\n"
+                "<code>.ggen proxy socks5://user:pass@host:port</code>\n"
+                "<code>.ggen proxy http://host:port</code>\n"
+                "<code>.ggen proxy off</code>\n\n"
                 "ℹ️ <code>tg://proxy</code> (MTProto) подходит для Telegram, но не для HTTP API ключей. "
                 "Если ссылка <code>tg://socks</code>, я сам превращу ее в <code>socks5://</code>."
             )
@@ -486,7 +861,7 @@ class CommandsChatMixin:
             return await self._ui_answer(
                 message,
                 f"❗️ <b>Прокси не установлен:</b>\n{utils.escape_html(warning)}\n\n"
-                "Для <code>.gskey</code> нужен именно HTTP/SOCKS-прокси. "
+                "Для <code>.ggen skey</code> нужен именно HTTP/SOCKS-прокси. "
                 "Обычный MTProto можешь включить в Telegram отдельно, но Gemini API через него не пойдет."
             )
         if not proxy:
@@ -499,72 +874,56 @@ class CommandsChatMixin:
         shown = gnx_net_egress.mask_proxy(proxy) if gnx_net_egress else "•••"
         await self._ui_answer(message, f"🌐 <b>Прокси для проверки ключей установлен:</b> <code>{utils.escape_html(shown)}</code>{extra}")
 
-    @loader.command()
-    async def gsh(self, message: Message):
-        """- интерактивная карта и список всех команд GeminiNexus."""
+    async def gsh(self, message: Message, raw_args: str = None):
         head_icon = self._ui_icon("map", "🗺️")
         spark_icon = self._ui_icon("spark", "✨")
         brain_icon = self._ui_icon("brain", "🧠")
         cfg_icon = self._ui_icon("gear", "⚙️")
         mcp_icon = self._ui_icon("plug", "🔌")
         stat_icon = self._ui_icon("stats", "📊")
-        ctrl_icon = self._ui_icon("shield", "🛡️")
         if self._is_minimal_layout():
-            spark_icon, brain_icon, cfg_icon, mcp_icon, stat_icon, ctrl_icon = "1.", "2.", "3.", "4.", "5.", "6."
+            spark_icon, brain_icon, cfg_icon, mcp_icon, stat_icon = "1.", "2.", "3.", "4.", "5."
 
         text = "\n\n".join(
             [
                 f"<b>{head_icon} {MODULE_TITLE} Command Map</b>",
                 self._help_block(
-                    f"{spark_icon} 1. Общение и мультимодальная генерация",
+                    f"{spark_icon} 1. Основные команды (верхний уровень - 9)",
                     "• <code>.g</code> - основной запрос (<code>-m</code> фулл память, <code>-nm 10-40</code> срез пар).",
                     "• <code>.gask</code> - быстрый вопрос без записи в память.",
-                    "• <code>.gimg</code> - генерация и редактирование изображений.",
-                    "• <code>.gcode</code> - ответ в виде файла кода.",
-                    "• <code>.gresearch</code> - глубокое исследование (Deep Research).",
-                    "• <code>.gmusic</code> - генерация музыки/аудио · <code>.g3d</code> - 3D (NVIDIA TRELLIS).",
-                ),
-                self._help_block(
-                    f"{brain_icon} 2. Память, контекст и знания",
-                    "• <code>.gmem</code> - менеджер памяти (<code>show</code>/<code>find</code>/<code>clear</code>/<code>reset</code>/<code>export</code>/<code>import</code>/<code>chats</code>).",
-                    "• <code>.gwindow</code> - скользящее окно (<code>on</code>/<code>off</code>/<code>N</code>/<code>auto</code>/<code>triggers</code>).",
-                    "• <code>.gcompact</code> - ручное сжатие рабочей сессии (при выкл. скользящем окне).",
-                    "• <code>.gnotes</code> - постоянные заметки ИИ вне окна · <code>.gthemes</code> - векторные главы памяти.",
-                    "• <code>.gprompt</code> / <code>.gpresets</code> - системный промпт и пресеты · <code>.gkb</code> - база знаний · <code>.gch</code> - анализ чата.",
-                ),
-                self._help_block(
-                    f"{cfg_icon} 3. Провайдеры, подписки и оркестратор",
-                    "• <code>.gcfg</code> - интерактивный конфигуратор провайдеров, CLI и глобальных настроек.",
-                    "• <code>.gauth</code> - быстрое переключение text/image провайдера.",
-                    "• <code>.gorch</code> - конструктор мультимодельного Оркестратора (Совет / Конвейер / Делегирование).",
-                    "• <code>.gsubs</code> - пул подписок и ключей (<code>agy</code> / <code>claude</code> / <code>codex</code>).",
-                    "• <code>.gskey</code> - скан/экспорт API-ключей · <code>.gproxy</code> - прокси проверок.",
-                ),
-                self._help_block(
-                    f"{mcp_icon} 4. MCP-мост и навыки агента",
-                    "• <code>.gmcp</code> - Telegram MCP Bridge и модульные тулы (<code>setup</code>/<code>add</code>/<code>edit</code>/<code>approve</code>/<code>export</code>/<code>import</code>).",
-                    "• <code>.gskills</code> - библиотека кастомных навыков ИИ (<code>add</code>/<code>edit</code>/<code>export</code>/<code>import</code>).",
-                ),
-                self._help_block(
-                    f"{stat_icon} 5. Оформление, статус и диагностика",
-                    "• <code>.gtheme</code> - стиль UI ThemeMod (<code>minimal</code> | <code>premium</code> | <code>emoji</code> | <code>ascii</code> | <code>hybrid</code>).",
-                    "• <code>.gstat</code> - статистика сессии (<code>keys</code>/<code>providers</code>/<code>runtime</code>/<code>cfgcheck</code>/<code>reset</code>).",
-                    "• <code>.ginfo</code> - архитектура и статус GeminiNexus · <code>.gdoctor</code> - полная диагностика.",
-                ),
-                self._help_block(
-                    f"{ctrl_icon} 6. Управление, авто-режим и TGP",
                     "• <code>.gstop</code> - остановить генерацию в чате (или <code>.gstop all</code>).",
-                    "• <code>.gauto</code> - автоответчик и ИИ-модерация (<code>on</code>/<code>off</code>/<code>chats</code>/<code>chance</code>/<code>mod</code>).",
-                    "• <code>.tgp</code> / <code>.gtgp</code> - кастомные Premium эмодзи-паки для ИИ (<code>add</code>/<code>del</code>/<code>clear</code>).",
+                    "• <code>.gans</code> - ответить на вопрос модели (<code>ask_user</code>).",
+                    "• <code>.gcfg</code> - настройки · <code>.gsubs</code> - подписки · <code>.gorch</code> - оркестратор.",
+                    "• <code>.gmem</code> - память и промпты · <code>.ggen</code> - расширенные команды.",
+                ),
+                self._help_block(
+                    f"{brain_icon} 2. Генерация (.ggen)",
+                    "• <code>.ggen img</code> - картинки · <code>.ggen music</code> - музыка · <code>.ggen 3d</code> - 3D.",
+                    "• <code>.ggen code</code> - ответ файлом · <code>.ggen research</code> - Deep Research · <code>.ggen ch</code> - разбор чата.",
+                ),
+                self._help_block(
+                    f"{cfg_icon} 3. Память и контекст (.gmem / .ggen)",
+                    "• <code>.gmem show|find|clear|reset|export|import|chats</code> - история.",
+                    "• <code>.gmem compact</code> - сжать сессию · <code>.gmem window</code> - скользящее окно.",
+                    "• <code>.gmem notes</code> - заметки · <code>.gmem themes</code> - главы · <code>.gmem kb</code> - база знаний.",
+                    "• <code>.gmem prompt</code> / <code>.gmem presets</code> - системный промпт и пресеты.",
+                ),
+                self._help_block(
+                    f"{mcp_icon} 4. Инструменты и авто (.gcfg / .ggen)",
+                    "• <code>.gcfg mcp</code> - Telegram MCP и свои тулы · <code>.gcfg skills</code> - навыки ИИ.",
+                    "• <code>.gcfg auto</code> - автоответчик и модерация · <code>.gcfg tgp</code> - эмодзи-паки.",
+                ),
+                self._help_block(
+                    f"{stat_icon} 5. Провайдеры, сеть и диагностика (.gcfg / .ggen)",
+                    "• <code>.gcfg auth</code> - провайдер · <code>.gcfg keys</code> - API-ключи · <code>.gcfg proxy</code> - прокси.",
+                    "• <code>.gcfg theme</code> - стиль UI · <code>.gcfg doctor</code> - диагностика · <code>.gcfg stat</code> - статистика · <code>.gcfg info</code> - о модуле.",
                 ),
             ]
         )
         await utils.answer(message, self._apply_ui_theme_text(text))
 
-    @loader.command()
-    async def gstat(self, message: Message):
-        '''- Показать статистику сессии (запросы, токены, время).'''
-        args_raw = (utils.get_args_raw(message) or "").strip()
+    async def gstat(self, message: Message, raw_args: str = None):
+        args_raw = ((raw_args if raw_args is not None else utils.get_args_raw(message)) or "").strip()
         if args_raw.lower() in {"help", "--help", "-help"}:
             return await self._ui_answer(message, self._gstat_help_text())
         if args_raw:

@@ -2423,6 +2423,73 @@
      "path": "/tmp/report.pdf"
     }
    ]
+  },
+  "telegram_message_click": {
+   "description": "Click an inline button under a message in a Telegram chat. Returns the bot's callback answer and the updated message text/buttons. If no selector matches, lists available buttons.",
+   "properties": {
+    "target": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "Chat where the message is (default: current_chat)."
+    },
+    "message_id": {
+     "type": "integer",
+     "description": "Message ID with inline buttons (default: replied message or latest message with buttons)."
+    },
+    "text": {
+     "type": "string",
+     "description": "Button label text to match (exact case-insensitive first, then substring)."
+    },
+    "row": {
+     "type": "integer",
+     "description": "0-based button row index."
+    },
+    "col": {
+     "type": "integer",
+     "description": "0-based button column index within row."
+    },
+    "index": {
+     "type": "integer",
+     "description": "0-based flat button index across all rows."
+    },
+    "data": {
+     "type": "string",
+     "description": "Exact callback_data string (UTF-8, or prefixed with b64:) to match."
+    },
+    "data_b64": {
+     "type": "string",
+     "description": "Exact callback_data encoded as Base64 (lossless for binary payloads)."
+    }
+   },
+   "required": []
+  },
+  "telegram_script": {
+   "description": "Script (a restricted subset of Python) that calls bridge actions through tg(action, key=value) and returns a value. tg returns the observation dict {ok, status, data, text, error}; ok is False when the action failed or went through only partly (status 'partial': data.done and data.failed say what). Allowed: variables, if/for/while, def/lambda, comprehensions, f-strings, try/except, str/list/dict/set methods, and the names re, json, math, datetime, timedelta, timezone, Counter, defaultdict, print, chat_id. Not allowed: import, open, class, with, await, names or attributes starting with an underscore, str.format (use f-strings), eval, nested scripts or flows. Use `return` for the result. Calls inside keep the bridge mode, chat limits and confirmations; after the owner declines one change, further changes in the run are refused.",
+   "properties": {
+    "code": {
+     "type": "string",
+     "description": "The script body. Up to 12000 characters; `return value` ends it."
+    },
+    "timeout": {
+     "type": "integer",
+     "description": "Seconds for the script itself, 1..300 (default 60); time spent waiting for the owner's buttons is not counted."
+    },
+    "summary": {
+     "type": "string",
+     "description": "One short line: what the script does (shown to the owner)."
+    }
+   },
+   "required": [
+    "code"
+   ],
+   "examples": [
+    {
+     "action": "telegram_script",
+     "code": "r = tg('session.dialogs.list', limit=50)\nrows = [d for d in r['data'].get('dialogs', []) if d.get('unread_count', 0) > 0]\nreturn [d['title'] for d in rows]"
+    }
+   ]
   }
  },
  "action_metadata": {
@@ -4901,6 +4968,68 @@
    ],
    "effect": "write",
    "confirmation": "medium"
+  },
+  "telegram_emoji_packs_list": {
+   "name": "session.emoji.packs.list",
+   "description": "List the owner's curated Telegram Premium emoji packs (the .tgp list the answers use).",
+   "parameters": [],
+   "effect": "read",
+   "confirmation": ""
+  },
+  "telegram_emoji_packs_send": {
+   "name": "session.emoji.packs.send",
+   "description": "Send the curated premium emoji list to a chat.",
+   "parameters": [],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_emoji_packs_add": {
+   "name": "session.emoji.packs.add",
+   "description": "Add a premium emoji pack to the curated list by link or short name.",
+   "parameters": [],
+   "effect": "write",
+   "confirmation": ""
+  },
+  "telegram_emoji_packs_remove": {
+   "name": "session.emoji.packs.remove",
+   "description": "Remove a premium emoji pack from the curated list.",
+   "parameters": [],
+   "effect": "write",
+   "confirmation": ""
+  },
+  "telegram_emoji_packs_clear": {
+   "name": "session.emoji.packs.clear",
+   "description": "Clear the whole curated premium emoji list.",
+   "parameters": [],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_message_click": {
+   "name": "session.message.click",
+   "description": "Click an inline button under a Telegram message (by text, row/col, flat index or callback data). Refuses buttons on the userbot's own inline bot and unsafe button types (buy/auth/webview/game).",
+   "parameters": [
+    "target",
+    "message_id",
+    "text",
+    "row",
+    "col",
+    "index",
+    "data",
+    "data_b64"
+   ],
+   "effect": "write",
+   "confirmation": "medium"
+  },
+  "telegram_script": {
+   "name": "session.script.run",
+   "description": "Run a short script that calls other bridge actions with tg('<action>', key=value) and processes their results (loops, filters, counts, dates, text). It has no imports, files, network, classes or eval; every tg() call inside is an ordinary bridge call with its usual checks and owner buttons. Use it when a task needs many calls or work on their results, not for a single call.",
+   "parameters": [
+    "code",
+    "timeout",
+    "summary"
+   ],
+   "effect": "mixed",
+   "confirmation": ""
   }
  },
  "action_aliases": {
@@ -4909,6 +5038,12 @@
   "utility.ask_user": "telegram_ask_user",
   "ask_user": "telegram_ask_user",
   "telegram_ask_user": "telegram_ask_user",
+  "session.script.run": "telegram_script",
+  "session.script": "telegram_script",
+  "tg_script": "telegram_script",
+  "eval_lite": "telegram_script",
+  "telegram_eval_lite": "telegram_script",
+  "telegram_script": "telegram_script",
   "session.chat.interact": "telegram_chat_interact",
   "session.chat.dialogue": "telegram_chat_interact",
   "session.chat.talk": "telegram_chat_interact",
@@ -4931,6 +5066,12 @@
   "telegram_python_eval": "telegram_eval",
   "telegram_command_eval": "telegram_eval",
   "tg_send": "telegram_send",
+  "session.reply.attach": "telegram_rich_attach",
+  "telegram_rich_attach": "telegram_rich_attach",
+  "rich_attach": "telegram_rich_attach",
+  "session.message.rich_send": "telegram_rich_send",
+  "telegram_rich_send": "telegram_rich_send",
+  "rich_send": "telegram_rich_send",
   "telegram_schedule_send": "telegram_scheduled_send",
   "telegram_forward": "telegram_message_forward",
   "telegram_copy": "telegram_message_copy",
@@ -4989,6 +5130,11 @@
   "telegram_module_file_send": "telegram_found_module_send",
   "telegram_react": "telegram_message_react",
   "telegram_unreact": "telegram_message_react",
+  "session.message.click": "telegram_message_click",
+  "telegram_message_click": "telegram_message_click",
+  "telegram_button_click": "telegram_message_click",
+  "button_click": "telegram_message_click",
+  "click_button": "telegram_message_click",
   "telegram_message_reply": "telegram_reply_batch",
   "telegram_pin_batch": "telegram_message_pin_batch",
   "telegram_unpin_batch": "telegram_message_pin_batch",
@@ -5375,10 +5521,6 @@
   "session.skill.delete": "telegram_skill_delete",
   "session.skill.remove": "telegram_skill_delete",
   "session.skill.del": "telegram_skill_delete",
-  "session.skill.clear": "telegram_skill_clear",
-  "session.reply.attach": "telegram_rich_attach",
-  "rich_attach": "telegram_rich_attach",
-  "session.message.rich_send": "telegram_rich_send",
-  "rich_send": "telegram_rich_send"
+  "session.skill.clear": "telegram_skill_clear"
  }
 }

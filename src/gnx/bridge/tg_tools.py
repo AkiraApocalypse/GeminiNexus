@@ -67,6 +67,7 @@ class TelegramToolsMixin:
         "telegram_message_search": Messages._tg_act_message_search,
         "telegram_reply_batch": Messages._tg_act_reply_batch,
         "telegram_message_react": Messages._tg_act_message_react,
+        "telegram_message_click": Messages._tg_act_message_click,
         "telegram_peer_info": People._tg_act_peer_info,
         "telegram_user_analysis": People._tg_act_user_analysis,
         "telegram_chat_analysis": People._tg_act_chat_analysis,

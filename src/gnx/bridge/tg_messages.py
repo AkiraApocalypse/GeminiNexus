@@ -1326,3 +1326,347 @@ class BridgeTgMessagesMixin:
             notes.append(f"{skipped} more file(s) not shown as pictures (at most {limit} pictures and "
                          f"{self._MEDIA_PICTURES_TOTAL_BYTES // (1024 * 1024)} MB at once); they are saved, open them by path.")
         return pictures, notes
+
+    _UNSAFE_BUTTON_TYPE_NAMES = frozenset({
+        "InlineButtonTypeBuy",
+        "InlineButtonTypeUrlAuth",
+        "InputInlineButtonTypeUrlAuth",
+        "InlineButtonTypeWebView",
+        "InlineButtonTypeGame",
+        "InlineButtonTypeSwitchInline",
+        "ButtonTypeSimpleWebView",
+        "ButtonTypeRequestPeer",
+        "InputButtonTypeRequestPeer",
+        "ButtonTypeRequestPhone",
+        "ButtonTypeRequestGeoLocation",
+        "KeyboardButtonBuy",
+        "KeyboardButtonUrlAuth",
+        "KeyboardButtonWebView",
+        "KeyboardButtonSimpleWebView",
+        "KeyboardButtonRequestPeer",
+        "KeyboardButtonGame",
+    })
+
+    @classmethod
+    def _normalize_message_buttons(cls, message, *, include_raw: bool = False) -> list[dict]:
+        markup = getattr(message, "reply_markup", None)
+        rows = getattr(markup, "rows", None) if markup is not None else None
+        if not rows:
+            return []
+        result = []
+        flat_idx = 0
+        for r_idx, row in enumerate(rows):
+            buttons = getattr(row, "buttons", None) or ()
+            for c_idx, btn in enumerate(buttons):
+                text = str(getattr(btn, "text", "") or "").strip()
+                btype_obj = getattr(btn, "type", None)
+                tname = type(btype_obj).__name__ if btype_obj is not None else type(btn).__name__
+                entry = {
+                    "row": r_idx,
+                    "col": c_idx,
+                    "index": flat_idx,
+                    "text": text,
+                    "type": tname,
+                }
+                if tname in ("InlineButtonTypeUrl", "KeyboardButtonUrl"):
+                    url = getattr(btype_obj, "url", None) if btype_obj is not None else getattr(btn, "url", None)
+                    if url:
+                        entry["url"] = str(url)
+                elif tname in ("InlineButtonTypeCallback", "KeyboardButtonCallback"):
+                    data = getattr(btype_obj, "data", None) if btype_obj is not None else getattr(btn, "data", None)
+                    if isinstance(data, (bytes, bytearray)):
+                        raw_bytes = bytes(data)
+                        if include_raw:
+                            entry["_raw_data"] = raw_bytes
+                        from ..base import _has_secret_shape
+                        if _has_secret_shape(raw_bytes):
+                            entry["data_redacted"] = True
+                        else:
+                            entry["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
+                            try:
+                                entry["data"] = raw_bytes.decode("utf-8")[:128]
+                            except UnicodeDecodeError:
+                                pass
+                elif tname in ("InlineButtonTypeCopy",):
+                    copy_txt = getattr(btype_obj, "copy_text", None)
+                    if copy_txt:
+                        entry["copy_text"] = str(copy_txt)[:128]
+                if include_raw:
+                    entry["_btn"] = btn
+                result.append(entry)
+                flat_idx += 1
+        return result
+
+    @classmethod
+    def _extract_message_buttons(cls, message) -> list[dict]:
+        return cls._normalize_message_buttons(message, include_raw=False)
+
+    async def _tg_act_message_click(self, ctx) -> BridgeResult:
+        action = ctx.action or {}
+        peer = ctx.target_peer
+        if peer is None:
+            peer = await self._bridge_resolve_peer_arg(ctx, keys=("target", "peer", "chat"))
+        if peer is None:
+            peer = getattr(ctx, "current_chat_id", None)
+        if peer is None:
+            raise BridgeActionError("NO_TARGET", "Не указан чат для нажатия кнопки.")
+
+        raw_msg_id = action.get("message_id")
+        if raw_msg_id is None and action.get("message_ids"):
+            mids = action.get("message_ids")
+            if isinstance(mids, (list, tuple)) and mids:
+                raw_msg_id = mids[0]
+        msg_id = None
+        if raw_msg_id is not None and str(raw_msg_id).strip() != "":
+            try:
+                msg_id = int(raw_msg_id)
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "message_id должен быть числом.") from exc
+        elif getattr(ctx, "reply_to_source", None):
+            with contextlib.suppress(TypeError, ValueError):
+                msg_id = int(ctx.reply_to_source)
+
+        msg = None
+        if msg_id is not None:
+            msg = await asyncio.wait_for(self.client.get_messages(peer, ids=msg_id), timeout=15)
+            if isinstance(msg, list):
+                msg = msg[0] if msg else None
+            if msg is None:
+                raise BridgeActionError("MESSAGE_NOT_FOUND", f"Сообщение {msg_id} не найдено.")
+        else:
+            recent = await asyncio.wait_for(self.client.get_messages(peer, limit=10), timeout=15)
+            for cand in (recent or ()):
+                if getattr(getattr(cand, "reply_markup", None), "rows", None):
+                    msg = cand
+                    break
+            if msg is None:
+                raise BridgeActionError("NO_BUTTONS", "В последних 10 сообщениях нет инлайн-кнопок.")
+
+        guarded = await self._bridge_guarded_peers()
+        from herokutl.utils import resolve_id as _resolve_id
+        sensitive_label = ""
+        for uid in (getattr(msg, "via_bot_id", None), getattr(msg, "sender_id", None)):
+            if uid is None:
+                continue
+            try:
+                uid_int = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if uid_int < 0:
+                uid_int = _resolve_id(uid_int)[0]
+            kind, _why = guarded.get(uid_int, ("", ""))
+            if kind == "own":
+                raise BridgeActionError(
+                    "OWN_BOT",
+                    "Refused: this message came from the userbot's own inline bot - its buttons are the owner's "
+                    "confirmations, settings and terminal. Nothing was clicked.",
+                )
+            if kind == "secret":
+                raise BridgeActionError(
+                    "SECRET_CHAT",
+                    "Refused: this is Heroku's own service channel. Nothing was clicked.",
+                )
+            if kind == "sensitive" and not sensitive_label:
+                sensitive_label = next(
+                    (lbl for s_uid, lbl in (getattr(self, "_bridge_sensitive_bot_cache", (0, {}))[1] or {}).items() if s_uid == uid_int),
+                    "бот",
+                )
+
+        flat = self._normalize_message_buttons(msg, include_raw=True)
+        if not flat:
+            raise BridgeActionError("NO_BUTTONS", f"У сообщения {getattr(msg, 'id', '?')} нет инлайн-кнопок.")
+
+        def _listing(items=None) -> str:
+            return "\n".join(
+                f"  • [{b['row']},{b['col']}] #{b['index']} «{b['text']}» ({b['type']})"
+                for b in (items if items is not None else flat)[:30]
+            )
+
+        chosen = None
+        if action.get("data_b64") is not None and str(action.get("data_b64")).strip() != "":
+            try:
+                wanted_data = base64.b64decode(str(action["data_b64"]).strip(), validate=True)
+            except Exception as exc:
+                raise BridgeActionError("INVALID_ARGS", "data_b64 должен быть корректной строкой Base64.") from exc
+            chosen = next((b for b in flat if b.get("_raw_data") == wanted_data), None)
+        elif action.get("data") is not None and str(action.get("data")) != "":
+            raw_sel = str(action["data"])
+            if raw_sel.startswith("b64:"):
+                try:
+                    wanted_data = base64.b64decode(raw_sel[4:], validate=True)
+                except Exception as exc:
+                    raise BridgeActionError("INVALID_ARGS", "Некорректный Base64 в параметре data.") from exc
+            else:
+                wanted_data = raw_sel.encode("utf-8")
+            chosen = next((b for b in flat if b.get("_raw_data") == wanted_data), None)
+        elif action.get("row") is not None and action.get("col") is not None:
+            try:
+                r_want, c_want = int(action["row"]), int(action["col"])
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "row и col должны быть числами.") from exc
+            chosen = next((b for b in flat if b["row"] == r_want and b["col"] == c_want), None)
+        elif action.get("index") is not None:
+            try:
+                idx_want = int(action["index"])
+            except (TypeError, ValueError) as exc:
+                raise BridgeActionError("INVALID_ARGS", "index должен быть числом.") from exc
+            chosen = next((b for b in flat if b["index"] == idx_want), None)
+        elif action.get("text") is not None and str(action.get("text")).strip() != "":
+            q_text = str(action["text"]).strip().casefold()
+            exact = [b for b in flat if b["text"].casefold() == q_text]
+            if len(exact) == 1:
+                chosen = exact[0]
+            elif len(exact) > 1:
+                return BridgeResult(
+                    f"<b>Найдено несколько кнопок «{utils.escape_html(str(action['text']).strip())}»</b> в msg <code>{msg.id}</code>. Укажи row+col или index:\n<pre>{utils.escape_html(_listing(exact))}</pre>",
+                    data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                    ok=False,
+                    effect="read",
+                    error={"code": "AMBIGUOUS_BUTTON", "message": "Multiple buttons match; specify row+col or index."},
+                )
+            else:
+                partial = [b for b in flat if q_text in b["text"].casefold()]
+                if len(partial) == 1:
+                    chosen = partial[0]
+                elif len(partial) > 1:
+                    return BridgeResult(
+                        f"<b>Неоднозначный выбор кнопки</b> в msg <code>{msg.id}</code>. Укажи точный text, row+col или index:\n<pre>{utils.escape_html(_listing(partial))}</pre>",
+                        data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                        ok=False,
+                        effect="read",
+                        error={"code": "AMBIGUOUS_BUTTON", "message": "Multiple buttons match substring; specify exact text, row+col, or index."},
+                    )
+
+        if chosen is None:
+            plain_list = _listing()
+            return BridgeResult(
+                f"<b>Кнопка не найдена</b> в msg <code>{msg.id}</code>.\nДоступные кнопки:\n<pre>{utils.escape_html(plain_list)}</pre>",
+                data={"message_id": msg.id, "buttons": self._extract_message_buttons(msg)},
+                ok=False,
+                effect="read",
+                error={"code": "BUTTON_NOT_FOUND", "message": "Specify text, row+col, index, data, or data_b64 from available buttons."},
+            )
+
+        if chosen["type"] in self._UNSAFE_BUTTON_TYPE_NAMES:
+            raise BridgeActionError(
+                "UNSAFE_BUTTON",
+                f"Refused: button '{chosen['text']}' has type {chosen['type']} (payment/auth/webview/switch/request), "
+                "which is not clicked automatically through the bridge.",
+            )
+
+        if chosen["type"] in ("InlineButtonTypeDisabled",):
+            return BridgeResult(
+                f"Кнопка «{utils.escape_html(chosen['text'])}» отключена (disabled).",
+                data={"message_id": msg.id, "button": {k: v for k, v in chosen.items() if not k.startswith("_")}},
+                ok=False,
+                effect="read",
+            )
+
+        if chosen["type"] in ("InlineButtonTypeUrl", "KeyboardButtonUrl"):
+            url = chosen.get("url") or ""
+            return BridgeResult(
+                f"Кнопка-ссылка «{utils.escape_html(chosen['text'])}»: <code>{utils.escape_html(url)}</code>",
+                data={"message_id": msg.id, "type": "url", "url": url, "text": chosen["text"]},
+                ok=True,
+                effect="read",
+            )
+
+        if chosen["type"] not in ("InlineButtonTypeCallback", "KeyboardButtonCallback"):
+            raise BridgeActionError(
+                "UNSUPPORTED_BUTTON",
+                f"Button type {chosen['type']} is not supported for automatic clicking.",
+            )
+
+        btype_obj = getattr(chosen["_btn"], "type", None)
+        if getattr(btype_obj, "requires_password", False):
+            raise BridgeActionError("UNSAFE_BUTTON", "Refused: button requires 2FA password.")
+
+        if sensitive_label and not action.get("_critical_reason"):
+            card = {k: v for k, v in action.items() if not str(k).startswith("_")}
+            card["selected_button"] = f"[{chosen['row']},{chosen['col']}] {chosen['text']}"
+            card["_critical_reason"] = f"{sensitive_label}: нажатие кнопки «{chosen['text']}» (#{chosen['index']})"
+            card["_target_label"] = sensitive_label
+            approved = await self._confirm_agent_tool_action(getattr(ctx, "status_entity", None), "telegram_message_click", card)
+            if not approved:
+                raise BridgeActionError("CONFIRMATION_DENIED", "Нажатие кнопки отклонено владельцем.")
+
+        click_fn = getattr(msg, "click", None)
+        if callable(click_fn):
+            answer = await asyncio.wait_for(click_fn(i=chosen["row"], j=chosen["col"]), timeout=15)
+        elif chosen.get("_raw_data") is not None:
+            req_cls = getattr(tl_functions.messages, "GetBotCallbackAnswerRequest", None)
+            if req_cls is None:
+                raise BridgeActionError("UNSUPPORTED_BY_RUNTIME", "GetBotCallbackAnswerRequest unavailable.")
+            answer = await asyncio.wait_for(
+                self.client(req_cls(peer=peer, msg_id=int(msg.id), data=chosen["_raw_data"])),
+                timeout=15,
+            )
+        else:
+            raise BridgeActionError("UNSUPPORTED_BY_RUNTIME", "Cannot click button: no click() method and no callback data.")
+
+        if answer is None:
+            return BridgeResult(
+                f"<b>Нажата кнопка:</b> «{utils.escape_html(chosen['text'])}» (msg <code>{msg.id}</code>, [{chosen['row']},{chosen['col']}])\n"
+                "• Бот не ответил вовремя (outcome unknown) - проверь состояние сообщения перед повтором.",
+                data={
+                    "message_id": int(msg.id),
+                    "clicked": {"row": chosen["row"], "col": chosen["col"], "index": chosen["index"], "text": chosen["text"]},
+                    "outcome_unknown": True,
+                },
+                ok=False,
+                status="unknown",
+                effect="write",
+                error={"code": "OUTCOME_UNKNOWN", "message": "Bot callback timed out or returned no answer; inspect state before retrying."},
+            )
+
+        cb_message = str(getattr(answer, "message", "") or "").strip()
+        cb_alert = bool(getattr(answer, "alert", False))
+        cb_url = str(getattr(answer, "url", "") or "").strip()
+
+        await asyncio.sleep(0.4)
+        refreshed = False
+        refresh_error = ""
+        updated_text = None
+        updated_buttons = None
+        try:
+            fresh = await asyncio.wait_for(self.client.get_messages(peer, ids=int(msg.id)), timeout=10)
+            if isinstance(fresh, list):
+                fresh = fresh[0] if fresh else None
+            if fresh is not None:
+                updated_text = str(getattr(fresh, "raw_text", None) or getattr(fresh, "message", None) or "")
+                updated_buttons = self._extract_message_buttons(fresh)
+                refreshed = True
+            else:
+                refresh_error = "message not found after click (possibly deleted)"
+        except Exception as exc:
+            refresh_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        lines = [f"<b>Нажата кнопка:</b> «{utils.escape_html(chosen['text'])}» (msg <code>{msg.id}</code>, [{chosen['row']},{chosen['col']}])"]
+        if cb_message:
+            tag = "alert" if cb_alert else "answer"
+            lines.append(f"• {tag}: {utils.escape_html(cb_message[:400])}")
+        if cb_url:
+            lines.append(f"• url: <code>{utils.escape_html(cb_url[:300])}</code>")
+        if refreshed:
+            if updated_text:
+                lines.append(f"• текст: {utils.escape_html(updated_text[:400])}")
+            if updated_buttons:
+                btn_summary = ", ".join(f"[{b['row']},{b['col']}] {b['text']}" for b in updated_buttons[:12])
+                lines.append(f"• кнопки: {utils.escape_html(btn_summary)}")
+        else:
+            lines.append(f"• обновление сообщения недоступно: {utils.escape_html(refresh_error)}")
+
+        return BridgeResult(
+            "\n".join(lines),
+            data={
+                "message_id": int(msg.id),
+                "clicked": {"row": chosen["row"], "col": chosen["col"], "index": chosen["index"], "text": chosen["text"]},
+                "callback_answer": {"message": cb_message, "alert": cb_alert, "url": cb_url},
+                "refreshed": refreshed,
+                "refresh_error": refresh_error,
+                "updated_text": updated_text[:2000] if updated_text is not None else None,
+                "buttons": updated_buttons,
+            },
+            ok=True,
+            effect="write",
+        )

@@ -209,6 +209,13 @@ class BridgeHelpersMixin:
                     reaction_count += int(getattr(reaction_result, "count", 0) or 0)
             if reaction_count:
                 metrics.append(f"reactions <code>{reaction_count}</code>")
+        if getattr(message, "reply_markup", None) is not None and hasattr(self, "_extract_message_buttons"):
+            btn_list = self._extract_message_buttons(message)
+            if btn_list:
+                labels = ", ".join(b["text"] for b in btn_list[:6] if b.get("text"))
+                if len(btn_list) > 6:
+                    labels += f", +{len(btn_list) - 6}"
+                metrics.append(f"buttons <code>{len(btn_list)}</code> [{utils.escape_html(labels)}]")
         metric_text = " · " + " · ".join(metrics) if metrics else ""
         sender_link = self._get_codex_user_link(sender or sender_id)
         if sender_link and sender_name:

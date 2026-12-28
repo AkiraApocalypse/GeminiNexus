@@ -1,16 +1,14 @@
 """.gthemes и .gtheme."""
 
 import contextlib
-from heroku import loader, utils
+from heroku import utils
 from heroku.inline.types import InlineCall
 from herokutl.tl.types import Message
 from ..base import _spawn, logger
 
 
 class CommandsThemesMixin:
-    @loader.command(alias="гтемы", aliases=["гтемы"])
     async def gthemes(self, message: Message, raw_args: str = None):
-        """[лист | cfg | reindex | download | delete | <номер_темы>] - якорная эпизодическая память тем (Hierarchical Topic Indexing)."""
         if not getattr(self, "themes_engine", None):
             return await self._ui_answer(message, "❌ Движок тем <code>nexus_themes_engine</code> не загружен.")
 
@@ -80,7 +78,7 @@ class CommandsThemesMixin:
             await self._open_fast_panel(message, text, btns)
             return
 
-        await self._ui_answer(message, "⚠️ Использование: <code>.gthemes</code>, <code>.gthemes <номер_темы></code>, <code>.gthemes cfg</code> или <code>.gthemes reindex</code>")
+        await self._ui_answer(message, "⚠️ Использование: <code>.gmem themes</code>, <code>.gmem themes <номер_темы></code>, <code>.gmem themes cfg</code> или <code>.gmem themes reindex</code>")
 
     def _gtheme_view(self, notice: str = "") -> tuple:
         curr = self._ui_theme_mode()
@@ -104,7 +102,7 @@ class CommandsThemesMixin:
         ]
         if notice:
             lines.append(f"\n· {notice}")
-        lines.append("\n<i>Быстрая смена:</i> <code>.gtheme minimal | premium | emoji | ascii | hybrid</code>")
+        lines.append("\n<i>Быстрая смена:</i> <code>.gcfg theme minimal | premium | emoji | ascii | hybrid</code>")
 
         def _btn(mode_id, text_lbl):
             mark = "✓ " if mode_id == curr else ""
@@ -113,9 +111,38 @@ class CommandsThemesMixin:
         btns = [
             [_btn("minimal", "Minimal"), _btn("premium", "Premium")],
             [_btn("emoji", "Emoji"), _btn("ascii", "ASCII"), _btn("hybrid", "Hybrid")],
-            [{"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gtheme_close"}],
+            [
+                {"text": "⬅️ Назад", "data": "gemini:ggen_open:diag"},
+                {"text": ("× Закрыть" if is_min else "✖️ Закрыть"), "data": "gemini:gtheme_close"},
+            ],
         ]
-        return self._apply_ui_theme_text("\n".join(lines), promote_leading=True), self._theme_buttons(btns)
+        text = self._apply_ui_theme_text("\n".join(lines), promote_leading=True)
+        if self._rich_enabled():
+            prem_state = "вкл" if bool(self.config.get("premium_emojis", True)) else "выкл"
+            meta_rows = [
+                '<tr><th>Параметр</th><th>Значение</th></tr>',
+                f"<tr><td>Режим</td><td><code>{utils.escape_html(labels.get(curr, curr))}</code></td></tr>",
+                f"<tr><td>Премиум-эмодзи</td><td>{prem_state}</td></tr>",
+            ]
+            rich_sections = [
+                self._apply_ui_theme_text(f"<h3>{self._ui_icon('paint', '🎨')} ThemeMod</h3>", promote_leading=False),
+                f'<table bordered compact>{"".join(meta_rows)}</table>',
+                self._apply_ui_theme_text(
+                    f"<h4>Превью шапки <code>{utils.escape_html(self._hint('g', html=False))}</code></h4>",
+                    promote_leading=False,
+                ),
+                f"<blockquote>{preview}</blockquote>",
+            ]
+            if notice:
+                rich_sections.append(self._apply_ui_theme_text(f"<blockquote>{notice}</blockquote>", promote_leading=False))
+            rich_sections.append(btns)
+            rich_sections.append(self._apply_ui_theme_text(
+                "<details><summary>Быстрая смена</summary>\n\n"
+                "<p><code>.gcfg theme minimal | premium | emoji | ascii | hybrid</code></p>\n\n</details>",
+                promote_leading=False,
+            ))
+            text = self._rich_panel_text(text, rich_sections)
+        return text, self._theme_buttons(btns)
 
     async def _gtheme_callback_dispatch(self, call: InlineCall, action: str, parts: list):
         if action == "gtheme_close":
@@ -133,9 +160,7 @@ class CommandsThemesMixin:
             with contextlib.suppress(Exception):
                 await call.answer(f"Тема: {target}")
 
-    @loader.command(alias="гтема", aliases=["гтема"])
     async def gtheme(self, message: Message, raw_args: str = None):
-        """[minimal|premium|emoji|ascii|hybrid | <номер_темы>] - переключатель стиля оформления ThemeMod."""
         args = (raw_args if raw_args is not None else utils.get_args_raw(message) or "").strip()
         sub = args.split()[0].lower() if args else ""
         if sub and (sub.isdigit() or sub in {"reindex", "index", "download", "delete", "list"}):
